@@ -5961,7 +5961,7 @@ async function processBrandBilling(file, ptsFile = null) {
       }
     }
 
-    // --- PASE 1B: Leer y mover / reconciliar filas ya existentes en P24 como FORWARDER ---
+        // --- PASE 1B: Leer y mover / reconciliar filas ya existentes en P24 como FORWARDER ---
     for (const lw of lineWorkList) {
       if (lw.rem <= 0 || !lw.allFwSkuRows.length) continue;
       const lineFactNorm = norm(lw.line.invoiceNumber);
@@ -5987,22 +5987,12 @@ async function processBrandBilling(file, ptsFile = null) {
         .map(x => x.r);
 
       if (fwCandidates.length) {
-        if (!lw.line.isForwarder) {
-          // Mover de FORWARDER al nuevo embarque (ej. PANAMA 075)
-          if (lineFactNorm) reconciledForwarderInvoices.add(lineFactNorm);
-          consumeFromPool(lw, fwCandidates, false, true);
-        } else {
-          // Si la línea también sigue en FORWARDER y coincide por Factura+SKU+Talla con un registro ya en FORWARDER, reconciliar sin duplicar
-          const exactSameInvFw = fwCandidates.filter(r => lineFactNorm && norm(r['Factura']) === lineFactNorm);
-          if (exactSameInvFw.length) {
-            if (lineFactNorm) reconciledForwarderInvoices.add(lineFactNorm);
-            consumeFromPool(lw, exactSameInvFw, false, true);
-          }
-        }
+        if (lineFactNorm) reconciledForwarderInvoices.add(lineFactNorm);
+        consumeFromPool(lw, fwCandidates, false, true);
       }
     }
 
-    // --- PASE 2: Consolidación inteligente por Temporada + Código + Talla para saldos restantes en 10A ---
+// --- PASE 2: Consolidación inteligente por Temporada + Código + Talla para saldos restantes en 10A ---
     if (!isReebok) {
       for (const lw of lineWorkList) {
         if (lw.rem <= 0) continue;
