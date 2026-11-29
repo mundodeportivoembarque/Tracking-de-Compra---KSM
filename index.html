@@ -5320,9 +5320,16 @@ async function processBrandBilling(file, ptsFile = null) {
     const allBrandRows = await getAllBrandRows(S.brand);
 
     const existingP24Invoices = new Set();
+    const existingForwarderInvoices = new Set();
     allBrandRows.forEach(r => {
       if (st(r) === 'p' && r['Factura']) {
-        existingP24Invoices.add(norm(r['Factura']));
+        const fNorm = norm(r['Factura']);
+        const rEmbUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
+        if (!rEmbUp || rEmbUp === 'FORWARDER') {
+          existingForwarderInvoices.add(fNorm);
+        } else {
+          existingP24Invoices.add(fNorm);
+        }
       }
     });
 
@@ -5713,31 +5720,32 @@ async function processBrandBilling(file, ptsFile = null) {
       }
     }
 
-    // 2. Motor Consolidado de Cruce 10A -> P24 en 2 PASES (Prioridad Embarque + Referencia/PO + Consolidación por Talla/Temporada)
+        // 2. Motor Consolidado de Cruce (10A + FORWARDER -> P24 / Embarque) en 2 PASES
     const changed = new Set();
     const added = [];
     const appliedP24Rows = [];
     const disaggregatedLines = [];
     let matchedUnits = 0;
+    let reconciledForwarderUnits = 0;
     let totalFileUnits = 0;
     const perSeasonUnits = {};
     const unmatched = [];
+    const reconciledForwarderInvoices = new Set();
 
-    // Registrar snapshot inicial por SKU+Talla de 10A para diagnósticos precisos si algún saldo no alcanza
-    const init10ATotalBySkuSize = new Map();
-    for (const [cNorm, rList] of rows10AByCod.entries()) {
-      for (const r10 of rList) {
-        if (st(r10) !== 'o') continue;
-        const eqs = expandSizeEquivSet([r10['Talla'], r10['Talla marca']], sizeLookup, revSizeLookup);
-        for (const tk of eqs) {
-          const k = `${cNorm}|${tk}`;
-          init10ATotalBySkuSize.set(k, (init10ATotalBySkuSize.get(k) || 0) + Number(r10['Cantidad'] || 0));
-        }
+    // Indexar filas ya en P24 con EMBARQUE === 'FORWARDER' (o vacío) por Código
+    const fwRowsByCod = new Map();
+    allBrandRows.forEach(r => {
+      const rEmbUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
+      if (st(r) === 'p' && Number(r['Cantidad'] || 0) > 0 && (!rEmbUp || rEmbUp === 'FORWARDER')) {
+        const c = norm(r['Código']);
+        if (!c) return;
+        if (!fwRowsByCod.has(c)) fwRowsByCod.set(c, []);
+        fwRowsByCod.get(c).push(r);
       }
-    }
+    });
 
     // Ordenar líneas facturadas priorizando:
-    // 1) Líneas con embarque confirmado (!isForwarder, ej. PANAMA 074) antes que FORWARDER
+    // 1) Líneas con embarque confirmado (!isForwarder, ej. PANAMA 075) antes que FORWARDER
     // 2) Líneas con Referencia compra / ECOM / PO específico antes que genéricas
     const orderedLines = [...consolidatedLines].sort((a, b) => {
       const shipA = a.isForwarder ? 1 : 0;
@@ -5748,7 +5756,6 @@ async function processBrandBilling(file, ptsFile = null) {
       return specB - specA;
     });
 
-    // Estado por línea durante el cruce de 2 pases
     const lineWorkList = orderedLines.map(line => {
       totalFileUnits += line.qty;
       const tempNorm = norm(line.temporada);
@@ -5765,6 +5772,8 @@ async function processBrandBilling(file, ptsFile = null) {
         ...(rows10AByCod.get(codNorm) || [])
       ].filter((v, idx, arr) => arr.indexOf(v) === idx && st(v) === 'o' && Number(v['Cantidad'] || 0) > 0);
 
+      const allFwSkuRows = (fwRowsByCod.get(codNorm) || []).filter(v => st(v) === 'p' && Number(v['Cantidad'] || 0) > 0);
+
       return {
         line,
         tempNorm,
@@ -5776,6 +5785,7 @@ async function processBrandBilling(file, ptsFile = null) {
         isEcomPo,
         wantExtra,
         allSkuRows,
+        allFwSkuRows,
         rem: line.qty,
         canalBuckets: new Map(),
         isCrossChannelUsed: false
@@ -5804,11 +5814,12 @@ async function processBrandBilling(file, ptsFile = null) {
       b.netValWithoutRound = Math.round((b.netWithoutRound * b.qty) * 10000) / 10000;
     };
 
-    const consumeFromPool = (lw, poolRows, allowCrossChannel = false) => {
+    const consumeFromPool = (lw, poolRows, allowCrossChannel = false, isFromForwarderPool = false) => {
       for (let i = 0; i < poolRows.length && lw.rem > 0; i++) {
         const baseRow = poolRows[i];
         const avail = Number(baseRow['Cantidad'] || 0);
-        if (avail <= 0 || st(baseRow) !== 'o') continue;
+        if (avail <= 0) continue;
+        if (!isFromForwarderPool && st(baseRow) !== 'o') continue;
         const rowSeason = baseRow.season || S.season;
         const take = Math.min(avail, lw.rem);
 
@@ -5850,7 +5861,8 @@ async function processBrandBilling(file, ptsFile = null) {
 
         if (avail <= lw.rem) {
           lw.rem = Math.round((lw.rem - take) * 10000) / 10000;
-          matchedUnits += take;
+          if (isFromForwarderPool) reconciledForwarderUnits += take;
+          else matchedUnits += take;
           perSeasonUnits[rowSeason] = (perSeasonUnits[rowSeason] || 0) + take;
           applyBillingFields(baseRow);
           changed.add(baseRow);
@@ -5863,7 +5875,8 @@ async function processBrandBilling(file, ptsFile = null) {
           baseRow['Cantidad'] = Math.round((avail - take) * 10000) / 10000;
           baseRow['Valor Neto'] = calcValorNeto(baseRow);
 
-          matchedUnits += take;
+          if (isFromForwarderPool) reconciledForwarderUnits += take;
+          else matchedUnits += take;
           perSeasonUnits[rowSeason] = (perSeasonUnits[rowSeason] || 0) + take;
           lw.rem = 0;
           changed.add(baseRow);
@@ -5892,7 +5905,7 @@ async function processBrandBilling(file, ptsFile = null) {
       return { matched: false, rTal, rTalM };
     };
 
-    // --- PASE 1: Cruce estricto por Temporada + Código + Talla + Canal / Referencia / PO ---
+    // --- PASE 1A: Cruce estricto en 10A por Temporada + Código + Talla + Canal / Referencia / PO ---
     for (const lw of lineWorkList) {
       const scorePass1 = r => {
         let sc = 0;
@@ -5944,7 +5957,48 @@ async function processBrandBilling(file, ptsFile = null) {
         .map(x => x.r);
 
       if (pool1.length) {
-        consumeFromPool(lw, pool1, false);
+        consumeFromPool(lw, pool1, false, false);
+      }
+    }
+
+    // --- PASE 1B: Leer y mover / reconciliar filas ya existentes en P24 como FORWARDER ---
+    for (const lw of lineWorkList) {
+      if (lw.rem <= 0 || !lw.allFwSkuRows.length) continue;
+      const lineFactNorm = norm(lw.line.invoiceNumber);
+      const linePtNorm = normalizePtId(lw.line.ptKey);
+
+      const fwCandidates = lw.allFwSkuRows
+        .filter(r => {
+          const rEmbUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
+          return st(r) === 'p' && Number(r['Cantidad'] || 0) > 0 && (!rEmbUp || rEmbUp === 'FORWARDER') && matchSizeInRow(lw, r).matched;
+        })
+        .map(r => {
+          let sc = 0;
+          const rFactNorm = norm(r['Factura']);
+          const rPtNorm = normalizePtId(r['Delivery']);
+          if (lineFactNorm && rFactNorm && lineFactNorm === rFactNorm) sc += 120;
+          if (linePtNorm && rPtNorm && linePtNorm === rPtNorm) sc += 90;
+          if (norm(r.season || r['Temporada']) === lw.tempNorm) sc += 50;
+          const rCan = norm(r['Canal Inicial'] || resolverCanalInicial(r['Referencia compra'], S.brand));
+          if (lw.targetCanalNorm && rCan === lw.targetCanalNorm) sc += 30;
+          return { r, sc };
+        })
+        .sort((a, b) => b.sc - a.sc)
+        .map(x => x.r);
+
+      if (fwCandidates.length) {
+        if (!lw.line.isForwarder) {
+          // Mover de FORWARDER al nuevo embarque (ej. PANAMA 075)
+          if (lineFactNorm) reconciledForwarderInvoices.add(lineFactNorm);
+          consumeFromPool(lw, fwCandidates, false, true);
+        } else {
+          // Si la línea también sigue en FORWARDER y coincide por Factura+SKU+Talla con un registro ya en FORWARDER, reconciliar sin duplicar
+          const exactSameInvFw = fwCandidates.filter(r => lineFactNorm && norm(r['Factura']) === lineFactNorm);
+          if (exactSameInvFw.length) {
+            if (lineFactNorm) reconciledForwarderInvoices.add(lineFactNorm);
+            consumeFromPool(lw, exactSameInvFw, false, true);
+          }
+        }
       }
     }
 
@@ -5961,29 +6015,32 @@ async function processBrandBilling(file, ptsFile = null) {
           });
         if (pool2.length) {
           lw.isCrossChannelUsed = true;
-          consumeFromPool(lw, pool2, true);
+          consumeFromPool(lw, pool2, true, false);
         }
       }
     }
 
     // --- Consolidar resultados finales y reportar únicamente faltantes reales ---
     for (const lw of lineWorkList) {
-      const { line, rem, canalBuckets, allSkuRows, lineSizeEquiv } = lw;
+      const { line, rem, canalBuckets, allSkuRows, allFwSkuRows } = lw;
       for (const subLine of canalBuckets.values()) {
         disaggregatedLines.push(subLine);
       }
 
       if (rem > 0) {
         const hasAnySkuRow = allSkuRows.length > 0;
-        const hasSizeInAnyRow = allSkuRows.some(r => matchSizeInRow(lw, r).matched);
+        const hasFwRow = allFwSkuRows.length > 0;
+        const hasSizeInAnyRow = allSkuRows.some(r => matchSizeInRow(lw, r).matched) || allFwSkuRows.some(r => matchSizeInRow(lw, r).matched);
         let diagReason = 'Sin saldo restante en 10A';
-        if (!hasAnySkuRow) {
-          diagReason = 'SKU sin compra 10A cargada';
+        if (!hasAnySkuRow && !hasFwRow) {
+          diagReason = 'SKU sin compra 10A ni FORWARDER cargada';
+        } else if (!hasAnySkuRow && hasFwRow) {
+          diagReason = 'Saldo ya asignado en FORWARDER (sin 10A adicional)';
         } else if (!hasSizeInAnyRow) {
-          const availSizes = [...new Set(allSkuRows.map(r => r['Talla'] || r['Talla marca']).filter(Boolean))].join('/');
-          diagReason = `Talla no en 10A (10A tiene: ${availSizes || '?'})`;
+          const availSizes = [...new Set([...allSkuRows, ...allFwSkuRows].map(r => r['Talla'] || r['Talla marca']).filter(Boolean))].join('/');
+          diagReason = `Talla no en 10A/FW (tiene: ${availSizes || '?'})`;
         } else {
-          diagReason = `Saldo 10A agotado por líneas previas (faltan ${fn(rem)}u)`;
+          diagReason = `Saldo 10A/FW agotado por líneas previas (faltan ${fn(rem)}u)`;
         }
 
         if (!isReebok && line.poNumber && poStatsMap.has(line.poNumber.toUpperCase())) {
@@ -6012,7 +6069,7 @@ async function processBrandBilling(file, ptsFile = null) {
       }
     }
 
-    // Construir lista de alertas de DROP por talla para Reebok (donde Reques quantity > Final Delivery QTY TOTAL)
+// Construir lista de alertas de DROP por talla para Reebok (donde Reques quantity > Final Delivery QTY TOTAL)
     const detectedReebokDrops = [];
     if (isReebok) {
       for (const dRec of rbkSizeDropMap.values()) {
@@ -6164,9 +6221,13 @@ async function processBrandBilling(file, ptsFile = null) {
 
     const dupWarningHtml = duplicateInvoicesFound.size > 0
       ? `<div class="p-2.5 rounded-lg bg-red-50 border border-red-300 text-red-900 text-xs">
-           <b>⚠️ Advertencia de Facturas Existentes:</b> ${duplicateInvoicesFound.size} factura(s) de este archivo ya figuran en P24 (ej. <code>${esc([...duplicateInvoicesFound].slice(0, 4).join(', '))}</code>). Verifica antes de aplicar para no descontar dos veces.
+           <b>⚠️ Advertencia de Facturas Existentes:</b> ${duplicateInvoicesFound.size} factura(s) de este archivo ya figuran en P24 con embarque asignado (ej. <code>${esc([...duplicateInvoicesFound].slice(0, 4).join(', '))}</code>). Verifica antes de aplicar para no descontar dos veces.
          </div>`
-      : '';
+      : (reconciledForwarderInvoices.size > 0
+          ? `<div class="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs">
+               ℹ️ <b>${fn(reconciledForwarderInvoices.size)} factura(s)</b> previamente en <b>FORWARDER</b> (${fn(reconciledForwarderUnits)} u.) se reconcilian/actualizan automáticamente sin duplicarse.
+             </div>`
+          : '');
 
     const unmatchedHtml = unmatched.length > 0
       ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs space-y-1">
