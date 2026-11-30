@@ -5323,15 +5323,19 @@ async function processBrandBilling(file, ptsFile = null) {
     const allBrandRows = await getAllBrandRows(S.brand);
 
     const existingP24Invoices = new Set();
+    const existingP24InvoiceEmbs = new Map();
     const existingForwarderInvoices = new Set();
     allBrandRows.forEach(r => {
       if (st(r) === 'p' && r['Factura']) {
         const fNorm = norm(r['Factura']);
-        const rEmbUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
+        const rEmbRaw = String(r['EMBARQUE'] || '').trim();
+        const rEmbUp = rEmbRaw.toUpperCase();
         if (!rEmbUp || rEmbUp === 'FORWARDER') {
           existingForwarderInvoices.add(fNorm);
         } else {
           existingP24Invoices.add(fNorm);
+          if (!existingP24InvoiceEmbs.has(fNorm)) existingP24InvoiceEmbs.set(fNorm, new Set());
+          existingP24InvoiceEmbs.get(fNorm).add(rEmbRaw);
         }
       }
     });
@@ -5471,6 +5475,8 @@ async function processBrandBilling(file, ptsFile = null) {
     const rbkSizeDropMap = new Map(); // codNorm|tallaSap -> { material, codNorm, tallaSap, gridValue, reqTotal, delivTotal, dropQty, temporada, invNumbers: Set, ptKeys: Set }
     const fileInvoices = new Set();
     const duplicateInvoicesFound = new Set();
+    const skippedShippedEmbsSet = new Set();
+    let skippedAlreadyShippedUnits = 0;
     const ptsInEmb = new Set();
     const ptsForwarder = new Set();
     let unitsInEmb = 0;
@@ -5525,6 +5531,15 @@ async function processBrandBilling(file, ptsFile = null) {
         ? parseNum(getRowVal(o, ['Net value Round (DN)', 'Net value', 'Valor Neto']))
         : parseNum(getRowVal(o, ['Net value (DN)', 'Net value', 'Valor Neto']));
 
+      // Si esta factura ya tiene embarque asignado en P24 (ej. PANAMA 70, 71, 72, 73, 75), omitirla automáticamente para no descontarla dos veces
+      if (invNum && existingP24Invoices.has(norm(invNum))) {
+        duplicateInvoicesFound.add(invNum);
+        skippedAlreadyShippedUnits += qty;
+        const embsForInv = existingP24InvoiceEmbs.get(norm(invNum));
+        if (embsForInv) embsForInv.forEach(eName => skippedShippedEmbsSet.add(eName));
+        continue;
+      }
+
       // Cruce contra PTs COMEX -> Embarque vs FORWARDER
       let resolvedEmbarque = 'FORWARDER';
       let isForwarder = true;
@@ -5549,9 +5564,6 @@ async function processBrandBilling(file, ptsFile = null) {
 
       if (invNum) {
         fileInvoices.add(invNum);
-        if (existingP24Invoices.has(norm(invNum))) {
-          duplicateInvoicesFound.add(invNum);
-        }
       }
 
       const seasonDet = extractSeasonFromPO(poRaw, S.season);
@@ -5678,6 +5690,9 @@ async function processBrandBilling(file, ptsFile = null) {
 
     const consolidatedLines = [...groupedMap.values()];
     if (!consolidatedLines.length && !(isReebok && rbkSizeDropMap.size > 0)) {
+      if (duplicateInvoicesFound.size > 0) {
+        throw new Error(`Todas las facturas de este archivo (${fn(duplicateInvoicesFound.size)} facturas · ${fn(skippedAlreadyShippedUnits)} unid.) ya tenían embarque asignado en P24 (${[...skippedShippedEmbsSet].join(', ')}). No quedó ninguna factura pendiente por procesar.`);
+      }
       throw new Error('No se encontraron líneas facturadas válidas con Material y Cantidad > 0.');
     }
 
@@ -6229,8 +6244,8 @@ async function processBrandBilling(file, ptsFile = null) {
          </div>`;
 
     const dupWarningHtml = duplicateInvoicesFound.size > 0
-      ? `<div class="p-2.5 rounded-lg bg-red-50 border border-red-300 text-red-900 text-xs">
-           <b>⚠️ Advertencia de Facturas Existentes:</b> ${duplicateInvoicesFound.size} factura(s) de este archivo ya figuran en P24 con embarque asignado (ej. <code>${esc([...duplicateInvoicesFound].slice(0, 4).join(', '))}</code>). Verifica antes de aplicar para no descontar dos veces.
+      ? `<div class="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-950 text-xs">
+           🛡️ <b>Protección Anti-Duplicados Activa:</b> Se omitieron automáticamente <b>${fn(duplicateInvoicesFound.size)} factura(s)</b> (${fn(skippedAlreadyShippedUnits)} unid.) que ya tienen embarque asignado en P24 (<b>${esc([...skippedShippedEmbsSet].slice(0, 6).join(', '))}</b>). Solo se procesarán las <b>${fn(fileInvoices.size)} factura(s)</b> nuevas/revertidas.
          </div>`
       : (reconciledForwarderInvoices.size > 0
           ? `<div class="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs">
