@@ -5322,8 +5322,10 @@ async function processBrandBilling(file, ptsFile = null) {
     const revSizeLookup = buildReverseTallaLookup();
     const allBrandRows = await getAllBrandRows(S.brand);
 
-    const existingP24Invoices = new Set();
-    const existingP24InvoiceEmbs = new Map();
+    // Rastrear saldo ya embarcado en P24 por clave granular (Temporada + Factura + Delivery + Código + Talla)
+    // para que una misma factura con líneas de FW26 y SS27 (o distintos PTs) NUNCA bloquee la otra temporada ni los PTs revertidos
+    const shippedUnitsByExactKey = new Map();
+    const shippedEmbsByExactKey = new Map();
     const existingForwarderInvoices = new Set();
     allBrandRows.forEach(r => {
       if (st(r) === 'p' && r['Factura']) {
@@ -5333,9 +5335,17 @@ async function processBrandBilling(file, ptsFile = null) {
         if (!rEmbUp || rEmbUp === 'FORWARDER') {
           existingForwarderInvoices.add(fNorm);
         } else {
-          existingP24Invoices.add(fNorm);
-          if (!existingP24InvoiceEmbs.has(fNorm)) existingP24InvoiceEmbs.set(fNorm, new Set());
-          existingP24InvoiceEmbs.get(fNorm).add(rEmbRaw);
+          const rTemp = norm(r.season || r['Temporada']);
+          const rPt = normalizePtId(r['Delivery']);
+          const rCod = norm(r['Código']);
+          const rTal = normTalla(r['Talla'] || r['Talla marca']);
+          const rQty = Number(r['Cantidad'] || 0);
+          if (rQty > 0) {
+            const kExact = `${rTemp}|${fNorm}|${rPt}|${rCod}|${rTal}`;
+            shippedUnitsByExactKey.set(kExact, (shippedUnitsByExactKey.get(kExact) || 0) + rQty);
+            if (!shippedEmbsByExactKey.has(kExact)) shippedEmbsByExactKey.set(kExact, new Set());
+            shippedEmbsByExactKey.get(kExact).add(rEmbRaw);
+          }
         }
       }
     });
@@ -5531,13 +5541,25 @@ async function processBrandBilling(file, ptsFile = null) {
         ? parseNum(getRowVal(o, ['Net value Round (DN)', 'Net value', 'Valor Neto']))
         : parseNum(getRowVal(o, ['Net value (DN)', 'Net value', 'Valor Neto']));
 
-      // Si esta factura ya tiene embarque asignado en P24 (ej. PANAMA 70, 71, 72, 73, 75), omitirla automáticamente para no descontarla dos veces
-      if (invNum && existingP24Invoices.has(norm(invNum))) {
-        duplicateInvoicesFound.add(invNum);
-        skippedAlreadyShippedUnits += qty;
-        const embsForInv = existingP24InvoiceEmbs.get(norm(invNum));
-        if (embsForInv) embsForInv.forEach(eName => skippedShippedEmbsSet.add(eName));
-        continue;
+      const seasonDetPre = extractSeasonFromPO(poRaw, S.season);
+      const preTalNorm = normTalla(resolveTallaSapFromGrid(gridVal, explicitSap, sizeLookup, allBrandRowsByCod.get(codNorm) || [], {
+        brand: S.brand,
+        material: materialRaw
+      }));
+      let effectiveQty = qty;
+      if (invNum) {
+        const kExactCheck = `${norm(seasonDetPre)}|${norm(invNum)}|${ptRaw}|${codNorm}|${preTalNorm}`;
+        const alreadyShipped = shippedUnitsByExactKey.get(kExactCheck) || 0;
+        if (alreadyShipped > 0) {
+          const skipTake = Math.min(effectiveQty, alreadyShipped);
+          shippedUnitsByExactKey.set(kExactCheck, alreadyShipped - skipTake);
+          effectiveQty = Math.round((effectiveQty - skipTake) * 10000) / 10000;
+          duplicateInvoicesFound.add(invNum);
+          skippedAlreadyShippedUnits += skipTake;
+          const embsForLine = shippedEmbsByExactKey.get(kExactCheck);
+          if (embsForLine) embsForLine.forEach(eName => skippedShippedEmbsSet.add(eName));
+          if (effectiveQty <= 0) continue;
+        }
       }
 
       // Cruce contra PTs COMEX -> Embarque vs FORWARDER
@@ -5555,10 +5577,10 @@ async function processBrandBilling(file, ptsFile = null) {
       }
 
       if (isForwarder) {
-        unitsForwarder += qty;
+        unitsForwarder += effectiveQty;
         if (ptRaw) ptsForwarder.add(ptRaw);
       } else {
-        unitsInEmb += qty;
+        unitsInEmb += effectiveQty;
         if (ptRaw) ptsInEmb.add(ptRaw);
       }
 
@@ -5645,7 +5667,7 @@ async function processBrandBilling(file, ptsFile = null) {
           color
         });
       }
-      const effectiveReq = reqQtyRaw > 0 ? reqQtyRaw : qty;
+      const effectiveReq = reqQtyRaw > 0 ? Math.min(reqQtyRaw, effectiveQty) : effectiveQty;
 
       // En Reebok, acumular por (No FACTURA + Sales Order + NEW Material + Talla SAP)
       // para nunca mezclar dos facturas en la misma celda y detectar DROPs exactos por factura y talla
@@ -5669,7 +5691,7 @@ async function processBrandBilling(file, ptsFile = null) {
         }
         const dRec = rbkSizeDropMap.get(dropKey);
         dRec.reqTotal += effectiveReq;
-        dRec.delivTotal += qty;
+        dRec.delivTotal += effectiveQty;
         if (!dRec.descripcion && descripcion) dRec.descripcion = descripcion;
         if (!dRec.color && color) dRec.color = color;
         if (netPrice > 0) dRec.fob = netPrice;
@@ -5677,7 +5699,7 @@ async function processBrandBilling(file, ptsFile = null) {
 
       const g = groupedMap.get(groupKey);
       g.reqQty += effectiveReq;
-      g.qty += qty;
+      g.qty += effectiveQty;
       if (netPrice > 0) g.netPrice = netPrice;
       g.netValue = Math.round((g.netPrice * g.qty) * 10000) / 10000 || (g.netValue + netValRaw);
       g.netValWithoutRound = Math.round((g.netWithoutRound * g.qty) * 10000) / 10000 || (g.netValWithoutRound + netValWithoutRound);
