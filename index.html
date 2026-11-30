@@ -16,7 +16,7 @@
 </script>
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <script src="https://cdn.jsdelivr.net/npm/lucide@0.263.1/dist/umd/lucide.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js'"></script>
 <style>
   :root{
     --bg-canvas:#f4f5f7;
@@ -480,6 +480,36 @@ const sbKey = () => S.brand + '|' + S.season;
 const busy = m => { $('busyMsg').textContent = m || ''; $('busy').classList.toggle('hidden', !m); };
 const tick = () => new Promise(r => setTimeout(r, 15));
 
+function writeModernExcelFile(wb, fileName) {
+  const safeName = String(fileName || 'Exportacion_KSM.xlsx').replace(/\.xls$/i, '.xlsx');
+  const finalName = safeName.toLowerCase().endsWith('.xlsx') ? safeName : `${safeName}.xlsx`;
+  wb.Props = {
+    Title: finalName.replace(/\.xlsx$/i, ''),
+    Subject: 'Sistema de Tracking - KSM',
+    Author: 'Medeport - Planificación Comercial',
+    CreatedDate: new Date()
+  };
+  for (const sName of (wb.SheetNames || [])) {
+    const ws = wb.Sheets[sName];
+    if (!ws || !ws['!ref']) continue;
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    const colWidths = [];
+    for (let C = range.s.c; C <= range.e.c; ++C) {
+      let maxLen = 10;
+      const maxScanRow = Math.min(range.e.r, range.s.r + 250);
+      for (let R = range.s.r; R <= maxScanRow; ++R) {
+        const cell = ws[XLSX.utils.encode_cell({ c: C, r: R })];
+        if (!cell || cell.v == null) continue;
+        const txt = String(cell.w || cell.v);
+        if (txt.length > maxLen) maxLen = txt.length;
+      }
+      colWidths.push({ wch: Math.min(Math.max(maxLen + 3, 11), 46) });
+    }
+    ws['!cols'] = colWidths;
+  }
+  XLSX.writeFile(wb, finalName, { bookType: 'xlsx', bookSST: false, compression: true });
+}
+
 function calcValorNeto(r) {
   const fob = Number(r['FOB'] || 0);
   const qty = Number(r['Cantidad'] || 0);
@@ -717,6 +747,32 @@ async function reload() {
     } else if (rRefUp && (TIENDAS_ADIDAS.has(rRefUp) || rRefUp.includes('YACS')) && r['Canal Inicial'] !== 'TIENDAS' && String(r.brand || S.brand).toUpperCase().includes('ADI')) {
       r['Canal Inicial'] = 'TIENDAS';
       dirty = true;
+    }
+    if (st(r) === 'p' && String(r.brand || S.brand).toUpperCase().includes('ADI') && r['Factura']) {
+      const histBatches = (S.billingHistory && Array.isArray(S.billingHistory.Adidas)) ? S.billingHistory.Adidas : [];
+      const fNorm = norm(r['Factura']);
+      const ptNorm = normalizePtId(r['Delivery']);
+      const cNorm = norm(r['Código']);
+      const tNorm = normTalla(r['Talla'] || r['Talla marca']);
+      for (const b of histBatches) {
+        if (!Array.isArray(b.rows)) continue;
+        const hit = b.rows.find(br =>
+          Array.isArray(br.cells) &&
+          norm(br.cells[b.factIdx]) === fNorm &&
+          (!ptNorm || normalizePtId(br.cells[b.ptIdx]) === ptNorm) &&
+          norm(br.cells[b.codIdx]) === cNorm &&
+          normTalla(br.cells[15]) === tNorm &&
+          String(br.cells[5] || '').trim()
+        );
+        if (hit) {
+          const invPo = String(hit.cells[5]).trim();
+          if (invPo && r['Purchase order no. (35 char)'] !== invPo) {
+            r['Purchase order no. (35 char)'] = invPo;
+            dirty = true;
+          }
+          break;
+        }
+      }
     }
     if (dirty && r.id != null) migrated.push(r);
   });
@@ -1590,7 +1646,7 @@ function exportPresentationTemplate() {
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'CONSOLIDADO');
-  XLSX.writeFile(wb, `PLANTILLA_PRESENTACION_${S.brand}_${S.season}.xlsx`);
+  writeModernExcelFile(wb, `PLANTILLA_PRESENTACION_${S.brand}_${S.season}.xlsx`);
 }
 
 function viewPresentationTemplate() {
@@ -2551,6 +2607,7 @@ async function loadOcPreliminar(file) {
           matchedUnits += take;
           perSeasonUnits[rowSeason] = (perSeasonUnits[rowSeason] || 0) + take;
           baseRow['Etapa'] = EP;
+          if (poPrelim) baseRow['Purchase order no. (35 char)'] = poPrelim;
           if (fact) baseRow['Factura'] = fact;
           if (fFact) baseRow['Fecha de factura'] = fFact;
           if (fIngEmb) baseRow['Fecha de ingreso embarque'] = fIngEmb;
@@ -2563,6 +2620,7 @@ async function loadOcPreliminar(file) {
           delete facturada.id;
           facturada['Cantidad'] = rem;
           facturada['Etapa'] = EP;
+          if (poPrelim) facturada['Purchase order no. (35 char)'] = poPrelim;
           if (fact) facturada['Factura'] = fact;
           if (fFact) facturada['Fecha de factura'] = fFact;
           if (fIngEmb) facturada['Fecha de ingreso embarque'] = fIngEmb;
@@ -3094,7 +3152,7 @@ function viewSizeMapModal() {
   $('btnExportSizeXlsx').onclick = () => {
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['TALLA MARCA', 'TALLA SAP'], ...list]), 'TALLAS_SAP');
-    XLSX.writeFile(wb, 'TALLAS_SAP_MAESTRO.xlsx');
+    writeModernExcelFile(wb, 'TALLAS_SAP_MAESTRO.xlsx');
   };
   drawSizes();
 }
@@ -3440,7 +3498,7 @@ function exportMissingSapCodesExcel() {
     ['CODIGO_INTERNACIONAL', 'TALLA_SAP', 'ID_CONCATENADO', 'GRUPO', 'MAR_SAP_NUEVO', 'EAN_SAP'],
     ...[...detailMap.values()]
   ]), 'Plantilla_Carga_SAP');
-  XLSX.writeFile(wb, `CODIGOS_PENDIENTES_SAP_${S.brand}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  writeModernExcelFile(wb, `CODIGOS_PENDIENTES_SAP_${S.brand}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 async function loadSapCatalogExcel(file) {
@@ -3954,7 +4012,7 @@ function exportBillingPreviewExcel(previewObj) {
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), `FACTURACION_${previewObj.brand.toUpperCase()}`);
-  XLSX.writeFile(wb, `DETALLE_FACTURACION_MAESTRO_${previewObj.brand}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  writeModernExcelFile(wb, `DETALLE_FACTURACION_MAESTRO_${previewObj.brand}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 function viewBillingPreviewModal(previewObj) {
@@ -4286,7 +4344,7 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '') {
     const wbOut = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wbOut, XLSX.utils.aoa_to_sheet([LPN_OC_HEADERS, ...outputRows]), 'Hoja1');
     const outFileName = `OC (LPN) ${embLabel}.xlsx`;
-    XLSX.writeFile(wbOut, outFileName);
+    writeModernExcelFile(wbOut, outFileName);
 
     busy();
     const canalBadges = Object.entries(canalSummary)
@@ -4409,7 +4467,7 @@ function exportIngresosTiendasExcel(rows, seqNum, monthName) {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([INGRESOS_TIENDAS_HEADERS, ...rows]), 'Hoja1');
   const fname = `INGRESOS TIENDAS CONSOLIDADO ${seqNum} ${monthName.toUpperCase()}.xlsx`;
-  XLSX.writeFile(wb, fname);
+  writeModernExcelFile(wb, fname);
 }
 
 async function processDepcoConsolidatedOc(file) {
@@ -5881,7 +5939,7 @@ async function processBrandBilling(file, ptsFile = null) {
           if (lw.line.invoiceNumber) targetRow['Factura'] = lw.line.invoiceNumber;
           if (lw.line.ptKey) targetRow['Delivery'] = lw.line.ptKey;
           if (lw.line.invoiceDate) targetRow['Fecha de factura'] = lw.line.invoiceDate;
-          if (!isReebok && lw.line.poNumber && !targetRow['Purchase order no. (35 char)']) {
+          if (lw.line.poNumber) {
             targetRow['Purchase order no. (35 char)'] = lw.line.poNumber;
           }
           targetRow['EMBARQUE'] = lw.line.embarque;
@@ -5966,16 +6024,17 @@ async function processBrandBilling(file, ptsFile = null) {
         const rRefUpper = String(r['Referencia compra'] || '').trim().toUpperCase();
         const rPoUpper = String(r['Purchase order no. (35 char)'] || '').trim().toUpperCase();
         if (lw.poUpper && rPoUpper) {
-          if (lw.poUpper === rPoUpper) sc += 90;
+          if (lw.poUpper === rPoUpper) sc += 140;
           else {
             const poCoreA = lw.poUpper.replace(/^(FW|SS)\d{2}(Q\d)?[\s._-]*/i, '');
             const poCoreB = rPoUpper.replace(/^(FW|SS)\d{2}(Q\d)?[\s._-]*/i, '');
             if (poCoreA && poCoreB && (poCoreA === poCoreB || (poCoreA.includes('ECOM') && poCoreB.includes('ECOM')) || (poCoreA.includes('RE_ORDER') && poCoreB.includes('RE_ORDER')) || (poCoreA.includes('REORDER') && poCoreB.includes('REORDER')) || (poCoreA.includes('POLKA') && poCoreB.includes('POLKA')))) {
-              sc += 55;
+              sc += 70;
             }
           }
         }
         if (lw.isEcomPo && (rRefUpper.includes('WEB ADIDAS') || rRefUpper.includes('ECOM') || rPoUpper.includes('ECOM'))) sc += 65;
+        if (Math.abs(Number(r['Cantidad']) - lw.rem) < 0.001) sc += 25;
 
         const isFullSkuExactMatch = !isReebok && exactFullSkuBillingSet.has(`${lw.tempNorm}|${lw.codNorm}`);
         if (lw.targetCanalNorm) {
@@ -6556,7 +6615,7 @@ function exportExcelWithCols(rowsToExport, cols, sheetName, fileName) {
     });
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), sheetName);
-    XLSX.writeFile(wb, fileName);
+    writeModernExcelFile(wb, fileName);
     busy();
   }, 50);
 }
@@ -6702,7 +6761,7 @@ function exportDrops() {
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'DROPS');
-  XLSX.writeFile(wb, `DROPS_${S.brand}_${S.season}.xlsx`);
+  writeModernExcelFile(wb, `DROPS_${S.brand}_${S.season}.xlsx`);
 }
 function exportPriceChanges() {
   const changed = S.rows.filter(hasPriceChange);
@@ -6722,7 +6781,7 @@ function exportPriceChanges() {
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'REETIQUETAR_PVP');
-  XLSX.writeFile(wb, `ALERTAS_REETIQUETADO_${S.brand}_${S.season}.xlsx`);
+  writeModernExcelFile(wb, `ALERTAS_REETIQUETADO_${S.brand}_${S.season}.xlsx`);
 }
 /* ============ INTERFAZ Y VISTAS ============ */
 function render() {
@@ -7126,7 +7185,7 @@ function exportDashSummaryExcel() {
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaStages), 'Saldos_Por_Etapa');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaGroups), 'Por_Grupo');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaCanals), 'Por_Canal');
-  XLSX.writeFile(wb, `RESUMEN_SALDOS_${brand}_${season}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  writeModernExcelFile(wb, `RESUMEN_SALDOS_${brand}_${season}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 function vDash() {
@@ -7571,7 +7630,7 @@ function exportSkuTraceExcel(skuCode, allSkuRows, sizeMatrix, eventsList) {
   ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryAoa), 'Resumen_Por_Talla');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detailAoa), 'Historial_Movimientos');
-  XLSX.writeFile(wb, `TRAZABILIDAD_SKU_${skuCode}_${S.brand}.xlsx`);
+  writeModernExcelFile(wb, `TRAZABILIDAD_SKU_${skuCode}_${S.brand}.xlsx`);
 }
 
 async function vSkuTrace() {
@@ -8058,7 +8117,7 @@ function exportCorpExcel() {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaSummary), 'Resumen_Mensual');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaEmbs), 'Detalle_Embarques');
-  XLSX.writeFile(wb, `RESUMEN_INGRESOS_MENSUAL_${brand}_${year}.xlsx`);
+  writeModernExcelFile(wb, `RESUMEN_INGRESOS_MENSUAL_${brand}_${year}.xlsx`);
 }
 
 async function vCorp() {
@@ -8830,7 +8889,7 @@ function exportFilteredBillingExcel(filteredRows, headers) {
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), `FACTURACION_${S.brand.toUpperCase()}`);
-  XLSX.writeFile(wb, `DETALLE_FACTURACION_FILTRADO_${S.brand}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  writeModernExcelFile(wb, `DETALLE_FACTURACION_FILTRADO_${S.brand}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 
@@ -9796,7 +9855,7 @@ async function promptReebokDropAssignmentModal(filterIds = null) {
     ];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'ALERTA_DROPS_REEBOK');
-    XLSX.writeFile(wb, `ALERTA_DROPS_REEBOK_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    writeModernExcelFile(wb, `ALERTA_DROPS_REEBOK_${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
   $('btnCloseRbkDropModal').onclick = () => {
@@ -10039,7 +10098,7 @@ function exportDropsPivotExcel(pivotData, rawDropRows) {
     ])
   ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detailAoa), 'Detalle_Filas');
-  XLSX.writeFile(wb, `REPORTE_DINAMICO_DROPS_${S.brand}_${S.season}.xlsx`);
+  writeModernExcelFile(wb, `REPORTE_DINAMICO_DROPS_${S.brand}_${S.season}.xlsx`);
 }
 
 function vDrop() {
