@@ -146,11 +146,6 @@ function resolveCanalInicialWithMeta(poStr) {
   if (!raw) return { canal: '', confident: false, reason: 'Sin Purchase Order' };
   const u = raw.toUpperCase();
 
-  // 1. Revisar si el usuario ya asignó y guardó manualmente este PO
-  if (S.poCanalOverrides && S.poCanalOverrides[u]) {
-    return { canal: S.poCanalOverrides[u], confident: true, reason: 'Asignado manualmente' };
-  }
-
   // Limpiar prefijo de temporada (ej. FW26-, FW26Q4-, SS27-, S26-) y analizar el segmento principal del canal
   const cleaned = u
     .replace(/^(FW|SS)\d{2}(Q\d)?[\s._-]*/i, '')
@@ -212,6 +207,11 @@ function resolveCanalInicialWithMeta(poStr) {
     /(?:^|[-_\s])(MS|MARATHON)(?:[-_\s]|$)/.test(cleaned)
   ) {
     return { canal: 'MARATHON', confident: true, reason: 'Regla MARATHON (MS)' };
+  }
+
+  // Revisar asignación manual guardada solo si el PO no tiene regla explícita
+  if (S.poCanalOverrides && S.poCanalOverrides[u]) {
+    return { canal: S.poCanalOverrides[u], confident: true, reason: 'Asignado manualmente' };
   }
 
   return { canal: 'TIENDAS', confident: false, reason: 'PO nuevo sin regla identificada' };
@@ -706,6 +706,12 @@ async function reload() {
     if (rRefUp === '221CSE2' || rCiUp === '221CSE2') {
       if (r['Canal Inicial'] !== 'SPOMA') {
         r['Canal Inicial'] = 'SPOMA';
+        dirty = true;
+      }
+    } else if (rRefUp && (rRefUp.startsWith('PROVEEDOR') || rRefUp.startsWith('PROV '))) {
+      const expectedProvCanal = normalizarCanal(rRefUp);
+      if (expectedProvCanal && r['Canal Inicial'] !== expectedProvCanal) {
+        r['Canal Inicial'] = expectedProvCanal;
         dirty = true;
       }
     } else if (rRefUp && (TIENDAS_ADIDAS.has(rRefUp) || rRefUp.includes('YACS')) && r['Canal Inicial'] !== 'TIENDAS' && String(r.brand || S.brand).toUpperCase().includes('ADI')) {
@@ -5273,9 +5279,6 @@ async function promptReviewPOChannelsModal(poSummaryList, filterMode = 'uncertai
     };
     $('btnConfirmPoReview').onclick = async () => {
       const sessionOverrides = {};
-      m.querySelectorAll('.po-canal-sel').forEach(sel => {
-        editedDraft.set(sel.dataset.po, sel.value);
-      });
       for (const [poKey, chosen] of editedDraft.entries()) {
         if (poKey && chosen) {
           sessionOverrides[poKey] = chosen;
@@ -5682,15 +5685,17 @@ async function processBrandBilling(file, ptsFile = null) {
     // es idéntica al saldo disponible en Compra Inicial (10A). Si son iguales, rige el Canal Inicial del Detalle de Facturación.
     const exactFullSkuBillingSet = new Set();
     if (!isReebok) {
-      const billSkuSizes = new Map(); // codNorm -> Map(tallaNorm -> totalQty)
+      const billSkuSizes = new Map(); // tempNorm|codNorm -> Map(tallaNorm -> totalQty)
       for (const line of consolidatedLines) {
-        if (!billSkuSizes.has(line.codNorm)) billSkuSizes.set(line.codNorm, new Map());
-        const szMap = billSkuSizes.get(line.codNorm);
+        const scKey = `${norm(line.temporada)}|${line.codNorm}`;
+        if (!billSkuSizes.has(scKey)) billSkuSizes.set(scKey, new Map());
+        const szMap = billSkuSizes.get(scKey);
         const tk = normTalla(line.tallaSap || line.gridValue);
         szMap.set(tk, (szMap.get(tk) || 0) + line.qty);
       }
-      for (const [codNorm, bSzMap] of billSkuSizes.entries()) {
-        const rows10 = (rows10AByCod.get(codNorm) || []).filter(r => st(r) === 'o' && Number(r['Cantidad'] || 0) > 0);
+      for (const [scKey, bSzMap] of billSkuSizes.entries()) {
+        const [tNormKey, codNorm] = scKey.split('|');
+        const rows10 = (rows10ABySeasonCod.get(scKey) || []).filter(r => st(r) === 'o' && Number(r['Cantidad'] || 0) > 0);
         if (!rows10.length) continue;
         const initSzMap = new Map();
         for (const r of rows10) {
@@ -5714,7 +5719,7 @@ async function processBrandBilling(file, ptsFile = null) {
             }
           }
           if (allSizesEqual) {
-            exactFullSkuBillingSet.add(codNorm);
+            exactFullSkuBillingSet.add(scKey);
           }
         }
       }
@@ -5767,12 +5772,18 @@ async function processBrandBilling(file, ptsFile = null) {
       const isEcomPo = poUpper.includes('ECOM') || poUpper.includes('WEB ADIDAS') || targetCanalNorm.includes('ecom') || targetCanalNorm.includes('webadidas');
       const wantExtra = norm(line.compraExtra) === 'si' || norm(line.compraExtra) === 'compraextra' || norm(line.compraExtra) === 'x';
 
-      const allSkuRows = [
-        ...(rows10ABySeasonCod.get(`${tempNorm}|${codNorm}`) || []),
-        ...(rows10AByCod.get(codNorm) || [])
-      ].filter((v, idx, arr) => arr.indexOf(v) === idx && st(v) === 'o' && Number(v['Cantidad'] || 0) > 0);
+      // Aislamiento estricto por Temporada: una factura SS27 jamás puede consumir saldos de FW26 (ni viceversa)
+      const sameSeason10A = (rows10ABySeasonCod.get(`${tempNorm}|${codNorm}`) || [])
+        .filter((v, idx, arr) => arr.indexOf(v) === idx && st(v) === 'o' && Number(v['Cantidad'] || 0) > 0);
+      const allSkuRows = tempNorm
+        ? sameSeason10A
+        : (rows10AByCod.get(codNorm) || []).filter((v, idx, arr) => arr.indexOf(v) === idx && st(v) === 'o' && Number(v['Cantidad'] || 0) > 0);
 
-      const allFwSkuRows = (fwRowsByCod.get(codNorm) || []).filter(v => st(v) === 'p' && Number(v['Cantidad'] || 0) > 0);
+      const allFwSkuRows = (fwRowsByCod.get(codNorm) || []).filter(v => {
+        if (st(v) !== 'p' || Number(v['Cantidad'] || 0) <= 0) return false;
+        if (tempNorm && norm(v.season || v['Temporada']) !== tempNorm) return false;
+        return true;
+      });
 
       return {
         line,
@@ -5823,10 +5834,9 @@ async function processBrandBilling(file, ptsFile = null) {
         const rowSeason = baseRow.season || S.season;
         const take = Math.min(avail, lw.rem);
 
-        const isFullSkuExact = !isReebok && exactFullSkuBillingSet.has(lw.codNorm) && Boolean(lw.line.canalInicial);
-        const rowCanalIni = isFullSkuExact
-          ? String(lw.line.canalInicial).trim()
-          : String(baseRow['Canal Inicial'] || resolverCanalInicial(baseRow['Referencia compra'], S.brand) || lw.line.canalInicial || '').trim();
+        const existingBaseCanal = String(baseRow['Canal Inicial'] || resolverCanalInicial(baseRow['Referencia compra'], S.brand) || '').trim();
+        const isFullSkuExact = !isReebok && exactFullSkuBillingSet.has(`${lw.tempNorm}|${lw.codNorm}`) && Boolean(lw.line.canalInicial) && !existingBaseCanal;
+        const rowCanalIni = existingBaseCanal || String(lw.line.canalInicial || '').trim();
         const rowDetalle = String(baseRow['Detalle compra'] || '').trim();
 
         const applyBillingFields = targetRow => {
@@ -5918,10 +5928,19 @@ async function processBrandBilling(file, ptsFile = null) {
 
         const rRefUpper = String(r['Referencia compra'] || '').trim().toUpperCase();
         const rPoUpper = String(r['Purchase order no. (35 char)'] || '').trim().toUpperCase();
-        if (lw.poUpper && rPoUpper && lw.poUpper === rPoUpper) sc += 80;
-        if (lw.isEcomPo && (rRefUpper.includes('WEB ADIDAS') || rRefUpper.includes('ECOM'))) sc += 65;
+        if (lw.poUpper && rPoUpper) {
+          if (lw.poUpper === rPoUpper) sc += 90;
+          else {
+            const poCoreA = lw.poUpper.replace(/^(FW|SS)\d{2}(Q\d)?[\s._-]*/i, '');
+            const poCoreB = rPoUpper.replace(/^(FW|SS)\d{2}(Q\d)?[\s._-]*/i, '');
+            if (poCoreA && poCoreB && (poCoreA === poCoreB || (poCoreA.includes('ECOM') && poCoreB.includes('ECOM')) || (poCoreA.includes('RE_ORDER') && poCoreB.includes('RE_ORDER')) || (poCoreA.includes('REORDER') && poCoreB.includes('REORDER')) || (poCoreA.includes('POLKA') && poCoreB.includes('POLKA')))) {
+              sc += 55;
+            }
+          }
+        }
+        if (lw.isEcomPo && (rRefUpper.includes('WEB ADIDAS') || rRefUpper.includes('ECOM') || rPoUpper.includes('ECOM'))) sc += 65;
 
-        const isFullSkuExactMatch = !isReebok && exactFullSkuBillingSet.has(lw.codNorm);
+        const isFullSkuExactMatch = !isReebok && exactFullSkuBillingSet.has(`${lw.tempNorm}|${lw.codNorm}`);
         if (lw.targetCanalNorm) {
           const rCanRaw = r['Canal Inicial'] || resolverCanalInicial(r['Referencia compra'], S.brand);
           const rCan = norm(rCanRaw);
@@ -6023,7 +6042,7 @@ async function processBrandBilling(file, ptsFile = null) {
         const hasSizeInAnyRow = allSkuRows.some(r => matchSizeInRow(lw, r).matched) || allFwSkuRows.some(r => matchSizeInRow(lw, r).matched);
         let diagReason = 'Sin saldo restante en 10A';
         if (!hasAnySkuRow && !hasFwRow) {
-          diagReason = 'SKU sin compra 10A ni FORWARDER cargada';
+          diagReason = `SKU sin compra 10A ni FORWARDER cargada en ${line.temporada || S.season}`;
         } else if (!hasAnySkuRow && hasFwRow) {
           diagReason = 'Saldo ya asignado en FORWARDER (sin 10A adicional)';
         } else if (!hasSizeInAnyRow) {
