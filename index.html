@@ -123,6 +123,7 @@
 <input type="file" id="fDepcoPts" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fDepcoConsol" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fTiendasDistFinal" accept=".xlsx,.xls,.csv" class="hidden">
+<input type="file" id="fHistBilling" accept=".xlsx,.xls,.csv" class="hidden">
 <div id="modal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"></div>
 <div id="busy" class="hidden fixed inset-0 bg-white/70 z-40 flex items-center justify-center text-sm font-medium">
   <span id="busyMsg" class="bg-white shadow px-4 py-2 rounded"></span>
@@ -436,6 +437,7 @@ const S = {
   sapCatalog: {},
   poCanalOverrides: {},
   billingHistory: { Adidas: [], Reebok: [] },
+  historicalBilling: { Adidas: [], Reebok: [] },
   reebokDropAlerts: [],
   depcoLpnHistory: [],
   tiendasConsolHistory: [],
@@ -669,6 +671,7 @@ async function saveMeta() {
   t.objectStore('meta').put(S.sapCatalog || {}, 'sapCatalog');
   t.objectStore('meta').put(S.poCanalOverrides || {}, 'poCanalOverrides');
   t.objectStore('meta').put(S.billingHistory || { Adidas: [], Reebok: [] }, 'billingHistory');
+  t.objectStore('meta').put(S.historicalBilling || { Adidas: [], Reebok: [] }, 'historicalBilling');
   t.objectStore('meta').put(S.reebokDropAlerts || [], 'reebokDropAlerts');
   t.objectStore('meta').put(S.depcoLpnHistory || [], 'depcoLpnHistory');
   t.objectStore('meta').put(S.tiendasConsolHistory || [], 'tiendasConsolHistory');
@@ -1669,6 +1672,16 @@ async function promptOcType() {
          </div>
        </button>
 
+       <button id="btnChooseHistBilling" class="w-full text-left p-3 border-2 border-slate-200 bg-slate-50/60 rounded-lg hover:border-sky-600 hover:bg-sky-50/50 transition">
+         <div class="font-semibold text-slate-900 flex items-center justify-between gap-2">
+           <span class="flex items-center gap-2"><i data-lucide="history" class="w-4 h-4 text-sky-700"></i> Cargar Facturación Histórica / Año Completo (Solo Gráfico y Registro)</span>
+           <span class="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-800">Sin tocar 10A</span>
+         </div>
+         <div class="text-xs text-slate-600 mt-1">
+           Sube el detalle de facturación de embarques anteriores o de todo el año (<code>Invoice Date</code>, <code>Invoice Number</code>, <code>Delivery</code>, <code>Purchase order no.</code>, <code>Material</code>, <code>Grid Value</code>, <code>Delivery Quantity</code>, <code>Net Price</code>, <code>Net value</code>…) para alimentar el gráfico mensual de <b>Facturación de Marca</b> sin exigir compra 10A previa.
+         </div>
+       </button>
+
        <button id="btnChoosePtsAssign" class="w-full text-left p-3 border rounded-lg hover:border-teal-600 hover:bg-teal-50/50 transition">
          <div class="font-semibold text-slate-900 flex items-center justify-between gap-2">
            <span class="flex items-center gap-2"><i data-lucide="ship" class="w-4 h-4 text-teal-700"></i> 2. Asignar Embarque a FORWARDER (Cargar nuevos PTs COMEX)</span>
@@ -1733,6 +1746,7 @@ async function promptOcType() {
 }
 document.addEventListener('click', e => {
   if (e.target.closest('#btnChooseBillingBrand')) { $('modal').classList.add('hidden'); openBillingWithPtsModal(); }
+  if (e.target.closest('#btnChooseHistBilling')) { $('modal').classList.add('hidden'); $('fHistBilling').click(); }
   if (e.target.closest('#btnChooseDepcoStep1')) { $('modal').classList.add('hidden'); openDepcoLpnStep1Modal(); }
   if (e.target.closest('#btnChooseDepcoStep2')) { $('modal').classList.add('hidden'); $('fDepcoConsol').click(); }
   if (e.target.closest('#btnChooseTiendasDistFinal')) { $('modal').classList.add('hidden'); $('fTiendasDistFinal').click(); }
@@ -5752,6 +5766,7 @@ async function buildFullJsonBackupObject() {
     sapCatalog: S.sapCatalog || {},
     poCanalOverrides: S.poCanalOverrides || {},
     billingHistory: S.billingHistory || { Adidas: [], Reebok: [] },
+    historicalBilling: S.historicalBilling || { Adidas: [], Reebok: [] },
     reebokDropAlerts: S.reebokDropAlerts || [],
     depcoLpnHistory: S.depcoLpnHistory || [],
     tiendasConsolHistory: S.tiendasConsolHistory || [],
@@ -5833,6 +5848,7 @@ async function importJsonBackup(file) {
       if (data.sapCatalog && typeof data.sapCatalog === 'object') S.sapCatalog = { ...data.sapCatalog, ...data.sapCatalog };
       if (data.poCanalOverrides && typeof data.poCanalOverrides === 'object') S.poCanalOverrides = { ...data.poCanalOverrides, ...data.poCanalOverrides };
       if (data.billingHistory && typeof data.billingHistory === 'object') S.billingHistory = { Adidas: [], Reebok: [], ...data.billingHistory };
+      if (data.historicalBilling && typeof data.historicalBilling === 'object') S.historicalBilling = { Adidas: [], Reebok: [], ...data.historicalBilling };
       if (Array.isArray(data.reebokDropAlerts)) S.reebokDropAlerts = data.reebokDropAlerts;
       if (Array.isArray(data.depcoLpnHistory)) S.depcoLpnHistory = data.depcoLpnHistory;
       if (Array.isArray(data.tiendasConsolHistory)) S.tiendasConsolHistory = data.tiendasConsolHistory;
@@ -6478,6 +6494,299 @@ function getDashRowEffectiveDate(r, sub) {
   return r['Fecha de ingreso embarque'] || r['Fecha de entrega'] || r['Fecha de venta'] || '';
 }
 
+function getBrandHistoricalBilling(brand = S.brand) {
+  if (!S.historicalBilling) S.historicalBilling = { Adidas: [], Reebok: [] };
+  if (!Array.isArray(S.historicalBilling[brand])) S.historicalBilling[brand] = [];
+  return S.historicalBilling[brand];
+}
+
+function getAllBrandHistoricalBillingRecords(brand = S.brand) {
+  const hist = getBrandHistoricalBilling(brand);
+  const out = [];
+  for (const batch of hist) {
+    if (!batch || !Array.isArray(batch.records)) continue;
+    for (const rec of batch.records) {
+      out.push({
+        ...rec,
+        batchId: batch.id,
+        uploadedAt: batch.uploadedAt,
+        fileName: batch.fileName || ''
+      });
+    }
+  }
+  return out;
+}
+
+async function loadHistoricalBillingExcel(file) {
+  const brand = S.brand;
+  const isReebok = String(brand).toUpperCase().includes('REEBOK');
+  try {
+    busy(`Cargando detalle de facturación histórico para ${brand} (registro para gráficos y control anual)…`);
+    await tick();
+
+    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
+    let targetSheet = wb.SheetNames[0];
+    if (isReebok) {
+      targetSheet = wb.SheetNames.find(n => norm(n).startsWith('oc') || norm(n).includes('factura')) || wb.SheetNames[0];
+    } else {
+      targetSheet = wb.SheetNames.find(n => norm(n).includes('sheet1') || norm(n).includes('hoja1') || norm(n).includes('fact')) || wb.SheetNames[0];
+    }
+    const raw = XLSX.utils.sheet_to_json(wb.Sheets[targetSheet], { defval: '', raw: true });
+    if (!raw.length) throw new Error('El archivo no contiene filas válidas.');
+
+    const sizeLookup = buildTallaSapLookup();
+    const { tplBySeason, globalTplItems } = getBrandTplCatalogMap(brand);
+    const parseNum = v => Number(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+
+    // Facturas ya registradas previamente en el historial de facturación de esta marca
+    const existingInvoices = new Set();
+    for (const b of getBrandBillingHistory(brand)) {
+      (b.invoices || []).forEach(inv => { if (inv) existingInvoices.add(norm(inv)); });
+    }
+    for (const hb of getBrandHistoricalBilling(brand)) {
+      (hb.invoices || []).forEach(inv => { if (inv) existingInvoices.add(norm(inv)); });
+    }
+
+    const newRecords = [];
+    const seenInFileInvoices = new Set();
+    const skippedDupInvoices = new Set();
+    let skippedDupUnits = 0;
+
+    for (const o of raw) {
+      const matRaw = isReebok
+        ? String(getRowVal(o, ['NEW Material', 'New Material', 'Material', 'Código', 'Codigo']) ?? '').trim()
+        : String(getRowVal(o, ['Material', 'Código', 'Codigo', 'SAP']) ?? '').trim();
+      const codNorm = norm(matRaw);
+      if (!codNorm) continue;
+
+      const qty = isReebok
+        ? parseNum(getRowVal(o, ['Final Delivery QTY TOTAL', 'Final Delivery QTY', 'Delivery Quantity', 'Delivery quantity', 'Cantidad', 'QTY']))
+        : parseNum(getRowVal(o, ['Delivery Quantity', 'Delivery quantity', 'Invoiced Quantity', 'Final Delivery QTY TOTAL', 'Cantidad', 'QTY']));
+      if (qty <= 0) continue;
+
+      const invNum = isReebok
+        ? String(getRowVal(o, ['No FACTURA ', 'No FACTURA', 'Invoice Number', 'Factura']) ?? '').trim()
+        : String(getRowVal(o, ['Invoice Number', 'Factura', 'No FACTURA']) ?? '').trim();
+      const invNorm = norm(invNum);
+
+      if (invNorm && existingInvoices.has(invNorm)) {
+        skippedDupInvoices.add(invNum);
+        skippedDupUnits += qty;
+        continue;
+      }
+
+      const invDate = fdate(getRowVal(o, ['Invoice Date', 'FECHA DE FACTURA', 'Fecha de factura', 'Additional Date']));
+      const ptRaw = isReebok
+        ? normalizePtId(getRowVal(o, ['Sales Order 1', 'Sales Document(ORDER NUMBER)', 'Sales Document', 'Delivery', 'PT']))
+        : normalizePtId(getRowVal(o, ['Delivery', 'Sales Document(ORDER NUMBER)', 'Sales Document', 'PT', 'Entrega']));
+      const poRaw = isReebok
+        ? String(getRowVal(o, ['Purchase No', 'Purchase order no.', 'Purchase order no. (35 char)', 'Temporada']) ?? '').trim()
+        : String(getRowVal(o, ['Purchase order no.', 'Purchase order no. (35 char)', 'Purchase Order', 'PO']) ?? '').trim();
+      const gridVal = String(getRowVal(o, ['Grid Value', 'Talla marca', 'Talla Marca']) ?? '').trim();
+      const explicitSap = String(getRowVal(o, ['TALLA SAP', 'Talla SAP']) ?? '').trim();
+      const netPrice = isReebok
+        ? parseNum(getRowVal(o, ['Net price Round', 'Net Price', 'Net Without Round', 'FOB']))
+        : parseNum(getRowVal(o, ['Net Price', 'Net price', 'FOB', 'FOB MARCA']));
+      const netValRaw = parseNum(getRowVal(o, ['Net value', 'Net value (DN)', 'Net value Round (DN)', 'Valor Neto']));
+      const netVal = netValRaw > 0 ? netValRaw : Math.round(netPrice * qty * 10000) / 10000;
+
+      const tempExplicit = String(getRowVal(o, ['TEMPORADA', 'Temporada', 'Season']) ?? '').trim();
+      const seasonDet = tempExplicit || extractSeasonFromPO(poRaw, S.season);
+      const seasonTpl = tplBySeason[norm(seasonDet)] || globalTplItems;
+      const tplItem = seasonTpl ? seasonTpl[codNorm] : null;
+      const grupo = normalizarGrupo((tplItem && tplItem.grupo) ? tplItem.grupo : String(getRowVal(o, ['GRUPO', 'Grupo']) ?? '').trim());
+
+      const tallaSap = resolveTallaSapFromGrid(gridVal, explicitSap, sizeLookup, [], {
+        brand,
+        material: matRaw,
+        grupo
+      });
+
+      const explicitCanalCol = String(getRowVal(o, ['CANAL INICIAL', 'Canal Inicial', 'CANAL']) ?? '').trim();
+      const poOverrideVal = poRaw ? (S.poCanalOverrides && S.poCanalOverrides[poRaw.toUpperCase()]) : '';
+      const canalInicial = explicitCanalCol || poOverrideVal || (poRaw ? resolveCanalInicialFromPO(poRaw) : '');
+
+      const embFromCol = String(getRowVal(o, ['EMBARQUE', 'Embarque', 'Nº de embarque']) ?? '').trim();
+      const embarque = embFromCol || extractEmbNameFromFileName(file && file.name) || 'HISTORIAL FACTURACIÓN';
+
+      const detRaw = String(getRowVal(o, ['COMPRA EXTRA', 'DETALLE DE COMPRA', 'Detalle compra']) ?? '').trim().toUpperCase();
+      const detalleCompra = (detRaw === 'SI' || detRaw === 'X' || detRaw === 'COMPRA EXTRA') ? 'COMPRA EXTRA' : 'COMPRA CANAL';
+
+      if (invNum) seenInFileInvoices.add(invNum);
+
+      newRecords.push({
+        invoiceNumber: invNum,
+        invoiceDate: invDate,
+        ptKey: ptRaw,
+        poNumber: poRaw,
+        material: matRaw,
+        tallaSap,
+        gridValue: gridVal,
+        qty,
+        netPrice,
+        netValue: netVal,
+        temporada: seasonDet,
+        grupo,
+        canalInicial,
+        embarque,
+        detalleCompra
+      });
+    }
+
+    busy();
+    if (!newRecords.length) {
+      return modal(
+        'Sin facturas nuevas por registrar',
+        skippedDupInvoices.size > 0
+          ? `Todas las facturas de este archivo (${fn(skippedDupInvoices.size)} factura(s) · ${fn(skippedDupUnits)} u.) ya existían registradas en el historial de <b>${esc(brand)}</b>.`
+          : 'No se encontraron filas facturadas válidas en el archivo.'
+      );
+    }
+
+    const totalNewUnits = newRecords.reduce((a, r) => a + r.qty, 0);
+    const totalNewFob = newRecords.reduce((a, r) => a + r.netValue, 0);
+    const embsDetected = [...new Set(newRecords.map(r => r.embarque).filter(Boolean))];
+
+    const ch = await modal(
+      `Registrar Facturación Histórica · ${esc(brand)}`,
+      `<div class="space-y-3 text-slate-700">
+         <p>Se registrarán <b>${fn(newRecords.length)} líneas</b> de <b>${fn(seenInFileInvoices.size)} factura(s)</b> en el historial de facturación de <b>${esc(brand)}</b> para alimentar el gráfico mensual de <b>Facturación de Marca</b>:</p>
+         <div class="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs space-y-1">
+           <div>📦 <b>Unidades facturadas:</b> <span class="font-bold">${fn(totalNewUnits)} unid.</span> · <b>FOB Neto:</b> <span class="font-mono font-bold">${fmoney(totalNewFob)}</span></div>
+           <div>🚢 <b>Embarques detectados:</b> <b>${esc(embsDetected.join(', ') || 'Sin embarque')}</b></div>
+         </div>
+         <div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs">
+           ✓ <b>No requiere saldo 10A previo</b> ni modifica el inventario 10A/P24 de tus temporadas activas. Sirve como registro histórico completo del año para comparar facturación vs. ingreso real.
+         </div>
+         ${skippedDupInvoices.size > 0 ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs">
+           🛡️ Se omitieron <b>${fn(skippedDupInvoices.size)} factura(s)</b> (${fn(skippedDupUnits)} u.) ya registradas anteriormente para evitar duplicados.
+         </div>` : ''}
+       </div>`,
+      [['Cancelar', 'c'], ['Guardar en Historial de Facturación', 'ok', 1]]
+    );
+    if (ch !== 'ok') return;
+
+    busy('Guardando historial de facturación…');
+    await tick();
+    const histArr = getBrandHistoricalBilling(brand);
+    histArr.unshift({
+      id: 'HBILL_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+      brand,
+      uploadedAt: new Date().toLocaleString('es-EC', { dateStyle: 'short', timeStyle: 'short' }),
+      fileName: file ? file.name : '',
+      invoices: [...seenInFileInvoices],
+      records: newRecords
+    });
+    await saveMeta();
+    render();
+    busy();
+
+    modal(
+      'Facturación Histórica Registrada',
+      `Se agregaron <b>${fn(newRecords.length)} líneas</b> (<b>${fn(totalNewUnits)} unidades</b>) al historial de facturación de <b>${esc(brand)}</b>. El gráfico mensual de <b>Facturación de Marca</b> en el <b>Dashboard</b> ya refleja esta información.`
+    );
+  } catch (e) {
+    busy();
+    modal('Error al cargar facturación histórica', esc(e.message || e));
+  }
+}
+
+function buildBilledBucketsFromBillingHistory(brand, activeChartYear, chartMetric, filters) {
+  const { grupo, canalGroup, canal, canalMode } = filters;
+  const buckets = Array.from({ length: 12 }, () => ({ saldos: 0, ss: 0, fw: 0, extra: 0 }));
+
+  // 1. Registros cargados desde Detalle de Facturación (flujo principal 10A -> P24)
+  const billRows = getAllBrandBillingRows(brand);
+  const isRbk = String(brand).toUpperCase().includes('REEBOK');
+  const codIdx = isRbk ? 8 : 7;
+  const qtyIdx = isRbk ? 11 : 10;
+  const netValIdx = isRbk ? 16 : 12;
+  const tempIdx = isRbk ? 28 : 24;
+  const grpIdx = isRbk ? 24 : 20;
+  const canalIdx = isRbk ? 7 : 6;
+  const dateIdx = isRbk ? 4 : 1;
+  const poIdx = isRbk ? 6 : 5;
+  const detIdx = isRbk ? 30 : 26;
+
+  const seenInvoiceRecordKeys = new Set();
+
+  for (const r of billRows) {
+    const c = r.cells || [];
+    const cod = String(c[codIdx] || '').trim();
+    const qty = Number(c[qtyIdx] || 0);
+    if (!cod || qty <= 0) continue;
+
+    const grpVal = normalizarGrupo(c[grpIdx]);
+    if (grupo && grpVal !== grupo) continue;
+
+    const cIniVal = String(c[canalIdx] || '').trim().toUpperCase();
+    const pseudoRow = {
+      'Canal Inicial': cIniVal,
+      'Canal Final': '',
+      'Referencia compra': cIniVal,
+      'Temporada': c[tempIdx] || '',
+      'Purchase order no. (35 char)': c[poIdx] || '',
+      'Detalle compra': c[detIdx] || ''
+    };
+
+    if (canalGroup && getDashInitialChannelGroup(pseudoRow) !== canalGroup) continue;
+    if (canal && getDashRowCanal(pseudoRow, canalMode) !== canal) continue;
+
+    const invStr = String(c[3] || '').trim();
+    const dtStr = String(c[dateIdx] || '').trim();
+    const ym = parseYearMonth(dtStr);
+    if (!ym || ym.year !== activeChartYear || ym.month < 1 || ym.month > 12) continue;
+
+    const val = chartMetric === 'fob'
+      ? (Number(c[netValIdx]) || 0)
+      : qty;
+    if (val <= 0) continue;
+
+    const seg = classifyDashChartSegment(pseudoRow, activeChartYear);
+    buckets[ym.month - 1][seg] += val;
+    if (invStr) seenInvoiceRecordKeys.add(`${norm(invStr)}|${norm(cod)}|${ym.year}-${ym.month}`);
+  }
+
+  // 2. Registros históricos de facturación subidos directamente para todo el año
+  const histRecords = getAllBrandHistoricalBillingRecords(brand);
+  for (const hr of histRecords) {
+    const qty = Number(hr.qty || 0);
+    if (!hr.material || qty <= 0) continue;
+
+    const grpVal = normalizarGrupo(hr.grupo);
+    if (grupo && grpVal !== grupo) continue;
+
+    const cIniVal = String(hr.canalInicial || '').trim().toUpperCase();
+    const pseudoRow = {
+      'Canal Inicial': cIniVal,
+      'Canal Final': '',
+      'Referencia compra': cIniVal,
+      'Temporada': hr.temporada || '',
+      'Purchase order no. (35 char)': hr.poNumber || '',
+      'Detalle compra': hr.detalleCompra || ''
+    };
+
+    if (canalGroup && getDashInitialChannelGroup(pseudoRow) !== canalGroup) continue;
+    if (canal && getDashRowCanal(pseudoRow, canalMode) !== canal) continue;
+
+    const ym = parseYearMonth(hr.invoiceDate);
+    if (!ym || ym.year !== activeChartYear || ym.month < 1 || ym.month > 12) continue;
+
+    const dedupKey = `${norm(hr.invoiceNumber)}|${norm(hr.material)}|${ym.year}-${ym.month}`;
+    if (hr.invoiceNumber && seenInvoiceRecordKeys.has(dedupKey)) continue;
+
+    const val = chartMetric === 'fob'
+      ? (Number(hr.netValue) || (Number(hr.netPrice || 0) * qty))
+      : qty;
+    if (val <= 0) continue;
+
+    const seg = classifyDashChartSegment(pseudoRow, activeChartYear);
+    buckets[ym.month - 1][seg] += val;
+  }
+
+  return buckets;
+}
+
 let lastDashExportPayload = null;
 
 function exportDashSummaryExcel() {
@@ -6912,7 +7221,13 @@ async function vDash() {
   const chartMetric = df.chartMetric === 'fob' ? 'fob' : 'units';
 
   const makeEmptyBuckets = () => Array.from({ length: 12 }, () => ({ saldos: 0, ss: 0, fw: 0, extra: 0 }));
-  const billedBuckets = makeEmptyBuckets();
+  // 1. Gráfico Facturación: exclusivamente desde Detalle de Facturación (y/o facturación histórica cargada)
+  const billedBuckets = buildBilledBucketsFromBillingHistory(S.brand, activeChartYear, chartMetric, {
+    grupo: df.grupo,
+    canalGroup: df.canalGroup,
+    canal: df.canal,
+    canalMode: df.canalMode
+  });
   const realIngresosBuckets = makeEmptyBuckets();
 
   for (const r of allBrandRowsForCharts) {
@@ -6921,7 +7236,13 @@ async function vDash() {
     if (df.canal && getDashRowCanal(r, df.canalMode) !== df.canal) continue;
 
     const k = st(r);
-    if (k !== 'p' && k !== 'dep') continue;
+    if (k !== 'p') continue;
+
+    // 2. Gráfico Ingresos Reales: solo con embarque asignado (!= FORWARDER) y Canal Final definido (!= DEPCO)
+    const embUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
+    const cFinUp = normalizarCanal(r['Canal Final']);
+    const isRealIngreso = Boolean(embUp) && embUp !== 'FORWARDER' && Boolean(cFinUp) && cFinUp !== 'DEPCO';
+    if (!isRealIngreso) continue;
 
     const val = chartMetric === 'fob'
       ? Number(r['Valor Neto'] || calcValorNeto(r))
@@ -6929,24 +7250,10 @@ async function vDash() {
     if (val <= 0) continue;
 
     const seg = classifyDashChartSegment(r, activeChartYear);
-
-    // 1. Gráfico Facturación: toda la mercadería facturada por la marca según Fecha de factura
-    const billDateRaw = r['Fecha de factura'] || r['Fecha de ingreso embarque'] || '';
-    const ymBill = parseYearMonth(billDateRaw);
-    if (ymBill && ymBill.year === activeChartYear && ymBill.month >= 1 && ymBill.month <= 12) {
-      billedBuckets[ymBill.month - 1][seg] += val;
-    }
-
-    // 2. Gráfico Ingresos Reales: solo con embarque asignado (!= FORWARDER) y Canal Final definido (!= DEPCO)
-    const embUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
-    const cFinUp = normalizarCanal(r['Canal Final']);
-    const isRealIngreso = (k === 'p') && Boolean(embUp) && embUp !== 'FORWARDER' && Boolean(cFinUp) && cFinUp !== 'DEPCO';
-    if (isRealIngreso) {
-      const ingDateRaw = r['Fecha de ingreso embarque'] || r['Fecha de factura'] || '';
-      const ymIng = parseYearMonth(ingDateRaw);
-      if (ymIng && ymIng.year === activeChartYear && ymIng.month >= 1 && ymIng.month <= 12) {
-        realIngresosBuckets[ymIng.month - 1][seg] += val;
-      }
+    const ingDateRaw = r['Fecha de ingreso embarque'] || r['Fecha de factura'] || '';
+    const ymIng = parseYearMonth(ingDateRaw);
+    if (ymIng && ymIng.year === activeChartYear && ymIng.month >= 1 && ymIng.month <= 12) {
+      realIngresosBuckets[ymIng.month - 1][seg] += val;
     }
   }
 
@@ -10416,6 +10723,7 @@ $('fDepcoPts').onchange = e => {
 $('fDepcoConsol').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) processDepcoConsolidatedOc(f); };
 $('fTiendasDistFinal').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) loadTiendasFinalDistribution(f); };
 $('fJsonImport').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importJsonBackup(f); };
+$('fHistBilling').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) await loadHistoricalBillingExcel(f); };
 $('fBrandLogo').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) handleLogoUpload(f); };
 $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) loadPresentationTemplate(f); };
 (async () => {
@@ -10439,6 +10747,10 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     const savedBillingHist = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('billingHistory'));
     if (savedBillingHist && typeof savedBillingHist === 'object') {
       S.billingHistory = { Adidas: [], Reebok: [], ...savedBillingHist };
+    }
+    const savedHistBilling = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('historicalBilling'));
+    if (savedHistBilling && typeof savedHistBilling === 'object') {
+      S.historicalBilling = { Adidas: [], Reebok: [], ...savedHistBilling };
     }
     const savedRbkDrops = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('reebokDropAlerts'));
     if (Array.isArray(savedRbkDrops)) S.reebokDropAlerts = savedRbkDrops;
