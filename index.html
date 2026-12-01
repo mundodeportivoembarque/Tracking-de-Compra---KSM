@@ -7425,6 +7425,57 @@ function exportCorpExcel() {
   writeModernExcelFile(wb, `RESUMEN_INGRESOS_MENSUAL_${brand}_${year}.xlsx`);
 }
 
+const DEFAULT_CALENDAR_URL = 'https://mundodeportivoembarque.github.io/Calendario-Embarques-V2./?area=planificacion';
+
+function getCalendarBaseUrl() {
+  try {
+    const saved = localStorage.getItem('ksm_calendar_url_v1');
+    if (saved && saved.trim()) return saved.trim();
+  } catch (e) {}
+  return DEFAULT_CALENDAR_URL;
+}
+
+function openShipmentInCalendar(embName, brandName = S.brand) {
+  const cleanEmb = String(embName || '').trim();
+  if (!cleanEmb || cleanEmb.toUpperCase() === 'FORWARDER' || cleanEmb.toUpperCase() === 'SIN NOMBRE EMBARQUE') return;
+  const base = getCalendarBaseUrl();
+  try {
+    const u = new URL(base);
+    if (!u.searchParams.get('area')) u.searchParams.set('area', 'planificacion');
+    u.searchParams.set('embarque', cleanEmb);
+    if (brandName) u.searchParams.set('marca', String(brandName).toUpperCase());
+    window.open(u.toString(), '_blank', 'noopener');
+  } catch (e) {
+    const sep = base.includes('?') ? '&' : '?';
+    window.open(`${base}${sep}embarque=${encodeURIComponent(cleanEmb)}&marca=${encodeURIComponent(String(brandName || '').toUpperCase())}`, '_blank', 'noopener');
+  }
+}
+
+async function promptConfigureCalendarUrl() {
+  const cur = getCalendarBaseUrl();
+  const res = await modal(
+    'Conexión con Calendario de Embarques (GitHub Pages)',
+    `<div class="space-y-3 text-slate-700">
+       <p class="text-xs text-slate-600">Al hacer clic en cualquier embarque (ej. <code>PANAMA 70</code>) en <b>Ingresos por Mes</b>, se abrirá directamente en tu Calendario de Embarques mostrando su cronograma, fecha de ingreso a CD, microprocesos y arribos.</p>
+       <div>
+         <label class="block text-xs font-semibold text-slate-700 mb-1">URL del Calendario de Embarques (con parámetro <code>?area=...</code>)</label>
+         <input type="url" id="inpCalUrl" class="border rounded px-3 py-2 text-xs font-mono w-full bg-white" value="${esc(cur)}">
+       </div>
+       <div class="flex flex-wrap gap-1.5 text-[11px]">
+         <span class="text-slate-500 mr-1">Accesos rápidos de área:</span>
+         <button type="button" class="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 font-semibold" onclick="$('inpCalUrl').value='https://mundodeportivoembarque.github.io/Calendario-Embarques-V2./?area=planificacion'">Planificación</button>
+         <button type="button" class="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 font-semibold" onclick="$('inpCalUrl').value='https://mundodeportivoembarque.github.io/Calendario-Embarques-V2./?area=comex'">COMEX</button>
+         <button type="button" class="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 font-semibold" onclick="$('inpCalUrl').value='https://mundodeportivoembarque.github.io/Calendario-Embarques-V2./?area=cd'">Logística / CD</button>
+       </div>
+     </div>`,
+    [['Cancelar', 'c'], ['Guardar Enlace', 'ok', 1]]
+  );
+  if (res === 'ok' && $('inpCalUrl')) {
+    const val = $('inpCalUrl').value.trim() || DEFAULT_CALENDAR_URL;
+    try { localStorage.setItem('ksm_calendar_url_v1', val); } catch (e) {}
+  }
+}
+
 async function vCorp() {
   const view = $('view');
   view.innerHTML = `<div class="p-8 text-center text-sm text-slate-500">Calculando consolidado mensual corporativo…</div>`;
@@ -7599,6 +7650,9 @@ async function vCorp() {
         <select id="selCorpYear" class="border rounded-md px-3 py-1.5 text-sm font-semibold bg-white text-slate-800">
           ${availableYears.map(y => `<option value="${y}" ${y === selYear ? 'selected' : ''}>Año ${y}</option>`).join('')}
         </select>
+        <button type="button" onclick="promptConfigureCalendarUrl()" class="btn !bg-sky-50 !text-sky-900 !border-sky-200 hover:!bg-sky-100" title="Configurar enlace al Calendario de Embarques en GitHub Pages">
+          <i data-lucide="calendar-check-2" class="w-4 h-4 text-sky-700"></i>Calendario
+        </button>
         <button type="button" onclick="exportCorpExcel()" class="btn !bg-emerald-700 !text-white !border-emerald-700">
           <i data-lucide="file-spreadsheet" class="w-4 h-4"></i>Exportar Resumen Anual
         </button>
@@ -7634,12 +7688,20 @@ async function vCorp() {
               const hasActivity = m.p24Units > 0 || m.o10aUnits > 0;
               const isExpanded = S.corp.expandedMonth === m.idx;
               const embBadges = m.embArr.length
-                ? m.embArr.map(e => `
-                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-900 border border-emerald-200 mr-1 mb-1" title="Temporada: ${esc(e.season)}${e.fechaIngreso ? ' · Ingreso: ' + esc(e.fechaIngreso) : ''} · FOB: ${fmoney(e.fob)}">
+                ? m.embArr.map(e => {
+                    const isRealEmb = e.emb && e.emb.toUpperCase() !== 'FORWARDER' && e.emb.toUpperCase() !== 'SIN NOMBRE EMBARQUE';
+                    if (!isRealEmb) {
+                      return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-amber-50 text-amber-900 border border-amber-200 mr-1 mb-1" title="En tránsito Forwarder · FOB: ${fmoney(e.fob)}">
+                        <span>${esc(e.emb)}</span>
+                        <span class="text-[11px] font-bold text-amber-700">(${fn(e.units)})</span>
+                      </span>`;
+                    }
+                    return `<button type="button" onclick="event.stopPropagation(); openShipmentInCalendar('${esc(e.emb)}', '${esc(S.brand)}')" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-900 border border-emerald-300 hover:bg-emerald-600 hover:text-white hover:border-emerald-600 transition cursor-pointer mr-1 mb-1 group" title="Clic para abrir ${esc(e.emb)} en Calendario de Embarques · Temp: ${esc(e.season)}${e.fechaIngreso ? ' · Ingreso: ' + esc(e.fechaIngreso) : ''} · FOB: ${fmoney(e.fob)}">
                       <span>${esc(e.emb)}</span>
-                      <span class="text-[11px] font-bold text-emerald-700">(${fn(e.units)})</span>
-                    </span>
-                  `).join('')
+                      <span class="text-[11px] font-bold text-emerald-700 group-hover:text-emerald-100">(${fn(e.units)})</span>
+                      <i data-lucide="external-link" class="w-3 h-3 opacity-70 group-hover:opacity-100"></i>
+                    </button>`;
+                  }).join('')
                 : `<span class="text-xs text-slate-400 italic">${m.o10aUnits > 0 ? 'Pendiente de embarque' : '—'}</span>`;
 
               const detailRow = (isExpanded && m.embArr.length) ? `
@@ -7651,8 +7713,11 @@ async function vCorp() {
                     <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                       ${m.embArr.map(e => `
                         <div class="bg-white border rounded-md p-2.5 text-xs shadow-2xs">
-                          <div class="flex items-center justify-between font-bold text-slate-900">
-                            <span class="text-indigo-950">${esc(e.emb)}</span>
+                          <div class="flex items-center justify-between font-bold text-slate-900 gap-2">
+                            <button type="button" onclick="event.stopPropagation(); openShipmentInCalendar('${esc(e.emb)}', '${esc(S.brand)}')" class="inline-flex items-center gap-1 text-indigo-800 hover:text-indigo-600 hover:underline text-left cursor-pointer" title="Abrir en Calendario de Embarques">
+                              <span>${esc(e.emb)}</span>
+                              <i data-lucide="external-link" class="w-3 h-3"></i>
+                            </button>
                             <span class="text-emerald-700 num">${fn(e.units)} unid.</span>
                           </div>
                           <div class="text-slate-500 mt-1 flex flex-wrap justify-between gap-1">
