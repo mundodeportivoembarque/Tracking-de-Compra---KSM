@@ -446,7 +446,7 @@ const S = {
   dropTab: { viewMode: 'pivot', q: '', canal: '', factura: '', expandedSku: null },
   counts: {},
   f: { q: '', etapa: '', detalle: '', canal: '', canalFinal: '', embarque: '', quincena: '', precioCambio: '' },
-  dashF: { grupo: '', canal: '', canalMode: 'effective', etapa: '' },
+  dashF: { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: 'units', chartYear: '' },
   corp: { year: '', scope: 'season', expandedMonth: null },
   page: 1,
   size: 50
@@ -6191,7 +6191,7 @@ function renderMain() {
   const mastersTotal = (tplCount > 0 ? 1 : 0) + (sizeCount > 0 ? 1 : 0) + (sapBrandCount > 0 ? 1 : 0);
 
   const tabs = [
-    ['dash', 'Resumen', 'layout-dashboard', ''],
+    ['dash', 'Dashboard', 'layout-dashboard', ''],
     ['sku', 'Trazabilidad SKU', 'route', ''],
     ['corp', 'Ingresos por Mes', 'calendar-range', ''],
     ['mx', 'Matriz de seguimiento', 'table', ''],
@@ -6436,8 +6436,27 @@ function getDashRowCanal(r, mode = 'effective') {
   return cFin || cIni || 'SIN CANAL';
 }
 
+const DASH_INITIAL_CHANNEL_GROUPS = [
+  { key: 'KEY ACCOUNT', label: 'KEY ACCOUNT', members: new Set(['MARATHON', 'TAF', 'WEB', 'EXPLORER', 'OUTLET', 'TELESHOP']) },
+  { key: 'FRANQUICIA', label: 'FRANQUICIA', members: new Set(['TIENDAS', 'WEB ADIDAS TIENDAS']) },
+  { key: 'WHOLESALE', label: 'WHOLESALE', members: new Set(['MAYORISTA', 'KAO', 'EDCA']) },
+  { key: 'PROVEEDOR', label: 'PROVEEDOR', isProvider: true }
+];
+
+function getDashInitialChannelGroup(r) {
+  const cIni = String(r['Canal Inicial'] || resolverCanalInicial(r['Referencia compra'], S.brand) || '').trim().toUpperCase();
+  if (!cIni) return 'OTROS / SIN CANAL';
+  if (cIni.startsWith('PROVEEDOR') || cIni.startsWith('PROV ') || cIni.startsWith('PROV_')) return 'PROVEEDOR';
+  for (const grp of DASH_INITIAL_CHANNEL_GROUPS) {
+    if (grp.members && grp.members.has(cIni)) return grp.key;
+  }
+  return 'OTROS / SIN CANAL';
+}
+
 function getDashSubStage(r) {
   const k = st(r);
+  const cFin = normalizarCanal(r['Canal Final']);
+  if (k === 'dep' || cFin === 'DEPCO') return 'depco';
   if (k === 'o') {
     const det = String(r['Detalle compra'] || '').toUpperCase();
     return det === 'COMPRA EXTRA' ? '10a_extra' : '10a_canal';
@@ -6446,18 +6465,27 @@ function getDashSubStage(r) {
     const emb = String(r['EMBARQUE'] || '').trim().toUpperCase();
     return (!emb || emb === 'FORWARDER') ? 'p24_fw' : 'p24_emb';
   }
-  if (k === 'dep') return 'depco';
   return 'drop';
+}
+
+function getDashRowEffectiveDate(r, sub) {
+  if (sub === 'p24_fw') {
+    return r['Fecha de factura'] || r['Fecha de ingreso embarque'] || r['Fecha de entrega'] || '';
+  }
+  if (sub === 'p24_emb' || sub === 'depco') {
+    return r['Fecha de ingreso embarque'] || r['Fecha de factura'] || r['Fecha de entrega'] || '';
+  }
+  return r['Fecha de ingreso embarque'] || r['Fecha de entrega'] || r['Fecha de venta'] || '';
 }
 
 let lastDashExportPayload = null;
 
 function exportDashSummaryExcel() {
-  if (!lastDashExportPayload) return modal('Sin datos', 'No hay información en el resumen para exportar.');
-  const { brand, season, filtersLabel, stageRows, groupBreakdown, canalBreakdown } = lastDashExportPayload;
+  if (!lastDashExportPayload) return modal('Sin datos', 'No hay información en el Dashboard para exportar.');
+  const { brand, season, filtersLabel, stageRows, groupBreakdown, canalGroupBreakdown, canalBreakdown } = lastDashExportPayload;
   const wb = XLSX.utils.book_new();
   const aoaStages = [
-    [`RESUMEN EJECUTIVO DE SALDOS · ${brand.toUpperCase()} ${season.toUpperCase()}`],
+    [`DASHBOARD EJECUTIVO DE SALDOS · ${brand.toUpperCase()} ${season.toUpperCase()}`],
     [`Filtros aplicados: ${filtersLabel}`],
     [],
     ['Etapa / Estado de Saldo', 'Detalle', 'Unidades', 'Dólares FOB ($)', '% Unidades', '% Dólares'],
@@ -6465,8 +6493,19 @@ function exportDashSummaryExcel() {
       s.label, s.desc, s.units, Math.round(s.fob * 100) / 100, s.pctUnitsStr, s.pctFobStr
     ])
   ];
+  const aoaCanalGroups = [
+    ['Agrupación Canal Inicial', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado (Unid.)', 'Nacionalizado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
+    ...canalGroupBreakdown.map(g => [
+      g.name, g.totU, Math.round(g.totF * 100) / 100,
+      g.p24EmbU, Math.round(g.p24EmbF * 100) / 100,
+      g.p24FwU, Math.round(g.p24FwF * 100) / 100,
+      g.depU, Math.round(g.depF * 100) / 100,
+      g.s10U, Math.round(g.s10F * 100) / 100,
+      g.dropU, Math.round(g.dropF * 100) / 100
+    ])
+  ];
   const aoaGroups = [
-    ['Grupo', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'P24 Embarcado (Unid.)', 'P24 Embarcado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
+    ['Grupo', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado (Unid.)', 'Nacionalizado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
     ...groupBreakdown.map(g => [
       g.name, g.totU, Math.round(g.totF * 100) / 100,
       g.p24EmbU, Math.round(g.p24EmbF * 100) / 100,
@@ -6477,7 +6516,7 @@ function exportDashSummaryExcel() {
     ])
   ];
   const aoaCanals = [
-    ['Canal', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'P24 Embarcado (Unid.)', 'P24 Embarcado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
+    ['Canal', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado (Unid.)', 'Nacionalizado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
     ...canalBreakdown.map(c => [
       c.name, c.totU, Math.round(c.totF * 100) / 100,
       c.p24EmbU, Math.round(c.p24EmbF * 100) / 100,
@@ -6488,42 +6527,197 @@ function exportDashSummaryExcel() {
     ])
   ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaStages), 'Saldos_Por_Etapa');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaCanalGroups), 'Por_Agrupacion_Canal');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaGroups), 'Por_Grupo');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaCanals), 'Por_Canal');
-  writeModernExcelFile(wb, `RESUMEN_SALDOS_${brand}_${season}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  writeModernExcelFile(wb, `DASHBOARD_SALDOS_${brand}_${season}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
-function vDash() {
-  const df = S.dashF || (S.dashF = { grupo: '', canal: '', canalMode: 'effective', etapa: '' });
+function classifyDashChartSegment(r, chartYearStr) {
+  const det = String(r['Detalle compra'] || '').trim().toUpperCase();
+  if (det === 'COMPRA EXTRA') return 'extra';
+  const temp = String(r['Temporada'] || r.season || '').trim().toUpperCase();
+  const yrShort = parseInt(String(chartYearStr || new Date().getFullYear()).slice(-2), 10);
+  const mSeason = temp.match(/^(FW|SS)(\d{2})/);
+  if (mSeason) {
+    const prefix = mSeason[1];
+    const sYr = parseInt(mSeason[2], 10);
+    if (!isNaN(yrShort) && !isNaN(sYr) && sYr < yrShort) return 'saldos';
+    return prefix === 'SS' ? 'ss' : 'fw';
+  }
+  if (temp.includes('SALDO')) return 'saldos';
+  if (temp.startsWith('SS')) return 'ss';
+  if (temp.startsWith('FW')) return 'fw';
+  return 'saldos';
+}
+
+function buildDashMonthlyChartSvg(title, subtitle, badgeText, badgeCls, monthBuckets, maxVal, metric, chartId) {
+  const shortMonths = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+  const segDefs = [
+    { key: 'saldos', label: 'Saldos', color: '#64748b' },
+    { key: 'ss', label: 'Spring Summer (SS)', color: '#0284c7' },
+    { key: 'fw', label: 'Fall Winter (FW)', color: '#0f1e36' },
+    { key: 'extra', label: 'Compras Extra', color: '#d97706' }
+  ];
+
+  const fmtVal = v => metric === 'fob'
+    ? (v >= 1000000 ? '$' + (v / 1000000).toFixed(2) + 'M' : v >= 1000 ? '$' + Math.round(v / 1000).toLocaleString('es') + 'k' : fmoney(v))
+    : (v >= 1000 ? fn(Math.round(v)) : fn(v));
+
+  const fmtFullVal = v => metric === 'fob' ? fmoney(v) : `${fn(v)} unid.`;
+
+  const safeMax = maxVal > 0 ? maxVal * 1.14 : 100;
+  const W = 920, H = 240;
+  const padL = 62, padR = 18, padT = 24, padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const slotW = plotW / 12;
+  const barW = Math.min(38, slotW * 0.56);
+
+  // Gridlines (4 levels)
+  let gridSvg = '';
+  for (let i = 0; i <= 4; i++) {
+    const ratio = i / 4;
+    const y = padT + plotH - (ratio * plotH);
+    const val = safeMax * ratio;
+    gridSvg += `
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${i === 0 ? '#94a3b8' : '#e2e8f0'}" stroke-width="${i === 0 ? '1.3' : '1'}" ${i > 0 ? 'stroke-dasharray="3,3"' : ''}/>
+      <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="#64748b" font-family="JetBrains Mono, monospace">${esc(fmtVal(val))}</text>
+    `;
+  }
+
+  let barsSvg = '';
+  for (let m = 0; m < 12; m++) {
+    const b = monthBuckets[m];
+    const cx = padL + slotW * m + slotW / 2;
+    const x = cx - barW / 2;
+    let curY = padT + plotH;
+    const totalM = segDefs.reduce((acc, s) => acc + (b[s.key] || 0), 0);
+
+    const tipParts = [`${MESES_ES[m]}: ${fmtFullVal(totalM)}`];
+    for (const s of segDefs) {
+      const v = b[s.key] || 0;
+      if (v <= 0) continue;
+      const segH = (v / safeMax) * plotH;
+      curY -= segH;
+      tipParts.push(`• ${s.label}: ${fmtFullVal(v)}`);
+      barsSvg += `<rect x="${x.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(segH, 1.5).toFixed(1)}" fill="${s.color}" rx="1.5"><title>${esc(tipParts.join('\n'))}</title></rect>`;
+    }
+
+    if (totalM > 0) {
+      barsSvg += `<text x="${cx.toFixed(1)}" y="${Math.max(curY - 5, 12).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a" font-family="JetBrains Mono, monospace">${esc(fmtVal(totalM))}</text>`;
+    }
+
+    barsSvg += `<text x="${cx.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">${shortMonths[m]}</text>`;
+  }
+
+  const grandTotal = monthBuckets.reduce((acc, b) => acc + segDefs.reduce((s, d) => s + (b[d.key] || 0), 0), 0);
+
+  return `
+    <div class="border border-slate-200/90 rounded-xl p-4 bg-slate-50/40">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <div class="flex items-center gap-2.5">
+          <span class="px-2.5 py-0.5 rounded-md text-xs font-extrabold border ${badgeCls}">${esc(badgeText)}</span>
+          <div>
+            <div class="text-sm font-bold text-slate-900">${esc(title)}</div>
+            <div class="text-[11px] text-slate-500">${esc(subtitle)}</div>
+          </div>
+        </div>
+        <div class="text-right">
+          <div class="text-[11px] uppercase tracking-wider font-bold text-slate-400">Total Año</div>
+          <div class="text-base font-extrabold font-mono text-slate-900">${esc(fmtFullVal(grandTotal))}</div>
+        </div>
+      </div>
+      <div class="w-full overflow-x-auto">
+        <svg id="${chartId}" viewBox="0 0 ${W} ${H}" class="w-full min-w-[680px] h-auto select-none">
+          ${gridSvg}
+          ${barsSvg}
+        </svg>
+      </div>
+    </div>
+  `;
+}
+
+async function vDash() {
+  const df = S.dashF || (S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', year: '', month: '', cutoffMode: 'cumulative' });
+  if (!df.cutoffMode) df.cutoffMode = 'cumulative';
+
+  // Detectar años disponibles en la temporada para el filtro de cierre de mes
+  const yearsSet = new Set();
+  for (const r of S.rows) {
+    const sub = getDashSubStage(r);
+    const ym = parseYearMonth(getDashRowEffectiveDate(r, sub));
+    if (ym) yearsSet.add(ym.year);
+  }
+  const availableYears = [...yearsSet].sort();
+  if (df.year && !availableYears.includes(df.year)) df.year = '';
+  const effectiveYear = df.year || (availableYears.length ? availableYears[availableYears.length - 1] : String(new Date().getFullYear()));
+  const selMonthNum = df.month ? parseInt(df.month, 10) : 0;
 
   // Opciones únicas de Grupo y Canal presentes en la temporada
   const gruposList = [...new Set(S.rows.map(r => normalizarGrupo(r['Grupo'])).filter(Boolean))].sort();
-  const canalesList = [...new Set(S.rows.map(r => getDashRowCanal(r, df.canalMode)).filter(Boolean))].sort();
+  const canalesPool = df.canalGroup
+    ? S.rows.filter(r => getDashInitialChannelGroup(r) === df.canalGroup)
+    : S.rows;
+  const canalesList = [...new Set(canalesPool.map(r => getDashRowCanal(r, df.canalMode)).filter(Boolean))].sort();
 
   if (df.grupo && !gruposList.includes(df.grupo)) df.grupo = '';
   if (df.canal && !canalesList.includes(df.canal)) df.canal = '';
 
-  // Filtrar registros según Grupo, Canal y Etapa seleccionados
-  const filteredRows = S.rows.filter(r => {
+  // Evaluar cada fila con su sub-etapa efectiva (considerando corte de mes si aplica)
+  const evaluatedRows = [];
+  for (const r of S.rows) {
     if (df.grupo) {
       const g = normalizarGrupo(r['Grupo']);
-      if (g !== df.grupo) return false;
+      if (g !== df.grupo) continue;
+    }
+    if (df.canalGroup) {
+      if (getDashInitialChannelGroup(r) !== df.canalGroup) continue;
     }
     if (df.canal) {
-      if (getDashRowCanal(r, df.canalMode) !== df.canal) return false;
+      if (getDashRowCanal(r, df.canalMode) !== df.canal) continue;
     }
-    if (df.etapa) {
-      const sub = getDashSubStage(r);
-      const mainK = st(r);
-      if (df.etapa === '10a_all' && mainK !== 'o') return false;
-      else if (df.etapa === 'p24_all' && mainK !== 'p') return false;
-      else if (!['10a_all', 'p24_all'].includes(df.etapa) && sub !== df.etapa) return false;
-    }
-    return true;
-  });
 
-  let t = 0, p = 0, dep = 0, o = 0, d = 0;
-  let fobT = 0, fobP = 0, fobDep = 0, fobO = 0, fobD = 0;
+    let effSub = getDashSubStage(r);
+    const ym = parseYearMonth(getDashRowEffectiveDate(r, effSub));
+
+    if (selMonthNum > 0) {
+      const targetYearNum = parseInt(effectiveYear, 10);
+      if (df.cutoffMode === 'month') {
+        // Modo "Solo del mes": filtrar estrictamente las filas cuya fecha cae en ese mes y año
+        if (!ym || parseInt(ym.year, 10) !== targetYearNum || ym.month !== selMonthNum) continue;
+      } else {
+        // Modo "Acumulado al cierre": foto al último día del mes elegido.
+        // Si un embarque/factura (P24 o DEPCO) ocurrió DESPUÉS del mes de cierre, a ese cierre seguía pendiente (10A).
+        if (ym) {
+          const rY = parseInt(ym.year, 10);
+          const isAfterCutoff = rY > targetYearNum || (rY === targetYearNum && ym.month > selMonthNum);
+          if (isAfterCutoff) {
+            if (effSub === 'p24_emb' || effSub === 'p24_fw' || effSub === 'depco') {
+              const det = String(r['Detalle compra'] || '').toUpperCase();
+              effSub = det === 'COMPRA EXTRA' ? '10a_extra' : '10a_canal';
+            } else {
+              // Compras 10A o DROPs programados para meses posteriores aún no entran en el acumulado al cierre
+              continue;
+            }
+          }
+        }
+      }
+    } else if (df.year) {
+      if (ym && ym.year !== df.year) continue;
+    }
+
+    if (df.etapa) {
+      if (df.etapa === '10a_all' && effSub !== '10a_canal' && effSub !== '10a_extra') continue;
+      else if (df.etapa === 'p24_all' && effSub !== 'p24_emb' && effSub !== 'p24_fw') continue;
+      else if (!['10a_all', 'p24_all'].includes(df.etapa) && effSub !== df.etapa) continue;
+    }
+
+    evaluatedRows.push({ r, effSub });
+  }
+
+  let t = 0, nacUnits = 0, fwUnits = 0, dep = 0, o = 0, d = 0;
+  let fobT = 0, fobNac = 0, fobFw = 0, fobDep = 0, fobO = 0, fobD = 0;
   let canalUnits = 0, extraUnits = 0, canalFob = 0, extraFob = 0;
   let priceAlerts = 0, priceAlertUnits = 0;
 
@@ -6537,8 +6731,9 @@ function vDash() {
     'drop':      { units: 0, fob: 0 }
   };
 
-  // Acumuladores cruzados por Grupo y por Canal
+  // Acumuladores cruzados por Grupo, por Agrupación de Canal Inicial y por Canal
   const grpMap = new Map();
+  const cGrpMap = new Map();
   const canMap = new Map();
   const addCross = (map, key, sub, q, vn) => {
     if (!map.has(key)) {
@@ -6553,20 +6748,20 @@ function vDash() {
     else if (sub === 'drop') { it.dropU += q; it.dropF += vn; }
   };
 
-  for (const r of filteredRows) {
+  for (const { r, effSub } of evaluatedRows) {
     const q = Number(r['Cantidad'] || 0);
     const vn = Number(r['Valor Neto'] || calcValorNeto(r));
-    const k = st(r);
-    const sub = getDashSubStage(r);
     t += q;
     fobT += vn;
-    if (k === 'p') { p += q; fobP += vn; }
-    else if (k === 'dep') { dep += q; fobDep += vn; }
-    else if (k === 'd') { d += q; fobD += vn; }
+
+    if (effSub === 'p24_emb') { nacUnits += q; fobNac += vn; }
+    else if (effSub === 'p24_fw') { fwUnits += q; fobFw += vn; }
+    else if (effSub === 'depco') { dep += q; fobDep += vn; }
+    else if (effSub === 'drop') { d += q; fobD += vn; }
     else { o += q; fobO += vn; }
 
-    subStats[sub].units += q;
-    subStats[sub].fob += vn;
+    subStats[effSub].units += q;
+    subStats[effSub].fob += vn;
 
     const det = String(r['Detalle compra'] || '').toUpperCase();
     if (det === 'COMPRA EXTRA') { extraUnits += q; extraFob += vn; }
@@ -6578,22 +6773,25 @@ function vDash() {
     }
 
     const grpName = normalizarGrupo(r['Grupo']) || 'SIN GRUPO';
+    const cGrpName = getDashInitialChannelGroup(r);
     const canName = getDashRowCanal(r, df.canalMode);
-    addCross(grpMap, grpName, sub, q, vn);
-    addCross(canMap, canName, sub, q, vn);
+    addCross(grpMap, grpName, effSub, q, vn);
+    addCross(cGrpMap, cGrpName, effSub, q, vn);
+    addCross(canMap, canName, effSub, q, vn);
   }
 
-  const fr = t ? (p / t * 100).toFixed(1) : '0.0';
-  const frMoney = fobT ? (fobP / fobT * 100).toFixed(1) : '0.0';
-  const hasActiveFilters = Boolean(df.grupo || df.canal || df.etapa);
+  // Fill Rate real = únicamente Nacionalizado (con embarque asignado y distinto de DEPCO)
+  const fr = t ? (nacUnits / t * 100).toFixed(1) : '0.0';
+  const frMoney = fobT ? (fobNac / fobT * 100).toFixed(1) : '0.0';
+  const hasActiveFilters = Boolean(df.grupo || df.canalGroup || df.canal || df.etapa || df.month || df.year);
 
   const stageTableItems = [
     {
       key: 'p24_emb',
       dot: 'bg-emerald-600',
       badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200',
-      label: 'P24 · Con Embarque / Nacionalizado',
-      desc: 'Mercadería embarcada o ingresada a CD / Tiendas',
+      label: 'P24 · Nacionalizado (Con Embarque)',
+      desc: 'Mercadería con embarque asignado e ingresada (distinto de DEPCO)',
       units: subStats['p24_emb'].units,
       fob: subStats['p24_emb'].fob
     },
@@ -6602,7 +6800,7 @@ function vDash() {
       dot: 'bg-orange-500',
       badgeCls: 'bg-orange-50 text-orange-900 border-orange-200',
       label: 'P24 · En Tránsito (FORWARDER)',
-      desc: 'Facturado por marca, pendiente de asignación de embarque',
+      desc: 'Facturado por marca en Forwarder Panamá, pendiente de embarque',
       units: subStats['p24_fw'].units,
       fob: subStats['p24_fw'].fob
     },
@@ -6611,7 +6809,7 @@ function vDash() {
       dot: 'bg-indigo-600',
       badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200',
       label: 'DEPCO · Depósito Comercial',
-      desc: 'Saldo almacenado en aduana pendiente de nacionalizar',
+      desc: 'Saldo almacenado en depósito comercial (pendiente de nacionalizar)',
       units: subStats['depco'].units,
       fob: subStats['depco'].fob
     },
@@ -6620,7 +6818,7 @@ function vDash() {
       dot: 'bg-amber-500',
       badgeCls: 'bg-amber-50 text-amber-900 border-amber-200',
       label: '10A · Saldo Disponible (Compra Canal)',
-      desc: 'Presupuesto inicial pendiente por facturar',
+      desc: 'Pendiente por facturar desde la marca',
       units: subStats['10a_canal'].units,
       fob: subStats['10a_canal'].fob
     },
@@ -6653,10 +6851,25 @@ function vDash() {
   const saldoActivoUnits = subStats['10a_canal'].units + subStats['10a_extra'].units + subStats['p24_fw'].units + subStats['depco'].units;
   const saldoActivoFob = subStats['10a_canal'].fob + subStats['10a_extra'].fob + subStats['p24_fw'].fob + subStats['depco'].fob;
 
+  const groupOrder = ['KEY ACCOUNT', 'FRANQUICIA', 'WHOLESALE', 'PROVEEDOR', 'OTROS / SIN CANAL'];
+  const canalGroupBreakdown = [...cGrpMap.values()].sort((a, b) => {
+    const ia = groupOrder.indexOf(a.name), ib = groupOrder.indexOf(b.name);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return b.totU - a.totU;
+  });
   const groupBreakdown = [...grpMap.values()].sort((a, b) => b.totU - a.totU);
   const canalBreakdown = [...canMap.values()].sort((a, b) => b.totU - a.totU);
+
+  const monthLabelStr = selMonthNum > 0
+    ? `${df.cutoffMode === 'cumulative' ? 'Cierre ' : 'Mes '}${MESES_ES[selMonthNum - 1]} ${effectiveYear}`
+    : (df.year ? `Año ${df.year}` : 'Toda la temporada');
+
   const filtersLabel = [
+    monthLabelStr,
     df.grupo ? `Grupo: ${df.grupo}` : 'Todos los grupos',
+    df.canalGroup ? `Agrup. Canal Inicial: ${df.canalGroup}` : 'Todas las agrupaciones',
     df.canal ? `Canal (${df.canalMode === 'initial' ? 'Inicial' : df.canalMode === 'final' ? 'Final' : 'Efectivo'}): ${df.canal}` : 'Todos los canales',
     df.etapa ? `Etapa: ${df.etapa.toUpperCase()}` : 'Todas las etapas'
   ].join(' · ');
@@ -6667,6 +6880,7 @@ function vDash() {
     filtersLabel,
     stageRows: stageTableItems,
     groupBreakdown,
+    canalGroupBreakdown,
     canalBreakdown
   };
 
@@ -6683,23 +6897,142 @@ function vDash() {
        </div>`
     : '';
 
+  // === CÁLCULO DE GRÁFICOS MENSUALES COMPARATIVOS: FACTURACIÓN MARCA VS INGRESOS REALES ===
+  const allBrandRowsForCharts = await getAllBrandRows(S.brand);
+  const chartYearsSet = new Set(availableYears);
+  for (const r of allBrandRowsForCharts) {
+    const ymF = parseYearMonth(r['Fecha de factura']);
+    const ymI = parseYearMonth(r['Fecha de ingreso embarque']);
+    if (ymF) chartYearsSet.add(ymF.year);
+    if (ymI) chartYearsSet.add(ymI.year);
+  }
+  const chartYearsList = [...chartYearsSet].sort();
+  if (df.chartYear && !chartYearsList.includes(df.chartYear)) df.chartYear = '';
+  const activeChartYear = df.chartYear || effectiveYear || (chartYearsList.length ? chartYearsList[chartYearsList.length - 1] : String(new Date().getFullYear()));
+  const chartMetric = df.chartMetric === 'fob' ? 'fob' : 'units';
+
+  const makeEmptyBuckets = () => Array.from({ length: 12 }, () => ({ saldos: 0, ss: 0, fw: 0, extra: 0 }));
+  const billedBuckets = makeEmptyBuckets();
+  const realIngresosBuckets = makeEmptyBuckets();
+
+  for (const r of allBrandRowsForCharts) {
+    if (df.grupo && normalizarGrupo(r['Grupo']) !== df.grupo) continue;
+    if (df.canalGroup && getDashInitialChannelGroup(r) !== df.canalGroup) continue;
+    if (df.canal && getDashRowCanal(r, df.canalMode) !== df.canal) continue;
+
+    const k = st(r);
+    if (k !== 'p' && k !== 'dep') continue;
+
+    const val = chartMetric === 'fob'
+      ? Number(r['Valor Neto'] || calcValorNeto(r))
+      : Number(r['Cantidad'] || 0);
+    if (val <= 0) continue;
+
+    const seg = classifyDashChartSegment(r, activeChartYear);
+
+    // 1. Gráfico Facturación: toda la mercadería facturada por la marca según Fecha de factura
+    const billDateRaw = r['Fecha de factura'] || r['Fecha de ingreso embarque'] || '';
+    const ymBill = parseYearMonth(billDateRaw);
+    if (ymBill && ymBill.year === activeChartYear && ymBill.month >= 1 && ymBill.month <= 12) {
+      billedBuckets[ymBill.month - 1][seg] += val;
+    }
+
+    // 2. Gráfico Ingresos Reales: solo con embarque asignado (!= FORWARDER) y Canal Final definido (!= DEPCO)
+    const embUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
+    const cFinUp = normalizarCanal(r['Canal Final']);
+    const isRealIngreso = (k === 'p') && Boolean(embUp) && embUp !== 'FORWARDER' && Boolean(cFinUp) && cFinUp !== 'DEPCO';
+    if (isRealIngreso) {
+      const ingDateRaw = r['Fecha de ingreso embarque'] || r['Fecha de factura'] || '';
+      const ymIng = parseYearMonth(ingDateRaw);
+      if (ymIng && ymIng.year === activeChartYear && ymIng.month >= 1 && ymIng.month <= 12) {
+        realIngresosBuckets[ymIng.month - 1][seg] += val;
+      }
+    }
+  }
+
+  let sharedMaxChartVal = 0;
+  for (let m = 0; m < 12; m++) {
+    const sumB = billedBuckets[m].saldos + billedBuckets[m].ss + billedBuckets[m].fw + billedBuckets[m].extra;
+    const sumI = realIngresosBuckets[m].saldos + realIngresosBuckets[m].ss + realIngresosBuckets[m].fw + realIngresosBuckets[m].extra;
+    if (sumB > sharedMaxChartVal) sharedMaxChartVal = sumB;
+    if (sumI > sharedMaxChartVal) sharedMaxChartVal = sumI;
+  }
+
+  const totalBilledYear = billedBuckets.reduce((a, b) => a + b.saldos + b.ss + b.fw + b.extra, 0);
+  const totalIngYear = realIngresosBuckets.reduce((a, b) => a + b.saldos + b.ss + b.fw + b.extra, 0);
+  const gapYear = totalBilledYear - totalIngYear;
+  const syncRatioPct = totalBilledYear > 0 ? ((totalIngYear / totalBilledYear) * 100).toFixed(1) : '0.0';
+
+  const billedChartHtml = buildDashMonthlyChartSvg(
+    `1. Facturación de Marca (${S.brand} · ${activeChartYear})`,
+    'Toda la mercadería facturada por la marca según Fecha de factura (desglosada por Saldos, SS, FW y Compras Extra)',
+    'FACTURACIÓN MARCA',
+    'bg-sky-100 text-sky-900 border-sky-300',
+    billedBuckets,
+    sharedMaxChartVal,
+    chartMetric,
+    'svgDashBilled'
+  );
+
+  const ingresosChartHtml = buildDashMonthlyChartSvg(
+    `2. Ingresos Reales Nacionalizados (${S.brand} · ${activeChartYear})`,
+    'Solo mercadería ingresada con Embarque asignado y Canal Final confirmado (≠ Forwarder / ≠ DEPCO) según Fecha de ingreso',
+    'INGRESOS REALES (CANAL FINAL)',
+    'bg-emerald-100 text-emerald-900 border-emerald-300',
+    realIngresosBuckets,
+    sharedMaxChartVal,
+    chartMetric,
+    'svgDashIngresos'
+  );
+
+  const fmtGapVal = v => chartMetric === 'fob' ? fmoney(Math.abs(v)) : `${fn(Math.abs(v))} unid.`;
+
   $('view').innerHTML = `
     ${alertBanner}
 
-    <!-- Barra de Filtros del Resumen (Grupo, Canal y Etapa) -->
+    <!-- Barra de Filtros del Dashboard -->
     <div class="panel-card p-4 mb-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2.5 flex-1">
           <div class="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-slate-500 mr-1">
             <i data-lucide="sliders-horizontal" class="w-4 h-4 text-slate-700"></i>
-            <span>Filtros de Resumen:</span>
+            <span>Filtros Dashboard:</span>
           </div>
 
+          <!-- Filtro de Corte por Mes y Modo (Acumulado al cierre vs Solo del mes) -->
+          <div class="inline-flex items-center rounded-lg border border-slate-300 bg-white shadow-2xs overflow-hidden">
+            <select id="dashFilterMonth" class="px-2.5 py-1.5 text-sm bg-white text-slate-800 font-semibold focus:outline-none" title="Filtrar por mes">
+              <option value="">Todos los Meses</option>
+              ${MESES_ES.map((mName, idx) => `<option value="${idx + 1}" ${selMonthNum === idx + 1 ? 'selected' : ''}>${mName}</option>`).join('')}
+            </select>
+            ${availableYears.length > 0 ? `
+            <select id="dashFilterYear" class="bg-slate-50 border-l border-slate-200 px-2 py-1.5 text-xs font-bold text-slate-700 focus:outline-none" title="Año de corte">
+              ${availableYears.map(y => `<option value="${y}" ${effectiveYear === y ? 'selected' : ''}>${y}</option>`).join('')}
+            </select>` : ''}
+            ${selMonthNum > 0 ? `
+            <select id="dashFilterCutoffMode" class="bg-indigo-50 border-l border-indigo-200 px-2.5 py-1.5 text-xs font-bold text-indigo-900 focus:outline-none" title="Modo de evaluación mensual">
+              <option value="cumulative" ${df.cutoffMode === 'cumulative' ? 'selected' : ''}>Acumulado al cierre</option>
+              <option value="month" ${df.cutoffMode === 'month' ? 'selected' : ''}>Solo del mes</option>
+            </select>` : ''}
+          </div>
+
+          <!-- Filtro por Grupo de Producto -->
           <select id="dashFilterGrupo" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm bg-white text-slate-800 font-semibold shadow-2xs focus:border-slate-900 focus:outline-none">
             <option value="">Todos los Grupos (${gruposList.length})</option>
             ${gruposList.map(g => `<option value="${esc(g)}" ${df.grupo === g ? 'selected' : ''}>Grupo: ${esc(g)}</option>`).join('')}
           </select>
 
+          <!-- Filtro por Agrupación de Canales Iniciales -->
+          <select id="dashFilterCanalGroup" class="border border-indigo-300 rounded-lg px-3 py-1.5 text-sm bg-indigo-50/40 text-indigo-950 font-bold shadow-2xs focus:border-indigo-700 focus:outline-none" title="Agrupación de Canales Iniciales">
+            <option value="">Agrup. Canal Inicial (Todas)</option>
+            <option value="KEY ACCOUNT" ${df.canalGroup === 'KEY ACCOUNT' ? 'selected' : ''}>KEY ACCOUNT (MS, TAF, WEB, EXP, OUT, TSHOP)</option>
+            <option value="FRANQUICIA" ${df.canalGroup === 'FRANQUICIA' ? 'selected' : ''}>FRANQUICIA (TIENDAS)</option>
+            <option value="WHOLESALE" ${df.canalGroup === 'WHOLESALE' ? 'selected' : ''}>WHOLESALE (MAYORISTA, KAO, EDCA)</option>
+            <option value="PROVEEDOR" ${df.canalGroup === 'PROVEEDOR' ? 'selected' : ''}>PROVEEDOR (Todos los proveedores)</option>
+            <option value="OTROS / SIN CANAL" ${df.canalGroup === 'OTROS / SIN CANAL' ? 'selected' : ''}>OTROS / SIN CANAL</option>
+          </select>
+
+          <!-- Filtro por Canal Individual -->
           <div class="inline-flex items-center rounded-lg border border-slate-300 bg-white shadow-2xs overflow-hidden">
             <select id="dashFilterCanalMode" class="bg-slate-50 border-r border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-600 focus:outline-none" title="Criterio de canal a evaluar">
               <option value="effective" ${df.canalMode === 'effective' ? 'selected' : ''}>Canal Efectivo</option>
@@ -6712,15 +7045,15 @@ function vDash() {
             </select>
           </div>
 
+          <!-- Filtro por Etapa -->
           <select id="dashFilterEtapa" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm bg-white text-slate-800 font-semibold shadow-2xs focus:border-slate-900 focus:outline-none">
             <option value="">Todas las Etapas</option>
+            <option value="p24_emb" ${df.etapa === 'p24_emb' ? 'selected' : ''}>P24 · Nacionalizado (Con Embarque)</option>
+            <option value="p24_fw" ${df.etapa === 'p24_fw' ? 'selected' : ''}>P24 · En Tránsito (FORWARDER)</option>
+            <option value="depco" ${df.etapa === 'depco' ? 'selected' : ''}>DEPCO · Depósito Comercial</option>
             <option value="10a_all" ${df.etapa === '10a_all' ? 'selected' : ''}>10A · Todo el Saldo Pendiente</option>
             <option value="10a_canal" ${df.etapa === '10a_canal' ? 'selected' : ''}>10A · Saldo Compra Canal</option>
             <option value="10a_extra" ${df.etapa === '10a_extra' ? 'selected' : ''}>10A · Saldo Compra Extra</option>
-            <option value="p24_all" ${df.etapa === 'p24_all' ? 'selected' : ''}>P24 · Todo lo Facturado</option>
-            <option value="p24_emb" ${df.etapa === 'p24_emb' ? 'selected' : ''}>P24 · Con Embarque / Nacionalizado</option>
-            <option value="p24_fw" ${df.etapa === 'p24_fw' ? 'selected' : ''}>P24 · En Tránsito (FORWARDER)</option>
-            <option value="depco" ${df.etapa === 'depco' ? 'selected' : ''}>DEPCO · Depósito Comercial</option>
             <option value="drop" ${df.etapa === 'drop' ? 'selected' : ''}>DROP · Cancelado por Marca</option>
           </select>
 
@@ -6731,44 +7064,45 @@ function vDash() {
         </div>
 
         <button type="button" onclick="exportDashSummaryExcel()" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 !text-xs shrink-0">
-          <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar Resumen
+          <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar Dashboard
         </button>
       </div>
       ${hasActiveFilters ? `
       <div class="mt-2.5 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span class="text-slate-600">Mostrando <b>${fn(filteredRows.length)} líneas</b> filtradas (${esc(filtersLabel)})</span>
+        <span class="text-slate-600">Mostrando <b>${fn(evaluatedRows.length)} líneas</b> (${esc(filtersLabel)})</span>
         <span class="font-mono font-bold text-slate-900">${fn(t)} unid. · ${fmoney(fobT)}</span>
       </div>` : ''}
     </div>
 
-    <!-- Tarjetas KPI Principales (Unidades y Dólares FOB) -->
-    <div class="grid gap-3 grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-      ${kpi('Unidades compradas', fn(t), hasActiveFilters ? 'Total selección' : 'Total temporada', '', fobT)}
-      ${kpi('Nacionalizado / P24', fn(p), 'Facturado / CD / Tiendas', 'border-l-4 border-l-green-600', fobP)}
-      ${kpi('Saldo en DEPCO', fn(dep), 'Depósito aduanero activo', 'border-l-4 border-l-indigo-600', fobDep)}
-      ${kpi('Saldo pendiente (10A)', fn(o), 'Presupuesto por facturar', 'border-l-4 border-l-amber-500', fobO)}
+    <!-- Tarjetas KPI Principales (7 Tarjetas: Nacionalizado separado de Forwarder y DEPCO) -->
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
+      ${kpi('Unidades compradas', fn(t), selMonthNum > 0 ? monthLabelStr : 'Total temporada', '', fobT)}
+      ${kpi('Nacionalizado', fn(nacUnits), 'Con embarque (≠ DEPCO)', 'border-l-4 border-l-green-600', fobNac)}
+      ${kpi('En Tránsito (FORWARDER)', fn(fwUnits), 'En Forwarder Panamá', 'border-l-4 border-l-orange-500', fobFw)}
+      ${kpi('Saldo en DEPCO', fn(dep), 'Depósito comercial', 'border-l-4 border-l-indigo-600', fobDep)}
+      ${kpi('Saldo pendiente (10A)', fn(o), 'Pendiente por facturar', 'border-l-4 border-l-amber-500', fobO)}
       ${kpi('Unidades en DROP', fn(d), 'Cancelado por marca', 'border-l-4 border-l-red-600', fobD)}
-      ${kpi('Fill Rate (Unid. / FOB)', fr + '%', 'FOB Ejecutado: ' + frMoney + '%')}
+      ${kpi('Fill Rate Nacionalizado', fr + '%', 'FOB Nac.: ' + frMoney + '%')}
     </div>
 
-    <!-- Nueva Tarjeta Ejecutiva: Desglose de Cantidades y Dólares por Etapa y Saldos -->
+    <!-- Desglose de Cantidades y Dólares por Etapa y Saldos -->
     <div class="panel-card p-5 mt-5">
       <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div>
           <div class="text-sm font-bold text-slate-900">Desglose de Cantidades y Dólares por Etapa (Control de Saldos)</div>
-          <div class="text-xs text-slate-500 mt-0.5">Haz clic en cualquier etapa para filtrar el resumen directamente por ese estado</div>
+          <div class="text-xs text-slate-500 mt-0.5">Haz clic en cualquier etapa para filtrar el Dashboard directamente por ese estado</div>
         </div>
         <div class="flex flex-wrap items-center gap-2 text-xs">
           <span class="px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-950 font-semibold">
-            Saldo Activo Pendiente (10A + FW + DEPCO): <b>${fn(saldoActivoUnits)} u.</b> · <span class="font-mono">${fmoney(saldoActivoFob)}</span>
+            Saldo Activo No Nacionalizado (10A + FW + DEPCO): <b>${fn(saldoActivoUnits)} u.</b> · <span class="font-mono">${fmoney(saldoActivoFob)}</span>
           </span>
         </div>
       </div>
 
       <!-- Barra Proporcional Multietapa -->
       <div class="flex h-3.5 rounded-full overflow-hidden bg-slate-100 p-0.5 border border-slate-200/70 gap-0.5 mb-4">
-        <div class="rounded-l-full transition-all" style="width:${t ? subStats['p24_emb'].units / t * 100 : 0}%;background:#16a34a" title="P24 Embarcado: ${fn(subStats['p24_emb'].units)} u."></div>
-        <div class="transition-all" style="width:${t ? subStats['p24_fw'].units / t * 100 : 0}%;background:#f97316" title="P24 Forwarder: ${fn(subStats['p24_fw'].units)} u."></div>
+        <div class="rounded-l-full transition-all" style="width:${t ? subStats['p24_emb'].units / t * 100 : 0}%;background:#16a34a" title="Nacionalizado: ${fn(subStats['p24_emb'].units)} u."></div>
+        <div class="transition-all" style="width:${t ? subStats['p24_fw'].units / t * 100 : 0}%;background:#f97316" title="En Tránsito (FORWARDER): ${fn(subStats['p24_fw'].units)} u."></div>
         <div class="transition-all" style="width:${t ? subStats['depco'].units / t * 100 : 0}%;background:#4f46e5" title="DEPCO: ${fn(subStats['depco'].units)} u."></div>
         <div class="transition-all" style="width:${t ? subStats['10a_canal'].units / t * 100 : 0}%;background:#f59e0b" title="10A Compra Canal: ${fn(subStats['10a_canal'].units)} u."></div>
         <div class="transition-all" style="width:${t ? subStats['10a_extra'].units / t * 100 : 0}%;background:#0d9488" title="10A Compra Extra: ${fn(subStats['10a_extra'].units)} u."></div>
@@ -6819,34 +7153,35 @@ function vDash() {
       </div>
     </div>
 
-    <!-- Tarjetas Inferiores: Desglose Rápido por Grupo y por Canal (Unidades y Dólares) -->
-    <div class="grid gap-4 lg:grid-cols-2 mt-5">
+    <!-- Tarjetas Inferiores: Agrupación de Canales Iniciales, Grupo de Producto y Canal Detallado -->
+    <div class="grid gap-4 lg:grid-cols-3 mt-5">
+      <!-- 1. Agrupación de Canales Iniciales -->
       <div class="panel-card p-5">
         <div class="flex items-center justify-between mb-3">
           <div>
-            <div class="text-sm font-bold text-slate-900">Resumen por Grupo (Unidades y Dólares)</div>
-            <div class="text-xs text-slate-500">Clic en un grupo para filtrar todo el resumen</div>
+            <div class="text-sm font-bold text-slate-900">Por Agrupación Canal Inicial</div>
+            <div class="text-xs text-slate-500">Clic para filtrar Key Account, Franquicia, Wholesale o Proveedor</div>
           </div>
         </div>
         <div class="overflow-x-auto border rounded-lg">
           <table class="w-full text-xs border-collapse">
             <thead>
               <tr class="bg-slate-50 text-slate-600 border-b">
-                <th class="px-3 py-2 text-left font-semibold">Grupo</th>
-                <th class="px-3 py-2 text-right font-semibold">Total Unid.</th>
-                <th class="px-3 py-2 text-right font-semibold">Total FOB ($)</th>
-                <th class="px-3 py-2 text-right font-semibold text-emerald-800">P24 (Unid. / $)</th>
-                <th class="px-3 py-2 text-right font-semibold text-amber-800">Saldo 10A (Unid. / $)</th>
+                <th class="px-2.5 py-2 text-left font-semibold">Agrupación</th>
+                <th class="px-2.5 py-2 text-right font-semibold">Total Unid.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800">Nac.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-orange-700">FW</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-amber-800">10A</th>
               </tr>
             </thead>
             <tbody>
-              ${groupBreakdown.map(g => `
-                <tr class="border-t cursor-pointer ${df.grupo === g.name ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" onclick="S.dashF.grupo = (S.dashF.grupo === '${esc(g.name)}' ? '' : '${esc(g.name)}'); vDash();">
-                  <td class="px-3 py-2 font-bold text-slate-900">${esc(g.name)}</td>
-                  <td class="px-3 py-2 num font-bold">${fn(g.totU)}</td>
-                  <td class="px-3 py-2 num font-mono font-semibold text-slate-800">${fmoney(g.totF)}</td>
-                  <td class="px-3 py-2 num text-emerald-800">${fn(g.p24EmbU + g.p24FwU)} u. · <span class="font-mono">${fmoney(g.p24EmbF + g.p24FwF)}</span></td>
-                  <td class="px-3 py-2 num text-amber-800">${fn(g.s10U)} u. · <span class="font-mono">${fmoney(g.s10F)}</span></td>
+              ${canalGroupBreakdown.map(cg => `
+                <tr class="border-t cursor-pointer ${df.canalGroup === cg.name ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" onclick="S.dashF.canalGroup = (S.dashF.canalGroup === '${esc(cg.name)}' ? '' : '${esc(cg.name)}'); S.dashF.canal = ''; vDash();">
+                  <td class="px-2.5 py-2 font-bold text-slate-900">${esc(cg.name)}</td>
+                  <td class="px-2.5 py-2 num font-bold">${fn(cg.totU)}</td>
+                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(cg.p24EmbU)}</td>
+                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(cg.p24FwU)}</td>
+                  <td class="px-2.5 py-2 num text-amber-800">${fn(cg.s10U)}</td>
                 </tr>
               `).join('') || '<tr><td colspan="5" class="p-6 text-center text-slate-400">Sin datos.</td></tr>'}
             </tbody>
@@ -6854,35 +7189,67 @@ function vDash() {
         </div>
       </div>
 
+      <!-- 2. Resumen por Grupo -->
       <div class="panel-card p-5">
         <div class="flex items-center justify-between mb-3">
           <div>
-            <div class="text-sm font-bold text-slate-900">Resumen por Canal (Unidades y Dólares)</div>
-            <div class="text-xs text-slate-500">Clic en un canal para filtrar todo el resumen</div>
+            <div class="text-sm font-bold text-slate-900">Por Grupo de Producto</div>
+            <div class="text-xs text-slate-500">Clic en un grupo para filtrar el Dashboard</div>
           </div>
-          <div class="text-xs text-slate-500">
-            Canal: <b>${fn(canalUnits)} u.</b> · Extra: <b>${fn(extraUnits)} u.</b>
+        </div>
+        <div class="overflow-x-auto border rounded-lg">
+          <table class="w-full text-xs border-collapse">
+            <thead>
+              <tr class="bg-slate-50 text-slate-600 border-b">
+                <th class="px-2.5 py-2 text-left font-semibold">Grupo</th>
+                <th class="px-2.5 py-2 text-right font-semibold">Total Unid.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800">Nac.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-orange-700">FW</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-amber-800">10A</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${groupBreakdown.map(g => `
+                <tr class="border-t cursor-pointer ${df.grupo === g.name ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" onclick="S.dashF.grupo = (S.dashF.grupo === '${esc(g.name)}' ? '' : '${esc(g.name)}'); vDash();">
+                  <td class="px-2.5 py-2 font-bold text-slate-900">${esc(g.name)}</td>
+                  <td class="px-2.5 py-2 num font-bold">${fn(g.totU)}</td>
+                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(g.p24EmbU)}</td>
+                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(g.p24FwU)}</td>
+                  <td class="px-2.5 py-2 num text-amber-800">${fn(g.s10U)}</td>
+                </tr>
+              `).join('') || '<tr><td colspan="5" class="p-6 text-center text-slate-400">Sin datos.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 3. Resumen por Canal Detallado -->
+      <div class="panel-card p-5">
+        <div class="flex items-center justify-between mb-3">
+          <div>
+            <div class="text-sm font-bold text-slate-900">Por Canal (${df.canalMode === 'initial' ? 'Inicial' : df.canalMode === 'final' ? 'Final' : 'Efectivo'})</div>
+            <div class="text-xs text-slate-500">Canal: <b>${fn(canalUnits)} u.</b> · Extra: <b>${fn(extraUnits)} u.</b></div>
           </div>
         </div>
         <div class="overflow-x-auto border rounded-lg max-h-72">
           <table class="w-full text-xs border-collapse">
             <thead>
               <tr class="bg-slate-50 text-slate-600 border-b">
-                <th class="px-3 py-2 text-left font-semibold">Canal</th>
-                <th class="px-3 py-2 text-right font-semibold">Total Unid.</th>
-                <th class="px-3 py-2 text-right font-semibold">Total FOB ($)</th>
-                <th class="px-3 py-2 text-right font-semibold text-emerald-800">P24 (Unid. / $)</th>
-                <th class="px-3 py-2 text-right font-semibold text-amber-800">Saldo 10A (Unid. / $)</th>
+                <th class="px-2.5 py-2 text-left font-semibold">Canal</th>
+                <th class="px-2.5 py-2 text-right font-semibold">Total Unid.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800">Nac.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-orange-700">FW</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-amber-800">10A</th>
               </tr>
             </thead>
             <tbody>
               ${canalBreakdown.map(c => `
                 <tr class="border-t cursor-pointer ${df.canal === c.name ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" onclick="S.dashF.canal = (S.dashF.canal === '${esc(c.name)}' ? '' : '${esc(c.name)}'); vDash();">
-                  <td class="px-3 py-2 font-bold text-slate-900">${esc(c.name)}</td>
-                  <td class="px-3 py-2 num font-bold">${fn(c.totU)}</td>
-                  <td class="px-3 py-2 num font-mono font-semibold text-slate-800">${fmoney(c.totF)}</td>
-                  <td class="px-3 py-2 num text-emerald-800">${fn(c.p24EmbU + c.p24FwU)} u. · <span class="font-mono">${fmoney(c.p24EmbF + c.p24FwF)}</span></td>
-                  <td class="px-3 py-2 num text-amber-800">${fn(c.s10U)} u. · <span class="font-mono">${fmoney(c.s10F)}</span></td>
+                  <td class="px-2.5 py-2 font-bold text-slate-900">${esc(c.name)}</td>
+                  <td class="px-2.5 py-2 num font-bold">${fn(c.totU)}</td>
+                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(c.p24EmbU)}</td>
+                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(c.p24FwU)}</td>
+                  <td class="px-2.5 py-2 num text-amber-800">${fn(c.s10U)}</td>
                 </tr>
               `).join('') || '<tr><td colspan="5" class="p-6 text-center text-slate-400">Sin datos.</td></tr>'}
             </tbody>
@@ -6890,16 +7257,137 @@ function vDash() {
         </div>
       </div>
     </div>
+
+    <!-- Gráficos Comparativos Inferiores: Facturación de Marca vs Ingresos Reales (Canal Final) -->
+    <div class="panel-card p-5 mt-5">
+      <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div>
+          <div class="text-base font-extrabold text-slate-900 flex items-center gap-2">
+            <i data-lucide="bar-chart-3" class="w-5 h-5 text-indigo-700"></i>
+            <span>Sincronización Facturación vs. Ingresos Reales (${esc(S.brand)} · Consolidado Temporadas)</span>
+          </div>
+          <p class="text-xs text-slate-500 mt-0.5">Compara cuándo factura la marca vs. cuándo ingresa realmente con Canal Final para evitar desfases de temporada, proteger margen y reducir sobrestock.</p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <!-- Leyenda de segmentos apilados -->
+          <div class="flex flex-wrap items-center gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 mr-1">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-slate-700"><span class="w-2.5 h-2.5 rounded-xs inline-block" style="background:#64748b"></span>Saldos</span>
+            <span class="inline-flex items-center gap-1.5 font-semibold text-slate-700"><span class="w-2.5 h-2.5 rounded-xs inline-block" style="background:#0284c7"></span>Spring Summer</span>
+            <span class="inline-flex items-center gap-1.5 font-semibold text-slate-700"><span class="w-2.5 h-2.5 rounded-xs inline-block" style="background:#0f1e36"></span>Fall Winter</span>
+            <span class="inline-flex items-center gap-1.5 font-semibold text-slate-700"><span class="w-2.5 h-2.5 rounded-xs inline-block" style="background:#d97706"></span>Compras Extra</span>
+          </div>
+
+          <!-- Selector de Año del Gráfico -->
+          <select id="dashChartYear" class="border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-bold bg-white text-slate-800 shadow-2xs">
+            ${chartYearsList.map(y => `<option value="${y}" ${activeChartYear === y ? 'selected' : ''}>Año ${y}</option>`).join('')}
+          </select>
+
+          <!-- Selector Unidades vs FOB ($) -->
+          <div class="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-xs font-bold">
+            <button type="button" id="btnChartMetricUnits" class="px-3 py-1 rounded-md transition ${chartMetric === 'units' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'}">Unidades</button>
+            <button type="button" id="btnChartMetricFob" class="px-3 py-1 rounded-md transition ${chartMetric === 'fob' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'}">FOB ($)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Indicador ejecutivo de brecha Facturado vs Ingresado -->
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4 text-xs">
+        <div class="p-3 rounded-lg bg-sky-50/70 border border-sky-200 flex items-center justify-between">
+          <span class="font-semibold text-sky-950">Total Facturado Marca (${activeChartYear}):</span>
+          <span class="font-mono font-extrabold text-sky-950 text-sm">${chartMetric === 'fob' ? fmoney(totalBilledYear) : fn(totalBilledYear) + ' u.'}</span>
+        </div>
+        <div class="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200 flex items-center justify-between">
+          <span class="font-semibold text-emerald-950">Total Ingreso Real con Canal Final (${activeChartYear}):</span>
+          <span class="font-mono font-extrabold text-emerald-950 text-sm">${chartMetric === 'fob' ? fmoney(totalIngYear) : fn(totalIngYear) + ' u.'}</span>
+        </div>
+        <div class="p-3 rounded-lg ${gapYear > 0 ? 'bg-amber-50 border-amber-300 text-amber-950' : 'bg-emerald-50 border-emerald-300 text-emerald-950'} border flex items-center justify-between">
+          <span class="font-semibold">${gapYear > 0 ? 'Brecha Facturado vs. Ingresado:' : 'Sincronización de Ingreso:'}</span>
+          <span class="font-mono font-extrabold text-sm">${gapYear > 0 ? fmtGapVal(gapYear) + ' (' + syncRatioPct + '% ing.)' : syncRatioPct + '% al día'}</span>
+        </div>
+      </div>
+
+      <!-- Dos gráficos apilados alineados verticalmente -->
+      <div class="space-y-4">
+        ${billedChartHtml}
+        ${ingresosChartHtml}
+      </div>
+
+      <!-- Tabla comparativa rápida mes a mes -->
+      <div class="overflow-x-auto border rounded-lg mt-4">
+        <table class="w-full text-xs border-collapse">
+          <thead>
+            <tr class="bg-slate-100 text-slate-700 border-b">
+              <th class="px-2.5 py-2 text-left font-bold">Métrica (${activeChartYear})</th>
+              ${['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'].map(m => `<th class="px-2 py-2 text-right font-bold">${m}</th>`).join('')}
+              <th class="px-2.5 py-2 text-right font-extrabold bg-slate-200/70">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="border-t">
+              <td class="px-2.5 py-1.5 font-bold text-sky-900 whitespace-nowrap">Facturación Marca</td>
+              ${billedBuckets.map(b => {
+                const v = b.saldos + b.ss + b.fw + b.extra;
+                return `<td class="px-2 py-1.5 num font-mono text-slate-800">${v > 0 ? (chartMetric === 'fob' ? '$' + Math.round(v).toLocaleString('es') : fn(v)) : '—'}</td>`;
+              }).join('')}
+              <td class="px-2.5 py-1.5 num font-mono font-extrabold bg-slate-50 text-sky-950">${chartMetric === 'fob' ? '$' + Math.round(totalBilledYear).toLocaleString('es') : fn(totalBilledYear)}</td>
+            </tr>
+            <tr class="border-t">
+              <td class="px-2.5 py-1.5 font-bold text-emerald-900 whitespace-nowrap">Ingreso Real (Canal Final)</td>
+              ${realIngresosBuckets.map(b => {
+                const v = b.saldos + b.ss + b.fw + b.extra;
+                return `<td class="px-2 py-1.5 num font-mono text-emerald-800 font-semibold">${v > 0 ? (chartMetric === 'fob' ? '$' + Math.round(v).toLocaleString('es') : fn(v)) : '—'}</td>`;
+              }).join('')}
+              <td class="px-2.5 py-1.5 num font-mono font-extrabold bg-slate-50 text-emerald-950">${chartMetric === 'fob' ? '$' + Math.round(totalIngYear).toLocaleString('es') : fn(totalIngYear)}</td>
+            </tr>
+            <tr class="border-t bg-slate-50/70">
+              <td class="px-2.5 py-1.5 font-bold text-slate-600 whitespace-nowrap">Diferencia (Ing. - Fact.)</td>
+              ${billedBuckets.map((b, idx) => {
+                const vb = b.saldos + b.ss + b.fw + b.extra;
+                const vi = realIngresosBuckets[idx].saldos + realIngresosBuckets[idx].ss + realIngresosBuckets[idx].fw + realIngresosBuckets[idx].extra;
+                const diff = vi - vb;
+                if (vb === 0 && vi === 0) return `<td class="px-2 py-1.5 num text-slate-400">—</td>`;
+                const cls = diff < 0 ? 'text-amber-700 font-semibold' : (diff > 0 ? 'text-emerald-700 font-semibold' : 'text-slate-500');
+                const txt = diff === 0 ? '0' : (diff > 0 ? '+' : '-') + (chartMetric === 'fob' ? '$' + Math.round(Math.abs(diff)).toLocaleString('es') : fn(Math.abs(diff)));
+                return `<td class="px-2 py-1.5 num font-mono ${cls}">${txt}</td>`;
+              }).join('')}
+              <td class="px-2.5 py-1.5 num font-mono font-extrabold bg-slate-100 ${totalIngYear - totalBilledYear < 0 ? 'text-amber-800' : 'text-emerald-800'}">${totalIngYear - totalBilledYear === 0 ? '0' : (totalIngYear - totalBilledYear > 0 ? '+' : '-') + (chartMetric === 'fob' ? '$' + Math.round(Math.abs(totalIngYear - totalBilledYear)).toLocaleString('es') : fn(Math.abs(totalIngYear - totalBilledYear)))}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   `;
 
   icons();
+  $('dashFilterMonth').onchange = e => {
+    S.dashF.month = e.target.value;
+    if (S.dashF.month && !S.dashF.year) S.dashF.year = effectiveYear;
+    vDash();
+  };
+  if ($('dashFilterYear')) {
+    $('dashFilterYear').onchange = e => { S.dashF.year = e.target.value; vDash(); };
+  }
+  if ($('dashFilterCutoffMode')) {
+    $('dashFilterCutoffMode').onchange = e => { S.dashF.cutoffMode = e.target.value; vDash(); };
+  }
   $('dashFilterGrupo').onchange = e => { S.dashF.grupo = e.target.value; vDash(); };
+  $('dashFilterCanalGroup').onchange = e => { S.dashF.canalGroup = e.target.value; S.dashF.canal = ''; vDash(); };
   $('dashFilterCanalMode').onchange = e => { S.dashF.canalMode = e.target.value; S.dashF.canal = ''; vDash(); };
   $('dashFilterCanal').onchange = e => { S.dashF.canal = e.target.value; vDash(); };
   $('dashFilterEtapa').onchange = e => { S.dashF.etapa = e.target.value; vDash(); };
+  if ($('dashChartYear')) {
+    $('dashChartYear').onchange = e => { S.dashF.chartYear = e.target.value; vDash(); };
+  }
+  if ($('btnChartMetricUnits')) {
+    $('btnChartMetricUnits').onclick = () => { S.dashF.chartMetric = 'units'; vDash(); };
+  }
+  if ($('btnChartMetricFob')) {
+    $('btnChartMetricFob').onclick = () => { S.dashF.chartMetric = 'fob'; vDash(); };
+  }
   if ($('btnResetDashFilters')) {
     $('btnResetDashFilters').onclick = () => {
-      S.dashF = { grupo: '', canal: '', canalMode: S.dashF.canalMode || 'effective', etapa: '' };
+      S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: S.dashF.canalMode || 'effective', etapa: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: S.dashF.chartMetric || 'units', chartYear: '' };
       vDash();
     };
   }
