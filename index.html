@@ -8496,7 +8496,7 @@ function renderMain() {
      < 60 días = En plazo · P1 60–89 · P2 90–119 · P3 120+. Temporada vencida sube un nivel (máx. P3). */
 const NON_FINAL_CHANNELS = new Set(['TRANS', 'DEPSI', 'DEPCO']);
 /* Modelo de 8 etapas (definido con Planificación):
-   10A Pendiente · P30 Forwarder · P24 En tránsito · DEPCO · TRANS · DEPSI · Nacionalizado con canal final · DROP.
+   10A Pendiente · P30 Forwarder · P24 En tránsito · DEPCO · TRANS · DEPSI · Nacionalizado en Canal Final · DROP.
    Lo que arribó al CD sin Canal Final cuenta como Nacionalizado + alerta "falta cargar OC final" (en la realidad siempre tiene canal). */
 const SUBETAPAS = {
   PENDIENTE: { label: '10A · Pendiente por facturar', short: '10A Pendiente', dot: 'bg-slate-400' },
@@ -8505,7 +8505,7 @@ const SUBETAPAS = {
   DEPCO: { label: 'DEPCO · Depósito comercial', short: 'DEPCO', dot: 'bg-indigo-600' },
   TRANS: { label: 'TRANS · Bodega temporal', short: 'TRANS', dot: 'bg-orange-500' },
   DEPSI: { label: 'DEPSI · Depósito simple', short: 'DEPSI', dot: 'bg-violet-500' },
-  NACIONALIZADO: { label: 'Nacionalizado con canal final', short: 'Nacionalizado', dot: 'bg-emerald-500' },
+  NACIONALIZADO: { label: 'Nacionalizado en Canal Final', short: 'Nac. en Canal Final', dot: 'bg-emerald-500' },
   DROP: { label: 'DROP (no entregado)', short: 'DROP', dot: 'bg-rose-400' }
 };
 // Subetapas donde aplica la prioridad (producto facturado que todavía no llegó a su canal final real)
@@ -8531,7 +8531,8 @@ function getShipmentStatus(brand, emb) {
 
 /* ---------- SINCRONIZACIÓN CON EL CALENDARIO DE EMBARQUES (Firebase Realtime Database, solo lectura) ----------
    Lee medeport/embarques del Calendario-Embarques-V2 vía REST (sin librerías):
-   { nombre, marca: ADIDAS|REEBOK|ADI_RBK, tipo, estadoArribo: 'YA ARRIBÓ' (vacío = EN TRÁNSITO), fechaArriboCD, customDates.ingreso_cd }
+   { nombre, marca: ADIDAS|REEBOK|ADI_RBK, tipo, estadoArribo: 'YA ARRIBÓ' (vacío = EN TRÁNSITO), fechaArriboCD, customDates.ingreso_cd,
+     fechaInstruccion, fechaArriboDepco }  (las dos últimas alimentan la línea de vida de Trazabilidad SKU)
    - YA ARRIBÓ → ARRIBADO (= nacionalizado) con su fecha de ingreso al CD
    - Sin 'YA ARRIBÓ' → EN TRÁNSITO
    - El Calendario manda: reemplaza el estado manual de ese embarque. Embarques que no existen en el Calendario conservan su estado manual. */
@@ -8565,12 +8566,15 @@ async function syncShipmentStatusFromCalendar({ silent = false } = {}) {
           estado: arrived ? 'ARRIBADO' : 'EN TRANSITO',
           fechaArribo: arrived ? fdate(fechaCD) : '',
           fechaEstimadaCD: fdate(fechaCD),
+          fechaInstruccion: sh.fechaInstruccion ? fdate(sh.fechaInstruccion) : '',
+          fechaArriboDepco: sh.fechaArriboDepco ? fdate(sh.fechaArriboDepco) : '',
           tipo: sh.tipo || '',
           source: 'Calendario',
           calendarId: id,
           updatedAt: prev.source === 'Calendario' && prev.estado === (arrived ? 'ARRIBADO' : 'EN TRANSITO') && prev.fechaArribo === (arrived ? fdate(fechaCD) : '') ? prev.updatedAt : nowIso
         };
-        if (prev.estado !== next.estado || prev.fechaArribo !== next.fechaArribo || prev.source !== 'Calendario' || prev.fechaEstimadaCD !== next.fechaEstimadaCD) changed++;
+        if (prev.estado !== next.estado || prev.fechaArribo !== next.fechaArribo || prev.source !== 'Calendario' || prev.fechaEstimadaCD !== next.fechaEstimadaCD
+          || (prev.fechaInstruccion || '') !== next.fechaInstruccion || (prev.fechaArriboDepco || '') !== next.fechaArriboDepco) changed++;
         S.shipmentStatus[key] = next;
         if (arrived && next.fechaArribo) arrivalsByBrand[b].set(embKeyLoose(sh.nombre), next.fechaArribo);
       }
@@ -10081,7 +10085,7 @@ function exportDashSummaryExcel() {
       s.label, s.desc, s.units, Math.round(s.fob * 100) / 100, s.pctUnitsStr, s.pctFobStr
     ])
   ];
-  const crossHeader = first => [first, 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado c/canal final (Unid.)', 'Nacionalizado ($)',
+  const crossHeader = first => [first, 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado en Canal Final (Unid.)', 'Nacionalizado en Canal Final ($)',
     'Facturado sin canal final (Unid.)', 'Facturado sin canal final ($)', 'P30 Forwarder (Unid.)', 'P24 En tránsito (Unid.)', 'DEPCO (Unid.)', 'TRANS (Unid.)', 'DEPSI (Unid.)',
     'Pendiente 10A (Unid.)', 'Pendiente 10A ($)', 'DROP (Unid.)', 'DROP ($)'];
   const crossRow = g => [g.name, g.totU, Math.round(g.totF * 100) / 100, g.nacU, Math.round(g.nacF * 100) / 100,
@@ -10362,7 +10366,7 @@ async function vDash() {
     { key: 'depco', color: '#4f46e5', dot: 'bg-indigo-600', badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200', label: 'DEPCO · Depósito comercial', desc: 'En depósito aduanero, pendiente de nacionalizar' },
     { key: 'trans', color: '#f97316', dot: 'bg-orange-500', badgeCls: 'bg-orange-50 text-orange-900 border-orange-200', label: 'TRANS · Bodega temporal', desc: 'Nacionalizado en bodega temporal; sale con archivo intercompany' },
     { key: 'depsi', color: '#8b5cf6', dot: 'bg-violet-500', badgeCls: 'bg-violet-50 text-violet-900 border-violet-200', label: 'DEPSI · Depósito simple', desc: 'Nacionalizado en depósito simple; sale con archivo intercompany' },
-    { key: 'nac', color: '#16a34a', dot: 'bg-emerald-600', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200', label: 'Nacionalizado · Canal final', desc: 'Arribó al CD (Calendario: YA ARRIBÓ) y está en su canal final' },
+    { key: 'nac', color: '#16a34a', dot: 'bg-emerald-600', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200', label: 'Nacionalizado en Canal Final', desc: 'Arribó al CD (Calendario: YA ARRIBÓ), está nacionalizado y asignado a su canal final real (tienda, Key Account o mayorista), listo para la venta. Incluye lo que salió de TRANS/DEPSI con intercompany.' },
     { key: 'drop', color: '#be123c', dot: 'bg-rose-700', badgeCls: 'bg-rose-50 text-rose-900 border-rose-200', label: 'DROP · No entregado por la marca', desc: 'Unidades que la marca no entregará' }
   ];
   const stageTableItems = DASH_STAGE_DEFS.map(def => ({ ...def, units: subStats[def.key].units, fob: subStats[def.key].fob })).map(item => ({
@@ -10598,7 +10602,7 @@ async function vDash() {
     ${missingOcFinalAlertHtml(missingOc)}
     <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
       ${kpi('Unidades compradas', fn(t), selMonthNum > 0 ? monthLabelStr : 'Total temporada', '', fobT)}
-      ${kpi('Nacionalizado con canal final', fn(nacUnits), 'Arribado al CD y en su canal final', 'border-l-4 border-l-green-600', fobNac)}
+      ${kpi('Nacionalizado en Canal Final', fn(nacUnits), 'Arribado al CD y en su canal final real', 'border-l-4 border-l-green-600', fobNac)}
       ${kpi('Fill rate a canal final', fr + '%', 'FOB: ' + frMoney + '% · solo canal final real', 'emerald')}
       ${kpi('Fill rate nacionalizado', frBod + '%', 'FOB: ' + frBodMoney + '% · incluye TRANS + DEPSI', 'border-l-4 border-l-teal-600')}
       ${kpi('Pendiente por facturar (10A)', fn(o), 'Compromiso de pago', 'border-l-4 border-l-amber-500', fobO)}
@@ -10937,245 +10941,361 @@ function openSkuTrace(codStr) {
   render();
 }
 
-function exportSkuTraceExcel(skuCode, allSkuRows, sizeMatrix, eventsList) {
-  if (!skuCode || !allSkuRows.length) return modal('Sin datos', 'Selecciona un SKU válido para exportar su trazabilidad.');
+/* ============ TRAZABILIDAD SKU · LÍNEA DE VIDA DEL PRODUCTO ============
+   Por cada línea (partición) del tracking arma su recorrido completo con fechas reales:
+     Compra (libro de compra) → Facturado (fecha de factura) → Instrucción de embarque (Calendario)
+     → Arribo a DEPCO (Calendario, si aplica) → Arribo al CD = nacionalizado (Calendario / OC final)
+     → Ingreso a bodega TRANS/DEPSI (= arribo al CD) → Ingreso a canal final (intercompany, o el arribo si llegó directo)
+   Días entre pasos y, sobre todo, días de FACTURA → CANAL FINAL: tiempo que el dinero pagado a la marca
+   está inmovilizado antes de poder venderse (flujo de caja e inventario).
+   Precios: PVP original de la plantilla, versiones de la plantilla, PVP de la línea y PVP Final (margen). */
+const TRACE_STEPS = [
+  { key: 'compra', label: 'Compra', short: 'Compra' },
+  { key: 'factura', label: 'Facturado por la marca', short: 'Factura' },
+  { key: 'instruccion', label: 'Instrucción de embarque', short: 'Instrucción' },
+  { key: 'depco', label: 'Arribo a DEPCO', short: 'DEPCO' },
+  { key: 'arribo', label: 'Arribo al CD (nacionalizado)', short: 'Arribo CD' },
+  { key: 'bodega', label: 'Ingreso a bodega TRANS/DEPSI', short: 'Bodega' },
+  { key: 'canal', label: 'Ingreso a canal final', short: 'Ingreso canal' }
+];
+const TRACE_MONTH_EVENTS = [
+  { key: 'factura', label: 'Facturado' },
+  { key: 'arribo', label: 'Arribó al CD' },
+  { key: 'bodega', label: 'Ingresó a bodega (TRANS/DEPSI)' },
+  { key: 'canal', label: 'Ingresó a canal final' },
+  { key: 'instruccion', label: 'Instrucción de embarque' },
+  { key: 'compra', label: 'Comprado' }
+];
+const TRACE_SUB_ORDER = ['PENDIENTE', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NACIONALIZADO', 'DROP'];
+const traceDay = v => { const s = fdate(v); return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : ''; };
+const traceFmt = iso => iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '—';
+const traceDiff = (a, b) => (a && b ? daysBetweenIso(a, b) : null);
+const traceSeasonOf = r => String(r.season || String(r.sb || '').split('|')[1] || S.season || '').trim();
+
+// Contexto compartido (libro de compra, plantillas e historial de precios) para no recalcular por línea
+function buildTraceContext(brand) {
+  const ledgerFirst = new Map(); // "season|cod|canal/extra" → fecha ISO del primer evento de compra que trae el SKU
+  for (const [key, led] of Object.entries(S.purchaseLedger || {})) {
+    const [b, season] = key.split('|');
+    if (b !== brand || !led) continue;
+    for (const ev of (led.events || [])) {
+      const type = String(ev.type || '').toUpperCase();
+      if (type.includes('BORRADO')) continue;
+      const kind = type.includes('EXTRA') ? 'EXTRA' : 'CANAL';
+      const day = isoToLocalDay(ev.date);
+      for (const [c, v] of Object.entries(ev.byCod || {})) {
+        if (!(Number(v.qty) > 0)) continue;
+        const k = `${norm(season)}|${c}|${kind}`;
+        const prev = ledgerFirst.get(k);
+        if (!prev || day < prev.fecha) ledgerFirst.set(k, { fecha: day, tipo: type });
+      }
+    }
+  }
+  const { tplBySeason, globalTplItems } = getBrandTplCatalogMap(brand);
+  return { brand, ledgerFirst, tplBySeason, globalTplItems, today: todayIsoLocal() };
+}
+
+function traceTplItem(ctx, season, cod) {
+  return (ctx.tplBySeason[norm(season)] || ctx.globalTplItems || {})[norm(cod)] || null;
+}
+
+// Historial de precios del SKU en la plantilla (todas las temporadas de la marca)
+function traceTplPriceHistory(brand, cod) {
+  const c = norm(cod);
+  const out = [];
+  for (const [key, hist] of Object.entries(S.templateHistory || {})) {
+    const [b, season] = key.split('|');
+    if (b !== brand || !Array.isArray(hist)) continue;
+    for (const v of hist) {
+      for (const ch of (v.changes || [])) {
+        if (norm(ch.cod || ch.codigo) !== c) continue;
+        if (ch.type === 'added' && ch.snapshot) {
+          out.push({ season, date: v.date, version: v.version, source: v.source || '', fileName: v.fileName || '', type: 'Alta en plantilla', detail: tplSnapSummary(ch.snapshot), alert: false });
+        } else if (ch.type === 'removed') {
+          out.push({ season, date: v.date, version: v.version, source: v.source || '', fileName: v.fileName || '', type: 'Eliminado de plantilla', detail: '', alert: false });
+        } else {
+          for (const f of (ch.fields || []).filter(f => f.isPrice)) {
+            out.push({ season, date: v.date, version: v.version, source: v.source || '', fileName: v.fileName || '', type: ch.type === 'alert' ? 'Alerta no aplicada' : 'Cambio de precio', field: f.label, before: Number(f.before) || 0, after: Number(f.after) || 0, alert: ch.type === 'alert' });
+          }
+        }
+      }
+    }
+  }
+  return out.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+}
+
+// Línea de vida de una línea del tracking
+function buildRowLifeLine(r, ctx) {
+  const brand = ctx.brand;
+  const season = traceSeasonOf(r);
+  const cod = r_cod(r);
+  const sub = getRowSubEtapa(r, brand);
+  const stage = st(r);
+  const emb = String(r['EMBARQUE'] || '').trim();
+  const det = String(r['Detalle compra'] || 'COMPRA CANAL').toUpperCase() === 'COMPRA EXTRA' ? 'EXTRA' : 'CANAL';
+  const ss = emb && !isForwarderEmb(emb) ? getShipmentStatus(brand, emb) : null;
+  const moves = (Array.isArray(r.movimientos) ? r.movimientos : []).filter(m => m && m.tipo === 'INTERCOMPANY');
+  const cfNow = normalizarCanal(r['Canal Final']);
+
+  const ledger = ctx.ledgerFirst.get(`${norm(season)}|${norm(cod)}|${det}`) || ctx.ledgerFirst.get(`${norm(season)}|${norm(cod)}|CANAL`) || null;
+  const d = { compra: ledger ? ledger.fecha : '', factura: '', instruccion: '', depco: '', arribo: '', bodega: '', canal: '' };
+  const billed = stage === 'p' || stage === 'dep';
+  if (billed) {
+    d.factura = traceDay(r['Fecha de factura']);
+    if (ss) {
+      d.instruccion = traceDay(ss.fechaInstruccion);
+      d.depco = traceDay(ss.fechaArriboDepco);
+    }
+    const arrived = stage === 'p' && ['TRANS', 'DEPSI', 'NACIONALIZADO'].includes(sub);
+    if (arrived) d.arribo = traceDay(r['Fecha de ingreso embarque']) || (ss ? traceDay(ss.fechaArribo) : '');
+    if (stage === 'dep' && !d.depco) d.depco = traceDay(r['Fecha de ingreso embarque']);
+  }
+
+  // Bodega temporal y canal final
+  let bodega = '', canal = '', via = '';
+  const icMove = moves.length ? moves[moves.length - 1] : null;
+  const firstFrom = moves.length ? normalizarCanal(moves[0].de) : '';
+  if (d.arribo) {
+    if (firstFrom === 'TRANS' || firstFrom === 'DEPSI') {
+      bodega = firstFrom; d.bodega = d.arribo;
+    } else if (cfNow === 'TRANS' || cfNow === 'DEPSI') {
+      bodega = cfNow; d.bodega = d.arribo;
+    }
+    if (icMove && hasRealFinalChannel(r)) {
+      canal = cfNow; d.canal = traceDay(icMove.fecha) || ''; via = `Intercompany ${icMove.doc || ''}`.trim();
+    } else if (hasRealFinalChannel(r)) {
+      canal = cfNow; d.canal = d.arribo; via = 'Directo (OC final)';
+    }
+  }
+
+  const today = ctx.today;
+  const days = {
+    compraFactura: traceDiff(d.compra, d.factura),
+    facturaArribo: traceDiff(d.factura, d.arribo),
+    arriboCanal: traceDiff(d.arribo, d.canal),
+    facturaCanal: traceDiff(d.factura, d.canal),
+    enBodega: d.bodega ? traceDiff(d.bodega, d.canal || today) : null,
+    facturaHoy: d.factura && !d.canal ? traceDiff(d.factura, today) : null
+  };
+  const prio = d.factura && !d.canal && PRIO_SUBETAPAS.includes(sub) ? computeRowPriority(r, today) : null;
+
+  const tpl = traceTplItem(ctx, season, cod);
+  const prices = {
+    pvpTplOrig: tpl && tpl.origSnap ? Number(tpl.origSnap.pvp) || 0 : (tpl ? Number(tpl.pvp) || 0 : 0),
+    pvpTplNow: tpl ? Number(tpl.pvp) || 0 : 0,
+    pvpLinea: Number(r['PVP'] || 0),
+    pvpFinal: Number(r['PVP Final'] || 0)
+  };
+  const vals = [prices.pvpTplOrig, prices.pvpTplNow, prices.pvpLinea, prices.pvpFinal].filter(v => v > 0);
+  prices.changed = vals.some(v => Math.abs(v - vals[0]) >= 0.01);
+
+  return {
+    r, cod, season, sub, subLabel: (SUBETAPAS[sub] || {}).short || sub, det: det === 'EXTRA' ? 'COMPRA EXTRA' : 'COMPRA CANAL',
+    qty: Number(r['Cantidad'] || 0), fob: Number(r['Valor Neto'] || calcValorNeto(r)) || 0,
+    talla: String(r['Talla'] || '').trim() || '-', desc: String(r['Descripción'] || '').trim(),
+    factura: String(r['Factura'] || '').trim(), emb, canalIni: String(r['Canal Inicial'] || '').trim(),
+    bodega, canal, via, dates: d, days, prio, prices, moves, ledgerTipo: ledger ? ledger.tipo : ''
+  };
+}
+
+// Agrupa líneas con el mismo recorrido (misma factura, embarque, canal y fechas) sumando tallas
+function groupLifeLines(lines) {
+  const map = new Map();
+  for (const l of lines) {
+    const k = [l.cod, l.season, l.sub, l.det, l.factura, l.emb, l.bodega, l.canal || l.r['Canal Final'] || '', ...TRACE_STEPS.map(s => l.dates[s.key]), l.prices.pvpFinal].join('|');
+    if (!map.has(k)) map.set(k, { ...l, qty: 0, fob: 0, tallas: new Map(), lines: 0, priceChanged: false });
+    const g = map.get(k);
+    g.qty += l.qty; g.fob += l.fob; g.lines++;
+    g.tallas.set(l.talla, (g.tallas.get(l.talla) || 0) + l.qty);
+    if (l.prices.changed) g.priceChanged = true;
+    if (!g.desc && l.desc) g.desc = l.desc;
+  }
+  return [...map.values()];
+}
+
+const traceDaysBadge = (n, warnAt = 60) => {
+  if (n === null || n === undefined) return '';
+  const cls = n >= 120 ? 'bg-red-100 text-red-800' : n >= warnAt ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-700';
+  return `<span class="px-1.5 py-0.5 rounded ${cls} font-mono text-[10px] font-bold">${fn(n)} d</span>`;
+};
+
+function lifeLineStepperHtml(g) {
+  const d = g.dates;
+  const steps = TRACE_STEPS.filter(s => s.key !== 'depco' || d.depco || g.sub === 'DEPCO').filter(s => s.key !== 'bodega' || g.bodega);
+  let prev = '';
+  return `<div class="flex flex-wrap items-stretch gap-1">${steps.map((s, i) => {
+    const iso = d[s.key];
+    const gap = iso && prev ? traceDiff(prev, iso) : null;
+    if (iso) prev = iso;
+    const extra = s.key === 'factura' && g.factura ? `<div class="text-[10px] text-slate-500 truncate max-w-[110px]">${esc(g.factura)}</div>`
+      : s.key === 'bodega' && g.bodega ? `<div class="text-[10px] text-orange-800 font-semibold">${esc(g.bodega)}</div>`
+      : s.key === 'canal' && g.canal ? `<div class="text-[10px] text-emerald-800 font-semibold truncate max-w-[110px]" title="${esc(g.via)}">${esc(g.canal)}</div>`
+      : s.key === 'instruccion' && g.emb ? `<div class="text-[10px] text-slate-500 truncate max-w-[110px]">${esc(g.emb)}</div>` : '';
+    return `${i ? `<div class="flex flex-col items-center justify-center px-0.5 text-slate-300"><span>→</span>${gap !== null ? `<span class="text-[9px] font-mono text-slate-500">${fn(gap)}d</span>` : ''}</div>` : ''}
+      <div class="min-w-[92px] rounded-md border px-2 py-1 ${iso ? 'bg-white border-slate-300' : 'bg-slate-50 border-dashed border-slate-200'}">
+        <div class="text-[9px] uppercase font-bold tracking-wide ${iso ? 'text-slate-500' : 'text-slate-400'}">${esc(s.short)}</div>
+        <div class="text-xs font-bold ${iso ? 'text-slate-900' : 'text-slate-300'}">${iso ? traceFmt(iso) : 'pendiente'}</div>
+        ${extra}
+      </div>`;
+  }).join('')}</div>`;
+}
+
+function traceExportRows(groups) {
+  return groups.map(g => [
+    g.season, g.cod, g.desc, g.det, g.subLabel, [...g.tallas.entries()].map(([t, q]) => `${t}:${fn(q)}`).join(' '), g.qty, Math.round(g.fob * 100) / 100,
+    g.canalIni, g.factura, g.emb, g.bodega, g.canal || '', g.via,
+    ...TRACE_STEPS.map(s => g.dates[s.key] ? traceFmt(g.dates[s.key]) : ''),
+    g.days.compraFactura ?? '', g.days.facturaArribo ?? '', g.days.arriboCanal ?? '', g.days.facturaCanal ?? '', g.days.enBodega ?? '', g.days.facturaHoy ?? '',
+    g.prio ? prioLevelInfo(g.prio.level).label : '',
+    g.prices.pvpTplOrig || '', g.prices.pvpTplNow || '', g.prices.pvpLinea || '', g.prices.pvpFinal || '', g.priceChanged ? 'SÍ' : ''
+  ]);
+}
+const TRACE_EXPORT_HEADER = ['Temporada', 'Código', 'Descripción', 'Detalle compra', 'Etapa actual', 'Tallas', 'Unidades', 'FOB ($)',
+  'Canal inicial', 'Factura', 'Embarque', 'Bodega temporal', 'Canal final', 'Vía',
+  ...TRACE_STEPS.map(s => `F. ${s.label}`),
+  'Días compra→factura', 'Días factura→arribo CD', 'Días arribo→canal final', 'Días factura→canal final', 'Días en bodega', 'Días facturado sin canal (a hoy)',
+  'Prioridad', 'PVP plantilla original', 'PVP plantilla vigente', 'PVP línea', 'PVP Final', 'Cambio de precio'];
+
+function exportSkuTraceExcel(skuCode, groups, sizeMatrix, priceHist) {
+  if (!skuCode || !groups.length) return modal('Sin datos', 'Selecciona un SKU válido para exportar su trazabilidad.');
   const wb = XLSX.utils.book_new();
-  const summaryAoa = [
-    [`TRAZABILIDAD COMPLETA DEL SKU: ${skuCode} · ${S.brand.toUpperCase()}`],
-    [],
-    ['Talla SAP', 'Talla Marca', 'Comprado Total', 'Pendiente 10A', 'En Forwarder', 'En DEPCO', 'Nacionalizado P24', 'DROP', 'Canales Iniciales', 'Canales Finales'],
-    ...sizeMatrix.map(sz => [
-      sz.tallaSap, sz.tallaMarca, sz.bought, sz.s10a, sz.fw, sz.depco, sz.p24, sz.drop,
-      [...sz.canalesIni].join(', '), [...sz.canalesFin].join(', ')
-    ])
-  ];
-  const detailAoa = [
-    ['Temporada', 'Detalle Compra', 'Régimen', 'Etapa', 'Factura', 'Fecha Factura', 'PT / Delivery', 'Embarque', 'F. Ingreso Emb.', 'LPN ID', 'Talla SAP', 'Cantidad', 'FOB', 'Valor Neto', 'Canal Inicial', 'Canal Final', 'PVP Inicial', 'PVP Final', 'OBS'],
-    ...eventsList.map(ev => [
-      ev.temporada, ev.detalleCompra, ev.regimen, ev.etapaLabel, ev.factura, ev.fechaFactura,
-      ev.delivery, ev.embarque, ev.fechaIngreso, ev.lpnId, ev.tallaSap, ev.cantidad,
-      ev.fob, ev.valorNeto, ev.canalInicial, ev.canalFinal, ev.pvpIni, ev.pvpFin, ev.obs
-    ])
-  ];
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryAoa), 'Resumen_Por_Talla');
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detailAoa), 'Historial_Movimientos');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[`LÍNEA DE VIDA DEL SKU ${skuCode} · ${S.brand.toUpperCase()}`], [], TRACE_EXPORT_HEADER, ...traceExportRows(groups)]), 'Linea_de_vida');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+    ['Talla SAP', 'Talla Marca', 'Comprado', ...TRACE_SUB_ORDER.map(k => SUBETAPAS[k].short)],
+    ...sizeMatrix.map(sz => [sz.tallaSap, sz.tallaMarca, sz.bought, ...TRACE_SUB_ORDER.map(k => sz.subs[k] || 0)])
+  ]), 'Curva_Tallas');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+    ['Temporada', 'Fecha', 'Versión', 'Origen', 'Archivo', 'Tipo', 'Campo', 'Antes', 'Después', 'Detalle'],
+    ...priceHist.map(p => [p.season, fmtDateTimeEs(p.date), p.version ?? '', p.source, p.fileName, p.type, p.field || '', p.before ?? '', p.after ?? '', p.detail || ''])
+  ]), 'Historial_Precios');
   writeModernExcelFile(wb, `TRAZABILIDAD_SKU_${skuCode}_${S.brand}.xlsx`);
+}
+
+function exportTraceMonthExcel(groups, label) {
+  if (!groups.length) return modal('Sin datos', 'No hay líneas con ese evento en el periodo elegido.');
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[`TRAZABILIDAD POR MES · ${S.brand.toUpperCase()} · ${label}`], [], TRACE_EXPORT_HEADER, ...traceExportRows(groups)]), 'Linea_de_vida');
+  writeModernExcelFile(wb, `TRAZABILIDAD_MES_${S.brand}_${label.replace(/[^A-Za-z0-9]+/g, '_')}.xlsx`);
 }
 
 async function vSkuTrace() {
   const view = $('view');
-  view.innerHTML = `<div class="p-8 text-center text-sm text-slate-500">Construyendo mapa de trazabilidad por SKU…</div>`;
+  const T = S.skuTrace || (S.skuTrace = { selectedSku: '', q: '', scope: 'season' });
+  if (!T.mode) T.mode = 'sku';
+  if (!T.evento) T.evento = 'factura';
+  view.innerHTML = `<div class="p-8 text-center text-sm text-slate-500">Construyendo la línea de vida de los SKUs…</div>`;
   await tick();
 
-  const sourceRows = S.skuTrace.scope === 'brand'
-    ? await getAllBrandRows(S.brand)
-    : S.rows;
+  const sourceRows = T.scope === 'brand' ? await getAllBrandRows(S.brand) : S.rows;
+  const ctx = buildTraceContext(S.brand);
 
-  // Catálogo rápido de SKUs únicos disponibles en el alcance actual
+  const header = `
+    <div class="bg-white border rounded-lg p-3 mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="inline-flex rounded-md border bg-slate-100 p-0.5 text-xs font-medium">
+          <button type="button" id="btnTraceModeSku" class="px-3 py-1 rounded ${T.mode === 'sku' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Por SKU</button>
+          <button type="button" id="btnTraceModeMes" class="px-3 py-1 rounded ${T.mode === 'mes' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Por mes</button>
+        </div>
+        <div class="inline-flex rounded-md border bg-slate-100 p-0.5 text-xs font-medium">
+          <button type="button" id="btnSkuScopeSeason" class="px-2.5 py-1 rounded ${T.scope !== 'brand' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Solo ${esc(S.season)}</button>
+          <button type="button" id="btnSkuScopeBrand" class="px-2.5 py-1 rounded ${T.scope === 'brand' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Todas las temp. ${esc(S.brand)}</button>
+        </div>
+      </div>
+      <div class="text-[11px] text-slate-500">Compra → Factura → Instrucción → Arribo CD → Bodega → Canal final · fechas del libro de compra, facturación, Calendario e intercompany</div>
+    </div>`;
+
+  const bindCommon = () => {
+    $('btnTraceModeSku').onclick = () => { T.mode = 'sku'; vSkuTrace(); };
+    $('btnTraceModeMes').onclick = () => { T.mode = 'mes'; vSkuTrace(); };
+    $('btnSkuScopeSeason').onclick = () => { T.scope = 'season'; vSkuTrace(); };
+    $('btnSkuScopeBrand').onclick = () => { T.scope = 'brand'; vSkuTrace(); };
+  };
+
+  if (!sourceRows.length) {
+    view.innerHTML = header + `<div class="bg-white border rounded-xl p-10 text-center max-w-lg mx-auto mt-6">
+      <h3 class="text-base font-bold text-slate-900">Sin SKUs cargados en ${esc(S.brand)} ${esc(T.scope === 'brand' ? '' : S.season)}</h3>
+      <p class="text-xs text-slate-500 mt-1">Carga una compra inicial para visualizar el ciclo de vida de cada código.</p>
+    </div>`;
+    bindCommon();
+    return;
+  }
+
+  if (T.mode === 'mes') return renderTraceMonth(view, header, bindCommon, sourceRows, ctx, T);
+  return renderTraceSku(view, header, bindCommon, sourceRows, ctx, T);
+}
+
+function renderTraceSku(view, header, bindCommon, sourceRows, ctx, T) {
   const skuCatalogMap = new Map();
   for (const r of sourceRows) {
     const cod = String(r['Código'] || '').trim().toUpperCase();
     if (!cod) continue;
-    if (!skuCatalogMap.has(cod)) {
-      skuCatalogMap.set(cod, {
-        cod,
-        desc: r['Descripción'] || '',
-        grupo: r['Grupo'] || '',
-        cat: r['Categoría'] || '',
-        linea: r['Línea'] || '',
-        act: r['Actividad'] || '',
-        gen: r['Género'] || '',
-        color: r['Color'] || '',
-        totalUnits: 0
-      });
-    }
+    if (!skuCatalogMap.has(cod)) skuCatalogMap.set(cod, { cod, desc: r['Descripción'] || '', grupo: r['Grupo'] || '', cat: r['Categoría'] || '', linea: r['Línea'] || '', act: r['Actividad'] || '', gen: r['Género'] || '', color: r['Color'] || '', totalUnits: 0 });
     const info = skuCatalogMap.get(cod);
     if (!info.desc && r['Descripción']) info.desc = r['Descripción'];
     if (!info.color && r['Color']) info.color = r['Color'];
     info.totalUnits += Number(r['Cantidad'] || 0);
   }
-
   const allSkusSorted = [...skuCatalogMap.values()].sort((a, b) => a.cod.localeCompare(b.cod));
-  if (!allSkusSorted.length) {
-    view.innerHTML = `<div class="bg-white border rounded-xl p-10 text-center max-w-lg mx-auto mt-6">
-      <h3 class="text-base font-bold text-slate-900">Sin SKUs cargados en ${esc(S.brand)} ${esc(S.season)}</h3>
-      <p class="text-xs text-slate-500 mt-1">Carga una compra inicial para visualizar el ciclo de vida de cada código.</p>
-    </div>`;
-    return;
-  }
 
-  // Resolver SKU activo
-  let activeSku = String(S.skuTrace.selectedSku || '').trim().toUpperCase();
+  let activeSku = String(T.selectedSku || '').trim().toUpperCase();
   if (!activeSku || !skuCatalogMap.has(activeSku)) {
-    const qNorm = String(S.skuTrace.q || '').trim().toUpperCase();
-    const hit = qNorm ? allSkusSorted.find(x => x.cod.includes(qNorm) || x.desc.toUpperCase().includes(qNorm)) : null;
+    const qNorm = String(T.q || '').trim().toUpperCase();
+    const hit = qNorm ? allSkusSorted.find(x => x.cod.includes(qNorm) || String(x.desc).toUpperCase().includes(qNorm)) : null;
     activeSku = hit ? hit.cod : allSkusSorted[0].cod;
-    S.skuTrace.selectedSku = activeSku;
+    T.selectedSku = activeSku;
   }
-
   const skuInfo = skuCatalogMap.get(activeSku);
   const skuRows = sourceRows.filter(r => String(r['Código'] || '').trim().toUpperCase() === activeSku);
+  const tplEntry = traceTplItem(ctx, S.season, activeSku);
 
-  // Enriquecer con plantilla si falta algún dato descriptivo
-  const { tplBySeason, globalTplItems } = getBrandTplCatalogMap(S.brand);
-  const tplEntry = (tplBySeason[norm(S.season)] || globalTplItems)[norm(activeSku)];
+  const lines = skuRows.map(r => buildRowLifeLine(r, ctx));
+  const groups = groupLifeLines(lines).sort((a, b) =>
+    (a.sub === 'DROP') - (b.sub === 'DROP') || TRACE_SUB_ORDER.indexOf(b.sub) - TRACE_SUB_ORDER.indexOf(a.sub) || String(a.dates.factura || '9').localeCompare(String(b.dates.factura || '9')));
 
-  // Acumuladores del embudo del SKU
-  let uTotalBought = 0, fobTotalBought = 0;
-  let uCompraCanal = 0, uCompraExtra = 0;
-  let u10A = 0, fob10A = 0;
-  let uForwarder = 0, fobForwarder = 0;
-  let uDepco = 0, fobDepco = 0;
-  let uP24Nacionalizado = 0, fobP24Nacionalizado = 0;
-  let uDrop = 0, fobDrop = 0;
-
-  const canalIniMap = new Map();
-  const canalFinMap = new Map();
-  const embarquesMap = new Map();
+  // Embudo por etapa (mismas 8 etapas del Dashboard y del Cuadre)
+  const bySub = Object.fromEntries(TRACE_SUB_ORDER.map(k => [k, { u: 0, f: 0 }]));
+  let uTot = 0, fTot = 0, uCanal = 0, uExtra = 0;
   const sizeMap = new Map();
-  const eventsList = [];
-
-  for (const r of skuRows) {
-    const qty = Number(r['Cantidad'] || 0);
-    const fob = Number(r['FOB'] || 0);
-    const vn = Number(r['Valor Neto'] || calcValorNeto(r));
-    const stage = st(r);
-    const emb = String(r['EMBARQUE'] || '').trim();
-    const isFw = stage === 'p' && emb.toUpperCase() === 'FORWARDER';
-    const det = String(r['Detalle compra'] || 'COMPRA CANAL').toUpperCase();
-    const cIni = String(r['Canal Inicial'] || resolverCanalInicial(r['Referencia compra'], S.brand) || 'SIN CANAL').trim();
-    const cFin = String(r['Canal Final'] || '').trim();
-    const talSap = String(r['Talla'] || '').trim() || '-';
-    const talMarca = String(r['Talla marca'] || '').trim() || '-';
-
-    uTotalBought += qty;
-    fobTotalBought += vn;
-    if (det === 'COMPRA EXTRA') uCompraExtra += qty;
-    else uCompraCanal += qty;
-
-    canalIniMap.set(cIni, (canalIniMap.get(cIni) || 0) + qty);
-
-    if (stage === 'o') {
-      u10A += qty;
-      fob10A += vn;
-    } else if (stage === 'dep') {
-      uDepco += qty;
-      fobDepco += vn;
-      canalFinMap.set('DEPCO (En Depósito)', (canalFinMap.get('DEPCO (En Depósito)') || 0) + qty);
-    } else if (stage === 'd') {
-      uDrop += qty;
-      fobDrop += vn;
-    } else if (isFw) {
-      uForwarder += qty;
-      fobForwarder += vn;
-    } else if (stage === 'p') {
-      uP24Nacionalizado += qty;
-      fobP24Nacionalizado += vn;
-      const destLabel = cFin || `${cIni} (Pend. Canal Final)`;
-      canalFinMap.set(destLabel, (canalFinMap.get(destLabel) || 0) + qty);
+  const canalIniMap = new Map(), canalFinMap = new Map();
+  for (const l of lines) {
+    uTot += l.qty; fTot += l.fob;
+    if (l.det === 'COMPRA EXTRA') uExtra += l.qty; else uCanal += l.qty;
+    if (bySub[l.sub]) { bySub[l.sub].u += l.qty; bySub[l.sub].f += l.fob; }
+    const ci = l.canalIni || 'SIN CANAL';
+    canalIniMap.set(ci, (canalIniMap.get(ci) || 0) + l.qty);
+    if (l.sub !== 'PENDIENTE' && l.sub !== 'DROP') {
+      const dest = l.canal || (l.sub === 'NACIONALIZADO' ? 'Sin canal final (falta OC final)' : (SUBETAPAS[l.sub] || {}).short || l.sub);
+      canalFinMap.set(dest, (canalFinMap.get(dest) || 0) + l.qty);
     }
-
-    if (emb) {
-      if (!embarquesMap.has(emb)) {
-        embarquesMap.set(emb, {
-          emb,
-          stage,
-          isFw,
-          regimen: r['Régimen'] || 'CONSUMO',
-          units: 0,
-          fob: 0,
-          facturas: new Set(),
-          fechaIng: r['Fecha de ingreso embarque'] || ''
-        });
-      }
-      const eObj = embarquesMap.get(emb);
-      eObj.units += qty;
-      eObj.fob += vn;
-      if (r['Factura']) eObj.facturas.add(String(r['Factura']).trim());
-      if (!eObj.fechaIng && r['Fecha de ingreso embarque']) eObj.fechaIng = r['Fecha de ingreso embarque'];
-    }
-
-    // Matriz por talla
-    if (!sizeMap.has(talSap)) {
-      sizeMap.set(talSap, {
-        tallaSap: talSap,
-        tallaMarca: talMarca,
-        bought: 0,
-        s10a: 0,
-        fw: 0,
-        depco: 0,
-        p24: 0,
-        drop: 0,
-        canalesIni: new Set(),
-        canalesFin: new Set()
-      });
-    }
-    const sz = sizeMap.get(talSap);
-    sz.bought += qty;
-    sz.canalesIni.add(cIni);
-    if (cFin) sz.canalesFin.add(cFin);
-    if (stage === 'o') sz.s10a += qty;
-    else if (stage === 'dep') sz.depco += qty;
-    else if (stage === 'd') sz.drop += qty;
-    else if (isFw) sz.fw += qty;
-    else sz.p24 += qty;
-
-    // Línea de tiempo / eventos del SKU
-    let etapaLabel = '10A · Saldo Disponible';
-    let etapaOrder = 1;
-    if (isFw) { etapaLabel = 'P30 · Facturado en Forwarder'; etapaOrder = 2; }
-    else if (stage === 'dep') { etapaLabel = 'DEPCO · En Depósito Aduanero'; etapaOrder = 3; }
-    else if (stage === 'p') { etapaLabel = 'P24 · Con embarque'; etapaOrder = 4; }
-    else if (stage === 'd') { etapaLabel = 'DROP · Cancelado por Marca'; etapaOrder = 5; }
-
-    eventsList.push({
-      temporada: r.season || r['Temporada'] || S.season,
-      detalleCompra: det,
-      regimen: r['Régimen'] || 'CONSUMO',
-      stage,
-      isFw,
-      etapaLabel,
-      etapaOrder,
-      factura: r['Factura'] || '',
-      fechaFactura: r['Fecha de factura'] || '',
-      delivery: r['Delivery'] || '',
-      embarque: emb,
-      fechaIngreso: r['Fecha de ingreso embarque'] || '',
-      lpnId: r['LPN ID'] || '',
-      tallaSap: talSap,
-      tallaMarca: talMarca,
-      cantidad: qty,
-      fob,
-      valorNeto: vn,
-      refCompra: String(r['Referencia compra'] || '').trim(),
-      canalInicial: cIni,
-      canalFinal: cFin,
-      pvpIni: Number(r['PVP'] || 0),
-      pvpFin: Number(r['PVP Final'] || 0),
-      obs: r['OBS'] || ''
-    });
+    const tal = l.talla;
+    if (!sizeMap.has(tal)) sizeMap.set(tal, { tallaSap: tal, tallaMarca: String(l.r['Talla marca'] || '').trim() || '-', bought: 0, subs: {} });
+    const sz = sizeMap.get(tal);
+    sz.bought += l.qty;
+    sz.subs[l.sub] = (sz.subs[l.sub] || 0) + l.qty;
   }
-
-  // Buscar LPNs específicos en el historial DEPCO para este SKU
-  const skuLpnBatches = [];
-  for (const batch of (S.depcoLpnHistory || [])) {
-    const hits = (batch.items || []).filter(it => String(it.codigo || '').trim().toUpperCase() === activeSku);
-    if (hits.length) {
-      skuLpnBatches.push({ embarque: batch.embarque, items: hits });
-    }
-  }
-
-  eventsList.sort((a, b) => b.etapaOrder - a.etapaOrder || String(b.fechaFactura).localeCompare(String(a.fechaFactura)));
   const sizeMatrix = [...sizeMap.values()].sort((a, b) => {
     const na = parseFloat(a.tallaSap), nb = parseFloat(b.tallaSap);
     if (!isNaN(na) && !isNaN(nb)) return na - nb;
     return String(a.tallaSap).localeCompare(String(b.tallaSap));
   });
+  const pct = v => (uTot > 0 ? (v / uTot * 100).toFixed(1) : '0.0');
 
-  const pctBar = v => (uTotalBought > 0 ? ((v / uTotalBought) * 100).toFixed(1) : '0.0');
+  // Lead time del SKU: promedio ponderado por unidades de factura → canal final (solo lo que ya llegó)
+  const done = lines.filter(l => l.days.facturaCanal !== null && l.qty > 0);
+  const doneU = done.reduce((a, l) => a + l.qty, 0);
+  const avgFactCanal = doneU ? Math.round(done.reduce((a, l) => a + l.days.facturaCanal * l.qty, 0) / doneU) : null;
+  const stuck = lines.filter(l => l.days.facturaHoy !== null && l.qty > 0);
+  const stuckU = stuck.reduce((a, l) => a + l.qty, 0);
+  const stuckF = stuck.reduce((a, l) => a + l.fob, 0);
+  const avgStuck = stuckU ? Math.round(stuck.reduce((a, l) => a + l.days.facturaHoy * l.qty, 0) / stuckU) : null;
 
-  view.innerHTML = `
-    <!-- Buscador Superior de SKU -->
+  const priceHist = traceTplPriceHistory(S.brand, activeSku);
+  const moves = [];
+  for (const l of lines) for (const m of l.moves) moves.push({ ...m, talla: l.talla, season: l.season });
+  moves.sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
+  const priceChangedLines = groups.filter(g => g.priceChanged);
+
+  view.innerHTML = header + `
     <div class="bg-white border rounded-lg p-4 mb-4 flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
         <div class="relative flex-1 max-w-md">
@@ -11185,20 +11305,13 @@ async function vSkuTrace() {
             ${allSkusSorted.map(x => `<option value="${esc(x.cod)}">${esc(x.cod)} · ${esc(x.desc)} (${fn(x.totalUnits)} u.)</option>`).join('')}
           </datalist>
         </div>
-        <button type="button" id="btnSkuTraceGo" class="btn btn-p !text-xs">
-          <i data-lucide="route" class="w-4 h-4"></i> Rastrear SKU
-        </button>
-        <div class="inline-flex rounded-md border bg-slate-100 p-0.5 text-xs font-medium">
-          <button type="button" id="btnSkuScopeSeason" class="px-2.5 py-1 rounded ${S.skuTrace.scope === 'season' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Solo ${esc(S.season)}</button>
-          <button type="button" id="btnSkuScopeBrand" class="px-2.5 py-1 rounded ${S.skuTrace.scope === 'brand' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Todas las temp. ${esc(S.brand)}</button>
-        </div>
+        <button type="button" id="btnSkuTraceGo" class="btn btn-p !text-xs"><i data-lucide="route" class="w-4 h-4"></i> Rastrear SKU</button>
       </div>
       <button type="button" id="btnExportSkuTrace" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 !text-xs">
-        <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar Ficha SKU
+        <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar línea de vida
       </button>
     </div>
 
-    <!-- Tarjeta de Identidad del Producto -->
     <div class="bg-white border rounded-lg p-4 mb-4 flex flex-wrap items-center justify-between gap-4">
       <div>
         <div class="flex items-center gap-2.5">
@@ -11215,178 +11328,253 @@ async function vSkuTrace() {
         </div>
       </div>
       <div class="text-right text-xs">
-        <div class="text-slate-500">Origen de la Compra</div>
-        <div class="font-semibold text-slate-800 mt-0.5">
-          Compra Canal: <b>${fn(uCompraCanal)} u.</b> · Compra Extra: <b>${fn(uCompraExtra)} u.</b>
-        </div>
+        <div class="text-slate-500">Origen de la compra</div>
+        <div class="font-semibold text-slate-800 mt-0.5">Compra canal: <b>${fn(uCanal)} u.</b> · Compra extra: <b>${fn(uExtra)} u.</b></div>
       </div>
     </div>
 
-    <!-- Embudo Visual del Ciclo de Vida del SKU (6 Etapas) -->
-    <div class="grid gap-3 grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 mb-4">
-      ${kpi('1. Comprado Total', fn(uTotalBought), '100% presupuesto SKU', 'border-l-4 border-l-slate-700', fobTotalBought)}
-      ${kpi('2. Pendiente (10A)', fn(u10A), `${pctBar(u10A)}% por facturar`, 'border-l-4 border-l-amber-500', fob10A)}
-      ${kpi('3. En FORWARDER', fn(uForwarder), `${pctBar(uForwarder)}% facturado en tránsito`, 'border-l-4 border-l-orange-500', fobForwarder)}
-      ${kpi('4. En DEPCO', fn(uDepco), `${pctBar(uDepco)}% en depósito aduanero`, 'border-l-4 border-l-indigo-600', fobDepco)}
-      ${kpi('5. Nacionalizado (P24)', fn(uP24Nacionalizado), `${pctBar(uP24Nacionalizado)}% ingresado / canal final`, 'border-l-4 border-l-emerald-600', fobP24Nacionalizado)}
-      ${kpi('6. DROP / Cancelado', fn(uDrop), `${pctBar(uDrop)}% caído por marca`, 'border-l-4 border-l-red-600', fobDrop)}
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-4 mb-4">
+      ${kpi('Comprado total', fn(uTot), 'Todas las etapas', 'border-l-4 border-l-slate-700', fTot)}
+      ${kpi('Nacionalizado en Canal Final', fn(bySub.NACIONALIZADO.u), `${pct(bySub.NACIONALIZADO.u)}% listo para la venta`, 'border-l-4 border-l-green-600', bySub.NACIONALIZADO.f)}
+      ${kpi('Días factura → canal final', avgFactCanal === null ? '—' : fn(avgFactCanal) + ' d', doneU ? `Promedio de ${fn(doneU)} u. que ya llegaron a su canal` : 'Aún no llega nada a canal final', 'border-l-4 border-l-indigo-600')}
+      ${kpi('Facturado sin canal final', fn(stuckU), avgStuck === null ? 'Nada inmovilizado' : `Promedio ${fn(avgStuck)} días desde la factura`, 'border-l-4 border-l-orange-500', stuckF)}
     </div>
 
-    <!-- Barra de Flujo Visual y Comparativa Canal Inicial vs Canal Final -->
-    <div class="grid gap-4 lg:grid-cols-3 mb-5">
-      <div class="bg-white border rounded-lg p-4">
-        <div class="text-xs font-bold uppercase tracking-wide text-slate-600 mb-2">Asignación Original (Canal Inicial)</div>
-        <div class="space-y-1.5">
-          ${[...canalIniMap.entries()].sort((a, b) => b[1] - a[1]).map(([c, u]) => `
-            <div class="flex items-center justify-between text-xs bg-slate-50 border rounded px-2.5 py-1.5">
-              <span class="font-semibold text-slate-800">${esc(c)}</span>
-              <span class="font-bold num text-slate-900">${fn(u)} unid. (${pctBar(u)}%)</span>
-            </div>
-          `).join('')}
-        </div>
+    <div class="panel-card p-3 mb-4">
+      <div class="text-xs font-bold uppercase tracking-wide text-slate-600 mb-2">Unidades por etapa</div>
+      <div class="grid gap-2 grid-cols-2 md:grid-cols-4 xl:grid-cols-8">
+        ${TRACE_SUB_ORDER.map(k => `<div class="p-2 rounded-lg border bg-white">
+          <div class="flex items-center gap-1.5 text-[10px] font-bold uppercase text-slate-500"><span class="w-2 h-2 rounded-full ${SUBETAPAS[k].dot}"></span>${esc(SUBETAPAS[k].short)}</div>
+          <div class="text-base font-extrabold text-slate-900">${fn(bySub[k].u)}</div>
+          <div class="text-[10px] text-slate-500">${pct(bySub[k].u)}% · ${fmoney(bySub[k].f)}</div>
+        </div>`).join('')}
       </div>
+    </div>
 
-      <div class="bg-white border rounded-lg p-4">
-        <div class="text-xs font-bold uppercase tracking-wide text-indigo-800 mb-2">Destino Actual / Canal Final</div>
-        <div class="space-y-1.5">
-          ${canalFinMap.size ? [...canalFinMap.entries()].sort((a, b) => b[1] - a[1]).map(([c, u]) => `
-            <div class="flex items-center justify-between text-xs ${c.startsWith('DEPCO') ? 'bg-indigo-50 border-indigo-200 text-indigo-950' : 'bg-emerald-50/70 border-emerald-200 text-emerald-950'} border rounded px-2.5 py-1.5">
-              <span class="font-semibold">${esc(c)}</span>
-              <span class="font-bold num">${fn(u)} unid.</span>
-            </div>
-          `).join('') : '<div class="text-xs text-slate-400 italic py-3">Aún no hay unidades nacionalizadas o asignadas a Canal Final.</div>'}
-        </div>
+    <div class="bg-white border rounded-lg overflow-hidden mb-4">
+      <div class="px-4 py-2.5 bg-slate-50 border-b flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs font-bold uppercase tracking-wide text-slate-700">Línea de vida del SKU · ${fn(groups.length)} recorrido(s)</span>
+        <span class="text-[11px] text-slate-500">Cada recorrido agrupa las tallas que viajaron juntas (misma factura, embarque, canal y fechas). Entre pasos: días transcurridos.</span>
       </div>
-
-      <div class="bg-white border rounded-lg p-4">
-        <div class="text-xs font-bold uppercase tracking-wide text-sky-900 mb-2">Embarques & Tránsito Asociados</div>
-        <div class="space-y-1.5 max-h-40 overflow-y-auto">
-          ${embarquesMap.size ? [...embarquesMap.values()].map(e => `
-            <div class="text-xs border rounded px-2.5 py-1.5 ${e.isFw ? 'bg-amber-50 border-amber-200' : e.stage === 'dep' ? 'bg-indigo-50 border-indigo-200' : 'bg-slate-50'}">
-              <div class="flex items-center justify-between font-bold">
-                <span>${esc(e.emb)} <span class="text-[10px] font-normal text-slate-500">(${esc(e.regimen)})</span></span>
-                <span class="num">${fn(e.units)} unid.</span>
+      <div class="divide-y">
+        ${groups.map(g => `
+          <div class="px-4 py-3 ${g.sub === 'DROP' ? 'bg-rose-50/40' : ''}">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="px-2 py-0.5 rounded-full border font-bold"><span class="inline-block w-2 h-2 rounded-full ${(SUBETAPAS[g.sub] || {}).dot || 'bg-slate-400'} mr-1"></span>${esc(g.subLabel)}</span>
+                <span class="font-bold text-slate-900">${fn(g.qty)} u.</span>
+                <span class="font-mono text-slate-600">${fmoney(g.fob)}</span>
+                <span class="text-slate-500">${esc(g.season)} · ${esc(g.det)} · Canal inicial: <b>${esc(g.canalIni || '—')}</b></span>
+                ${g.prio ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${prioLevelInfo(g.prio.level).cls}">${esc(prioLevelInfo(g.prio.level).label)}</span>` : ''}
+                ${g.priceChanged ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900" title="El PVP cambió entre la plantilla, la línea y el PVP Final">Cambio de precio</span>` : ''}
               </div>
-              <div class="text-[11px] text-slate-500 flex justify-between mt-0.5">
-                <span>Fact: ${esc([...e.facturas].join(', ') || 'N/A')}</span>
-                <span>${e.fechaIng ? 'Ing: ' + esc(e.fechaIng) : ''}</span>
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                ${g.days.facturaCanal !== null ? `Factura → canal final ${traceDaysBadge(g.days.facturaCanal, 90)}` : ''}
+                ${g.days.facturaHoy !== null ? `Facturado hace ${traceDaysBadge(g.days.facturaHoy)} sin canal final` : ''}
+                ${g.days.enBodega !== null ? `· En bodega ${traceDaysBadge(g.days.enBodega, 30)}` : ''}
               </div>
             </div>
-          `).join('') : '<div class="text-xs text-slate-400 italic py-3">Sin embarques asignados todavía (100% en 10A).</div>'}
+            ${lifeLineStepperHtml(g)}
+            <div class="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-500">
+              <span>Tallas: <b class="text-slate-700">${esc([...g.tallas.entries()].map(([t, q]) => `${t} (${fn(q)})`).join(' · '))}</b></span>
+              <span>PVP plantilla: <b class="text-slate-700">${g.prices.pvpTplOrig ? g.prices.pvpTplOrig.toFixed(2) : '—'}${g.prices.pvpTplNow && Math.abs(g.prices.pvpTplNow - g.prices.pvpTplOrig) >= 0.01 ? ` → ${g.prices.pvpTplNow.toFixed(2)}` : ''}</b></span>
+              <span>PVP línea: <b class="text-slate-700">${g.prices.pvpLinea ? g.prices.pvpLinea.toFixed(2) : '—'}</b></span>
+              <span>PVP Final: <b class="${g.priceChanged ? 'text-amber-800' : 'text-slate-700'}">${g.prices.pvpFinal ? g.prices.pvpFinal.toFixed(2) : '—'}</b></span>
+              ${g.via ? `<span>Vía: <b class="text-slate-700">${esc(g.via)}</b></span>` : ''}
+              ${g.dates.compra && g.ledgerTipo ? `<span>Compra: ${esc(g.ledgerTipo.toLowerCase())}</span>` : ''}
+            </div>
+          </div>`).join('')}
+      </div>
+    </div>
+
+    <div class="grid gap-4 lg:grid-cols-2 mb-4">
+      <div class="bg-white border rounded-lg overflow-hidden">
+        <div class="px-4 py-2.5 bg-slate-50 border-b text-xs font-bold uppercase tracking-wide text-slate-700">Historial de precios (plantilla) · ${fn(priceHist.length)} evento(s)</div>
+        <div class="max-h-64 overflow-y-auto">
+          ${priceHist.length ? `<table class="w-full text-xs"><thead><tr class="text-left text-slate-500 bg-slate-50/60"><th class="px-3 py-1.5">Fecha</th><th class="px-3 py-1.5">Temp.</th><th class="px-3 py-1.5">Evento</th><th class="px-3 py-1.5">Detalle</th></tr></thead><tbody>
+            ${priceHist.map(p => `<tr class="border-t ${p.alert ? 'bg-rose-50/50' : ''}">
+              <td class="px-3 py-1.5 whitespace-nowrap">${esc(fmtDateTimeEs(p.date))}</td>
+              <td class="px-3 py-1.5">${esc(p.season)}</td>
+              <td class="px-3 py-1.5"><b>${esc(p.type)}</b>${p.version ? ` <span class="text-slate-400">v${esc(p.version)}</span>` : ''}<div class="text-[10px] text-slate-500">${esc(p.source)}</div></td>
+              <td class="px-3 py-1.5">${p.field ? `${esc(p.field)}: ${p.before.toFixed(2)} → <b>${p.after.toFixed(2)}</b> ${tplDeltaHtml(p.before, p.after, true)}` : esc(p.detail || '—')}</td>
+            </tr>`).join('')}
+          </tbody></table>` : `<div class="p-4 text-xs text-slate-400 italic">Sin cambios de precio registrados para este SKU en la plantilla.</div>`}
+        </div>
+        ${priceChangedLines.length ? `<div class="px-4 py-2 border-t bg-amber-50 text-[11px] text-amber-900">${fn(priceChangedLines.reduce((a, g) => a + g.qty, 0))} u. tienen un PVP distinto entre plantilla, línea y PVP Final: revisa reetiquetado y margen.</div>` : ''}
+      </div>
+      <div class="bg-white border rounded-lg overflow-hidden">
+        <div class="px-4 py-2.5 bg-slate-50 border-b text-xs font-bold uppercase tracking-wide text-slate-700">Movimientos intercompany · ${fn(moves.length)}</div>
+        <div class="max-h-64 overflow-y-auto">
+          ${moves.length ? `<table class="w-full text-xs"><thead><tr class="text-left text-slate-500 bg-slate-50/60"><th class="px-3 py-1.5">Fecha</th><th class="px-3 py-1.5">Documento</th><th class="px-3 py-1.5">De → A</th><th class="px-3 py-1.5 text-right">Cant.</th><th class="px-3 py-1.5">Creado por</th></tr></thead><tbody>
+            ${moves.map(m => `<tr class="border-t">
+              <td class="px-3 py-1.5 whitespace-nowrap">${esc(traceFmt(traceDay(m.fecha)))}</td>
+              <td class="px-3 py-1.5">${esc(m.doc || '—')}</td>
+              <td class="px-3 py-1.5"><b>${esc(m.de || '—')}</b> → <b class="text-emerald-800">${esc(m.a || '—')}</b> <span class="text-slate-400">(T. ${esc(m.talla)})</span></td>
+              <td class="px-3 py-1.5 text-right num font-bold">${fn(m.qty)}</td>
+              <td class="px-3 py-1.5">${esc(m.creadoPor || '—')}</td>
+            </tr>`).join('')}
+          </tbody></table>` : `<div class="p-4 text-xs text-slate-400 italic">Sin movimientos intercompany para este SKU.</div>`}
+        </div>
+        <div class="grid grid-cols-2 gap-3 p-3 border-t">
+          <div>
+            <div class="text-[10px] font-bold uppercase text-slate-500 mb-1">Canal inicial</div>
+            ${[...canalIniMap.entries()].sort((a, b) => b[1] - a[1]).map(([c, u]) => `<div class="flex justify-between text-xs"><span>${esc(c)}</span><b class="num">${fn(u)}</b></div>`).join('')}
+          </div>
+          <div>
+            <div class="text-[10px] font-bold uppercase text-indigo-800 mb-1">Destino actual</div>
+            ${canalFinMap.size ? [...canalFinMap.entries()].sort((a, b) => b[1] - a[1]).map(([c, u]) => `<div class="flex justify-between text-xs"><span>${esc(c)}</span><b class="num">${fn(u)}</b></div>`).join('') : '<div class="text-xs text-slate-400 italic">Todo pendiente de facturar</div>'}
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- Curva de Tallas del SKU por Etapa -->
     <div class="bg-white border rounded-lg overflow-hidden mb-5">
       <div class="px-4 py-2.5 bg-slate-50 border-b flex items-center justify-between">
-        <span class="text-xs font-bold uppercase tracking-wide text-slate-700">Curva de Tallas del SKU · Distribución por Estado</span>
+        <span class="text-xs font-bold uppercase tracking-wide text-slate-700">Curva de tallas por etapa</span>
         <span class="text-xs text-slate-500">${fn(sizeMatrix.length)} talla(s)</span>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-xs border-collapse">
-          <thead>
-            <tr class="text-left text-slate-600 bg-slate-100/70 border-b">
-              <th class="px-3 py-2 font-semibold">Talla SAP</th>
-              <th class="px-3 py-2 font-semibold">Talla Marca</th>
-              <th class="px-3 py-2 text-right font-semibold">Comprado</th>
-              <th class="px-3 py-2 text-right font-semibold text-amber-800">Pend. 10A</th>
-              <th class="px-3 py-2 text-right font-semibold text-orange-800">Forwarder</th>
-              <th class="px-3 py-2 text-right font-semibold text-indigo-900">En DEPCO</th>
-              <th class="px-3 py-2 text-right font-semibold text-emerald-800">Nac. P24</th>
-              <th class="px-3 py-2 text-right font-semibold text-red-800">DROP</th>
-              <th class="px-3 py-2 font-semibold">Canal Inicial</th>
-              <th class="px-3 py-2 font-semibold">Canal Final</th>
-            </tr>
-          </thead>
+          <thead><tr class="text-left text-slate-600 bg-slate-100/70 border-b">
+            <th class="px-3 py-2">Talla SAP</th><th class="px-3 py-2">Talla Marca</th><th class="px-3 py-2 text-right">Comprado</th>
+            ${TRACE_SUB_ORDER.map(k => `<th class="px-3 py-2 text-right whitespace-nowrap">${esc(SUBETAPAS[k].short)}</th>`).join('')}
+          </tr></thead>
           <tbody>
-            ${sizeMatrix.map(sz => `
-              <tr class="border-t hover:bg-slate-50">
-                <td class="px-3 py-1.5 font-mono font-bold text-slate-900">${esc(sz.tallaSap)}</td>
-                <td class="px-3 py-1.5 font-mono text-slate-500">${esc(sz.tallaMarca)}</td>
-                <td class="px-3 py-1.5 num font-bold">${fn(sz.bought)}</td>
-                <td class="px-3 py-1.5 num ${sz.s10a > 0 ? 'font-bold text-amber-700 bg-amber-50/50' : 'text-slate-400'}">${fn(sz.s10a)}</td>
-                <td class="px-3 py-1.5 num ${sz.fw > 0 ? 'font-bold text-orange-700 bg-orange-50/50' : 'text-slate-400'}">${fn(sz.fw)}</td>
-                <td class="px-3 py-1.5 num ${sz.depco > 0 ? 'font-bold text-indigo-800 bg-indigo-50/60' : 'text-slate-400'}">${fn(sz.depco)}</td>
-                <td class="px-3 py-1.5 num ${sz.p24 > 0 ? 'font-bold text-emerald-800 bg-emerald-50/50' : 'text-slate-400'}">${fn(sz.p24)}</td>
-                <td class="px-3 py-1.5 num ${sz.drop > 0 ? 'font-bold text-red-700' : 'text-slate-400'}">${fn(sz.drop)}</td>
-                <td class="px-3 py-1.5 text-slate-700">${esc([...sz.canalesIni].join(', '))}</td>
-                <td class="px-3 py-1.5 font-semibold text-indigo-950">${esc([...sz.canalesFin].join(', ') || '—')}</td>
-              </tr>
-            `).join('')}
+            ${sizeMatrix.map(sz => `<tr class="border-t hover:bg-slate-50">
+              <td class="px-3 py-1.5 font-mono font-bold">${esc(sz.tallaSap)}</td>
+              <td class="px-3 py-1.5 font-mono text-slate-500">${esc(sz.tallaMarca)}</td>
+              <td class="px-3 py-1.5 num font-bold">${fn(sz.bought)}</td>
+              ${TRACE_SUB_ORDER.map(k => `<td class="px-3 py-1.5 num ${sz.subs[k] ? 'font-bold text-slate-900' : 'text-slate-300'}">${fn(sz.subs[k] || 0)}</td>`).join('')}
+            </tr>`).join('')}
           </tbody>
         </table>
       </div>
-    </div>
-
-    <!-- Desglose Detallado de Todos los Movimientos del SKU -->
-    <div class="bg-white border rounded-lg overflow-hidden">
-      <div class="px-4 py-2.5 bg-slate-50 border-b flex items-center justify-between">
-        <span class="text-xs font-bold uppercase tracking-wide text-slate-700">Historial Completo de Particiones y Movimientos (${fn(eventsList.length)} registros)</span>
-      </div>
-      <div class="overflow-x-auto">
-        <table class="w-full text-xs border-collapse">
-          <thead>
-            <tr class="text-left text-slate-600 bg-slate-100/70 border-b">
-              <th class="px-3 py-2">Temp.</th>
-              <th class="px-3 py-2">Estado Actual</th>
-              <th class="px-3 py-2">Régimen</th>
-              <th class="px-3 py-2">Talla SAP</th>
-              <th class="px-3 py-2 text-right">Cant.</th>
-              <th class="px-3 py-2 text-right">FOB</th>
-              <th class="px-3 py-2">Canal Inicial</th>
-              <th class="px-3 py-2">Canal Final</th>
-              <th class="px-3 py-2">Ref. Compra / Tienda</th>
-              <th class="px-3 py-2">Embarque</th>
-              <th class="px-3 py-2">Factura</th>
-              <th class="px-3 py-2">F. Ingreso</th>
-              <th class="px-3 py-2">LPN / OBS</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${eventsList.map(ev => `
-              <tr class="r-${ev.stage} border-t border-white/60">
-                <td class="px-3 py-1.5 font-semibold">${esc(ev.temporada)}</td>
-                <td class="px-3 py-1.5 font-bold whitespace-nowrap">${esc(ev.etapaLabel)}</td>
-                <td class="px-3 py-1.5 whitespace-nowrap">${esc(ev.regimen)}</td>
-                <td class="px-3 py-1.5 font-mono font-bold">${esc(ev.tallaSap)}</td>
-                <td class="px-3 py-1.5 num font-bold">${fn(ev.cantidad)}</td>
-                <td class="px-3 py-1.5 num">${ev.fob.toFixed(2)}</td>
-                <td class="px-3 py-1.5">${esc(ev.canalInicial)}</td>
-                <td class="px-3 py-1.5 font-bold text-indigo-950">${esc(ev.canalFinal || '—')}</td>
-                <td class="px-3 py-1.5 font-semibold text-emerald-900 whitespace-nowrap">${esc(ev.refCompra || '—')}</td>
-                <td class="px-3 py-1.5 font-semibold whitespace-nowrap">${esc(ev.embarque || '—')}</td>
-                <td class="px-3 py-1.5 whitespace-nowrap">${esc(ev.factura || '—')}</td>
-                <td class="px-3 py-1.5 whitespace-nowrap">${esc(ev.fechaIngreso || '—')}</td>
-                <td class="px-3 py-1.5 text-[11px] text-slate-600">${esc([ev.lpnId, ev.obs].filter(Boolean).join(' · ') || '—')}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  `;
+    </div>`;
 
   icons();
+  bindCommon();
   const triggerSearch = () => {
     const val = $('skuTraceInput').value.trim().toUpperCase();
     if (!val) return;
-    S.skuTrace.q = val;
-    if (skuCatalogMap.has(val)) {
-      S.skuTrace.selectedSku = val;
-    } else {
-      const partial = allSkusSorted.find(x => x.cod.includes(val) || x.desc.toUpperCase().includes(val));
-      if (partial) S.skuTrace.selectedSku = partial.cod;
+    T.q = val;
+    if (skuCatalogMap.has(val)) T.selectedSku = val;
+    else {
+      const partial = allSkusSorted.find(x => x.cod.includes(val) || String(x.desc).toUpperCase().includes(val));
+      if (partial) T.selectedSku = partial.cod;
     }
     vSkuTrace();
   };
-
   $('btnSkuTraceGo').onclick = triggerSearch;
   $('skuTraceInput').onkeydown = e => { if (e.key === 'Enter') triggerSearch(); };
   $('skuTraceInput').onchange = triggerSearch;
-  $('btnSkuScopeSeason').onclick = () => { S.skuTrace.scope = 'season'; vSkuTrace(); };
-  $('btnSkuScopeBrand').onclick = () => { S.skuTrace.scope = 'brand'; vSkuTrace(); };
-  $('btnExportSkuTrace').onclick = () => exportSkuTraceExcel(activeSku, skuRows, sizeMatrix, eventsList);
+  $('btnExportSkuTrace').onclick = () => exportSkuTraceExcel(activeSku, groups, sizeMatrix, priceHist);
+}
+
+function renderTraceMonth(view, header, bindCommon, sourceRows, ctx, T) {
+  const ev = T.evento;
+  const evDef = TRACE_MONTH_EVENTS.find(e => e.key === ev) || TRACE_MONTH_EVENTS[0];
+  const lines = sourceRows.map(r => buildRowLifeLine(r, ctx)).filter(l => l.qty > 0);
+
+  // Meses disponibles para el evento elegido
+  const monthsSet = new Set();
+  for (const l of lines) { const d = l.dates[ev]; if (d) monthsSet.add(d.slice(0, 7)); }
+  const months = [...monthsSet].sort().reverse();
+  if (T.month === undefined || (T.month && !monthsSet.has(T.month))) T.month = months[0] || '';
+  const ym = T.month;
+  const monthLabel = ym ? `${MESES_ES[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}` : 'Todos los meses';
+
+  const hit = lines.filter(l => l.dates[ev] && (!ym || l.dates[ev].startsWith(ym)));
+  const q = String(T.monthQ || '').trim().toUpperCase();
+  const filtered = q ? hit.filter(l => l.cod.toUpperCase().includes(q) || l.desc.toUpperCase().includes(q) || String(l.canal).toUpperCase().includes(q) || l.emb.toUpperCase().includes(q)) : hit;
+  const groups = groupLifeLines(filtered).sort((a, b) => String(a.dates[ev]).localeCompare(String(b.dates[ev])) || a.cod.localeCompare(b.cod));
+
+  const sumU = filtered.reduce((a, l) => a + l.qty, 0);
+  const sumF = filtered.reduce((a, l) => a + l.fob, 0);
+  const skus = new Set(filtered.map(l => norm(l.cod))).size;
+  const done = filtered.filter(l => l.days.facturaCanal !== null);
+  const doneU = done.reduce((a, l) => a + l.qty, 0);
+  const avgFC = doneU ? Math.round(done.reduce((a, l) => a + l.days.facturaCanal * l.qty, 0) / doneU) : null;
+  const doneA = filtered.filter(l => l.days.facturaArribo !== null);
+  const doneAU = doneA.reduce((a, l) => a + l.qty, 0);
+  const avgFA = doneAU ? Math.round(doneA.reduce((a, l) => a + l.days.facturaArribo * l.qty, 0) / doneAU) : null;
+  const stuck = filtered.filter(l => l.days.facturaHoy !== null);
+  const stuckU = stuck.reduce((a, l) => a + l.qty, 0);
+  const stuckF = stuck.reduce((a, l) => a + l.fob, 0);
+  const prioU = { 3: 0, 2: 0, 1: 0 };
+  for (const l of stuck) if (l.prio && prioU[l.prio.level] !== undefined) prioU[l.prio.level] += l.qty;
+
+  const MAX = 400;
+  const shown = groups.slice(0, MAX);
+  const yearsSet = [...new Set(months.map(m => m.slice(0, 4)))];
+
+  view.innerHTML = header + `
+    <div class="bg-white border rounded-lg p-3 mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2 text-sm">
+        <span class="text-xs font-bold uppercase text-slate-500">Ver SKUs que</span>
+        <select id="traceEvento" class="border border-slate-300 rounded-lg px-3 py-1.5 bg-white font-semibold">
+          ${TRACE_MONTH_EVENTS.map(e => `<option value="${e.key}" ${e.key === ev ? 'selected' : ''}>${esc(e.label)}</option>`).join('')}
+        </select>
+        <span class="text-xs font-bold uppercase text-slate-500">en</span>
+        <select id="traceMonth" class="border border-slate-300 rounded-lg px-3 py-1.5 bg-white font-semibold">
+          <option value="" ${!ym ? 'selected' : ''}>Todos los meses</option>
+          ${yearsSet.map(y => `<optgroup label="${y}">${months.filter(m => m.startsWith(y)).map(m => `<option value="${m}" ${m === ym ? 'selected' : ''}>${MESES_ES[Number(m.slice(5, 7)) - 1]} ${y}</option>`).join('')}</optgroup>`).join('')}
+        </select>
+        <input id="traceMonthQ" type="text" value="${esc(T.monthQ || '')}" placeholder="Filtrar código, canal o embarque…" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-56">
+      </div>
+      <button type="button" id="btnExportTraceMonth" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 !text-xs">
+        <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar
+      </button>
+    </div>
+
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-5 mb-4">
+      ${kpi(`${evDef.label} · ${monthLabel}`, fn(sumU), `${fn(skus)} SKU(s)`, 'border-l-4 border-l-slate-700', sumF)}
+      ${kpi('Días factura → arribo CD', avgFA === null ? '—' : fn(avgFA) + ' d', doneAU ? `Promedio de ${fn(doneAU)} u.` : 'Sin arribos aún', 'border-l-4 border-l-sky-500')}
+      ${kpi('Días factura → canal final', avgFC === null ? '—' : fn(avgFC) + ' d', doneU ? `Promedio de ${fn(doneU)} u. ya en su canal` : 'Nada en canal final aún', 'border-l-4 border-l-indigo-600')}
+      ${kpi('Siguen sin canal final', fn(stuckU), sumU ? `${(stuckU / sumU * 100).toFixed(1)}% de estas unidades` : '', 'border-l-4 border-l-orange-500', stuckF)}
+      ${kpi('Prioridad de lo pendiente', `${fn(prioU[3])} / ${fn(prioU[2])} / ${fn(prioU[1])}`, 'Unidades P3 / P2 / P1', 'border-l-4 border-l-red-600')}
+    </div>
+
+    <div class="bg-white border rounded-lg overflow-hidden mb-5">
+      <div class="px-4 py-2.5 bg-slate-50 border-b flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs font-bold uppercase tracking-wide text-slate-700">Línea de vida · ${fn(groups.length)} recorrido(s)${groups.length > MAX ? ` · mostrando ${fn(MAX)} (exporta para ver todo)` : ''}</span>
+        <span class="text-[11px] text-slate-500">Clic en un código para ver su ficha completa</span>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs border-collapse">
+          <thead><tr class="text-left text-slate-600 bg-slate-100/70 border-b">
+            <th class="px-2.5 py-2">Código</th><th class="px-2.5 py-2">Temp.</th><th class="px-2.5 py-2">Etapa actual</th><th class="px-2.5 py-2 text-right">Unid.</th>
+            <th class="px-2.5 py-2">Factura</th><th class="px-2.5 py-2">Embarque</th>
+            ${TRACE_STEPS.map(s => `<th class="px-2.5 py-2 whitespace-nowrap ${s.key === ev ? 'bg-indigo-100 text-indigo-900' : ''}">${esc(s.short)}</th>`).join('')}
+            <th class="px-2.5 py-2">Canal final</th><th class="px-2.5 py-2 text-right whitespace-nowrap">Fact.→canal</th><th class="px-2.5 py-2 text-right whitespace-nowrap">Sin canal</th><th class="px-2.5 py-2">PVP</th>
+          </tr></thead>
+          <tbody>
+            ${shown.map(g => `<tr class="border-t hover:bg-slate-50">
+              <td class="px-2.5 py-1.5"><button type="button" class="font-mono font-bold text-indigo-700 hover:underline" data-trace-sku="${esc(g.cod.toUpperCase())}">${esc(g.cod)}</button><div class="text-[10px] text-slate-500 truncate max-w-[180px]">${esc(g.desc)}</div></td>
+              <td class="px-2.5 py-1.5">${esc(g.season)}</td>
+              <td class="px-2.5 py-1.5 whitespace-nowrap"><span class="inline-block w-2 h-2 rounded-full ${(SUBETAPAS[g.sub] || {}).dot || 'bg-slate-400'} mr-1"></span>${esc(g.subLabel)}${g.prio ? ` <span class="px-1 rounded text-[9px] font-bold ${prioLevelInfo(g.prio.level).cls}">${esc(prioLevelInfo(g.prio.level).label)}</span>` : ''}</td>
+              <td class="px-2.5 py-1.5 num font-bold">${fn(g.qty)}</td>
+              <td class="px-2.5 py-1.5 whitespace-nowrap">${esc(g.factura || '—')}</td>
+              <td class="px-2.5 py-1.5 whitespace-nowrap">${esc(g.emb || '—')}</td>
+              ${TRACE_STEPS.map(s => `<td class="px-2.5 py-1.5 whitespace-nowrap ${s.key === ev ? 'bg-indigo-50 font-bold text-indigo-950' : g.dates[s.key] ? 'text-slate-800' : 'text-slate-300'}">${g.dates[s.key] ? traceFmt(g.dates[s.key]) : '—'}${s.key === 'bodega' && g.bodega ? ` <span class="text-[10px] text-orange-800 font-semibold">${esc(g.bodega)}</span>` : ''}</td>`).join('')}
+              <td class="px-2.5 py-1.5 whitespace-nowrap font-semibold text-emerald-900" title="${esc(g.via)}">${esc(g.canal || '—')}</td>
+              <td class="px-2.5 py-1.5 text-right">${traceDaysBadge(g.days.facturaCanal, 90) || '<span class="text-slate-300">—</span>'}</td>
+              <td class="px-2.5 py-1.5 text-right">${traceDaysBadge(g.days.facturaHoy) || '<span class="text-slate-300">—</span>'}</td>
+              <td class="px-2.5 py-1.5 whitespace-nowrap ${g.priceChanged ? 'text-amber-800 font-bold' : 'text-slate-600'}" title="Plantilla ${g.prices.pvpTplOrig || '—'} · Línea ${g.prices.pvpLinea || '—'} · Final ${g.prices.pvpFinal || '—'}">${(g.prices.pvpFinal || g.prices.pvpLinea) ? (g.prices.pvpFinal || g.prices.pvpLinea).toFixed(2) : '—'}${g.priceChanged ? ' ⚠' : ''}</td>
+            </tr>`).join('') || `<tr><td colspan="${TRACE_STEPS.length + 10}" class="px-4 py-8 text-center text-slate-400 italic">No hay líneas con "${esc(evDef.label)}" en ${esc(monthLabel)}.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+  icons();
+  bindCommon();
+  $('traceEvento').onchange = e => { T.evento = e.target.value; T.month = undefined; vSkuTrace(); };
+  $('traceMonth').onchange = e => { T.month = e.target.value; vSkuTrace(); };
+  $('traceMonthQ').onchange = e => { T.monthQ = e.target.value; vSkuTrace(); };
+  $('btnExportTraceMonth').onclick = () => exportTraceMonthExcel(groups, `${evDef.label} ${monthLabel}`);
+  view.querySelectorAll('[data-trace-sku]').forEach(b => {
+    b.onclick = () => { T.mode = 'sku'; T.selectedSku = b.dataset.traceSku; T.q = ''; vSkuTrace(); };
+  });
 }
 
 /* ============ VISTA CORPORATIVA: INGRESOS DE EMBARQUES POR MES Y SALDO FALTANTE ============ */
