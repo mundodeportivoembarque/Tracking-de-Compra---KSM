@@ -447,6 +447,9 @@ const S = {
   depcoConsolidatedBatches: [],
   shipmentStatus: {},
   intercoDocs: [],
+  purchaseLedger: {},
+  monthCloses: {},
+  cuadreTab: { season: '', q: '', onlyDiff: false, page: 1 },
   prioCache: {},
   prioTab: { sub: '', level: '', season: '', q: '', page: 1 },
   lastBillingPreview: null,
@@ -688,6 +691,8 @@ async function saveMeta() {
   t.objectStore('meta').put(S.depcoConsolidatedBatches || [], 'depcoConsolidatedBatches');
   t.objectStore('meta').put(S.shipmentStatus || {}, 'shipmentStatus');
   t.objectStore('meta').put(S.intercoDocs || [], 'intercoDocs');
+  t.objectStore('meta').put(S.purchaseLedger || {}, 'purchaseLedger');
+  t.objectStore('meta').put(S.monthCloses || {}, 'monthCloses');
   t.objectStore('meta').put(S.calendarSync || null, 'calendarSync');
   await txDone(t);
 }
@@ -1970,6 +1975,8 @@ async function loadBuyInitial(file) {
     await tick();
     await dbDelSeason(sbKey());
     await dbAdd(rows, 'Guardando');
+    // Libro de compra: la compra inicial abre (o reinicia) el registro de la temporada
+    ledgerResetAndRecord(sbKey(), 'COMPRA INICIAL', file, rows);
     await saveMeta();
     await reload();
     busy();
@@ -2016,6 +2023,7 @@ async function loadBuyInitialAppend(file) {
     busy('Anexando filas a Compra Inicial…');
     await tick();
     await dbAdd(rows, 'Guardando');
+    ledgerRecordIfOpen(sbKey(), 'ANEXO COMPRA INICIAL', file, rows);
     await saveMeta();
     await reload();
     busy();
@@ -2058,6 +2066,8 @@ async function loadBuyExtra(file) {
     busy('Anexando filas a la base…');
     await tick();
     await dbAdd(rows, 'Guardando');
+    ledgerRecordIfOpen(sbKey(), 'COMPRA EXTRA', file, rows);
+    await saveMeta();
     await reload();
     busy();
     modal('Compra Extra Anexada', `Se añadieron <b>${fn(rows.length)} filas</b> como <b>COMPRA EXTRA</b> en estado 10A (Valor Neto: <b>${fmoney(extraFob)}</b>).`);
@@ -2085,6 +2095,9 @@ async function clearSeasonData() {
   busy('Borrando registros…');
   await tick();
   await dbDelSeason(sbKey());
+  // La temporada queda vacía: su libro de compra se reinicia (los cierres de mes guardados se conservan como historial)
+  ledgerClear(sbKey());
+  await saveMeta();
   if (String(S.brand).toUpperCase().includes('REEBOK') && Array.isArray(S.reebokDropAlerts)) {
     const sNorm = norm(S.season);
     S.reebokDropAlerts = S.reebokDropAlerts.filter(a => a.temporada && norm(a.temporada) !== sNorm);
@@ -2125,6 +2138,8 @@ async function clearCompraExtraData() {
   if (idsToDelete.length) {
     await dbDeleteIds(idsToDelete);
   }
+  ledgerRecordIfOpen(sbKey(), 'BORRADO COMPRA EXTRA', null, extraRows, -1);
+  await saveMeta();
   await reload();
   busy();
   modal('Compras Extra Eliminadas', `Se eliminaron <b>${fn(extraRows.length)} registros</b> (<b>${fn(extraUnits)} unidades</b>) de <b>COMPRA EXTRA</b> en <b>${S.brand} ${esc(S.season)}</b>.`);
@@ -7500,6 +7515,8 @@ async function buildFullJsonBackupObject() {
     depcoConsolidatedBatches: S.depcoConsolidatedBatches || [],
     shipmentStatus: S.shipmentStatus || {},
     intercoDocs: S.intercoDocs || [],
+    purchaseLedger: S.purchaseLedger || {},
+    monthCloses: S.monthCloses || {},
     seasonsData
   };
 }
@@ -7587,6 +7604,8 @@ async function importJsonBackup(file) {
       if (Array.isArray(data.depcoConsolidatedBatches)) S.depcoConsolidatedBatches = data.depcoConsolidatedBatches;
       if (data.shipmentStatus && typeof data.shipmentStatus === 'object') S.shipmentStatus = data.shipmentStatus;
       if (Array.isArray(data.intercoDocs)) S.intercoDocs = data.intercoDocs;
+      if (data.purchaseLedger && typeof data.purchaseLedger === 'object') S.purchaseLedger = data.purchaseLedger;
+      if (data.monthCloses && typeof data.monthCloses === 'object') S.monthCloses = data.monthCloses;
 
       for (const [key, entry] of Object.entries(data.seasonsData)) {
         const b = entry.brand || key.split('|')[0];
@@ -7958,6 +7977,7 @@ function renderMain() {
     ['depco', 'Inventario DEPCO', 'warehouse', depcoBadge],
     ['billing', 'Detalle Facturación', 'receipt', billBadge],
     ['prices', 'Alertas de Precio', 'tag', alertBadge],
+    ['cuadre', 'Cuadre de Saldos', 'scale', ''],
     ['prio', 'Prioridades', 'alarm-clock', `<span id="prioTabBadge">${(S.prioCache && S.prioCache[S.brand] && S.prioCache[S.brand].p3Skus > 0) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-red-600 text-white" title="SKUs en prioridad P3 (todas las temporadas)">${fn(S.prioCache[S.brand].p3Skus)} P3</span>` : ''}</span>`],
     ['drop', 'Reporte de DROPS', 'ban', (() => { const p = (S.reebokDropAlerts || []).filter(a => a.status !== 'APPLIED' && (!a.temporada || norm(a.temporada) === norm(S.season))); return (S.brand === 'Reebok' && p.length > 0) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-300 animate-pulse">${fn(p.length)}</span>` : ''; })()]
   ];
@@ -8172,7 +8192,7 @@ function renderMain() {
     </header>
     <section class="flex-1 min-h-0 overflow-y-auto p-6" id="view"></section>
   `;
-  ({ dash: vDash, sku: vSkuTrace, corp: vCorp, mx: vMx, depco: vDepco, billing: vBilling, prices: vPrices, prio: vPrio, drop: vDrop })[S.tab]();
+  ({ dash: vDash, sku: vSkuTrace, corp: vCorp, mx: vMx, depco: vDepco, billing: vBilling, prices: vPrices, prio: vPrio, cuadre: vCuadre, drop: vDrop })[S.tab]();
 }
 /* ============ SUBETAPAS DE LO FACTURADO + PRIORIDADES POR ANTIGÜEDAD ============
    Ciclo: PENDIENTE (10A) · DROP · FORWARDER · EN TRÁNSITO · DEPCO · TRANS · DEPSI · NACIONALIZADO (con / sin canal final)
@@ -8905,6 +8925,416 @@ function intercoTargetChannel(conceptoRaw) {
   const isStore = c && c !== 'TIENDAS' && (resolverCanalInicial(c, S.brand) === 'TIENDAS');
   if (isStore) return { canal: 'TIENDAS', ref: c, label: `TIENDAS · ${c}` };
   return { canal: c || 'SIN CONCEPTO', ref: c || '', label: c || 'SIN CONCEPTO' };
+}
+
+/* ============ CUADRE DE SALDOS (reemplaza el cuadre manual en Excel) ============
+   Identidad por temporada y SKU:
+     COMPRA REGISTRADA = Pendiente 10A + DROP + Forwarder + En tránsito + DEPCO + TRANS + DEPSI + Arribado sin canal + Nacionalizado
+   - "Compra registrada" sale del LIBRO DE COMPRA (S.purchaseLedger[Marca|Temporada]): se alimenta solo al cargar la compra
+     inicial, anexos y compras extra (y resta al borrar compras extra). Temporadas antiguas (p. ej. FW26) se abren con una
+     APERTURA que toma los saldos del día como punto de partida.
+   - El cuadre es por SKU (Código): al facturar, la talla se convierte a talla SAP y deja de ser comparable con la talla de compra.
+   - Además compara lo FACTURADO POR LA MARCA (Detalle de Facturación) contra lo registrado en el tracking para las mismas
+     facturas: la diferencia positiva es mercadería facturada sin saldo de compra (compra extra pendiente / sobre-envío).
+   - CIERRE DE MES: guarda una foto por subetapa y por SKU para comparar contra el mes siguiente. */
+const CUADRE_STAGES = ['PENDIENTE', 'DROP', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NAC_SIN_CANAL', 'NACIONALIZADO'];
+
+function getLedger(key) {
+  if (!S.purchaseLedger || typeof S.purchaseLedger !== 'object') S.purchaseLedger = {};
+  return S.purchaseLedger[key] || null;
+}
+function ledgerEventFromRows(type, file, rows, sign = 1) {
+  const byCod = {};
+  let units = 0, fob = 0;
+  for (const r of rows) {
+    const c = norm(r['Código']);
+    if (!c) continue;
+    const q = (Number(r['Cantidad']) || 0) * sign;
+    const v = (Number(r['Valor Neto']) || calcValorNeto(r)) * sign;
+    if (!byCod[c]) byCod[c] = { codigo: String(r['Código']).trim(), qty: 0, fob: 0, desc: String(r['Descripción'] || '').trim() };
+    byCod[c].qty += q;
+    byCod[c].fob = Math.round((byCod[c].fob + v) * 100) / 100;
+    units += q; fob += v;
+  }
+  return { id: 'LED_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), type, date: new Date().toISOString(), fileName: file ? file.name : '', units, fob: Math.round(fob * 100) / 100, byCod };
+}
+function ledgerResetAndRecord(key, type, file, rows) {
+  if (!S.purchaseLedger) S.purchaseLedger = {};
+  S.purchaseLedger[key] = { openedAt: new Date().toISOString(), origin: type, events: [ledgerEventFromRows(type, file, rows)] };
+}
+function ledgerRecordIfOpen(key, type, file, rows, sign = 1) {
+  const led = getLedger(key);
+  if (!led) return false; // temporada sin libro (necesita apertura): no se registra para no dejar un libro parcial
+  led.events.push(ledgerEventFromRows(type, file, rows, sign));
+  return true;
+}
+function ledgerClear(key) {
+  if (S.purchaseLedger && S.purchaseLedger[key]) delete S.purchaseLedger[key];
+}
+function ledgerTotals(led) {
+  const m = new Map();
+  if (!led) return m;
+  for (const ev of led.events || []) {
+    for (const [c, v] of Object.entries(ev.byCod || {})) {
+      if (!m.has(c)) m.set(c, { codigo: v.codigo, desc: v.desc || '', qty: 0, fob: 0 });
+      const t = m.get(c);
+      t.qty += Number(v.qty) || 0;
+      t.fob += Number(v.fob) || 0;
+      if (!t.desc && v.desc) t.desc = v.desc;
+    }
+  }
+  return m;
+}
+
+// Facturado por la marca (Detalle de Facturación guardado) para una temporada, por SKU y por factura
+function billedByBrandForSeason(brand, season) {
+  const sNorm = norm(season);
+  const byCod = new Map();
+  const invoices = new Set();
+  for (const batch of getBrandBillingHistory(brand)) {
+    const H = (batch.headers || []).map(h => norm(h));
+    const idx = names => { for (const n of names) { const i = H.indexOf(norm(n)); if (i !== -1) return i; } return -1; };
+    const iCod = Number.isInteger(batch.codIdx) ? batch.codIdx : idx(['Material', 'NEW Material']);
+    const iInv = Number.isInteger(batch.factIdx) ? batch.factIdx : idx(['Invoice Number', 'No FACTURA']);
+    const iQty = idx(['Delivery Quantity', 'Final Delivery QTY TOTAL']);
+    const iVal = idx(['Net value', 'Net value Round (DN)']);
+    const iTemp = idx(['TEMPORADA']);
+    if (iCod === -1 || iQty === -1) continue;
+    for (const r of batch.rows || []) {
+      const c = r.cells || [];
+      if (iTemp !== -1 && norm(c[iTemp]) !== sNorm) continue;
+      const cod = norm(c[iCod]);
+      const q = Number(c[iQty]) || 0;
+      if (!cod || q <= 0) continue;
+      const inv = norm(c[iInv]);
+      if (inv) invoices.add(inv);
+      if (!byCod.has(cod)) byCod.set(cod, { qty: 0, fob: 0 });
+      byCod.get(cod).qty += q;
+      byCod.get(cod).fob += iVal !== -1 ? (Number(c[iVal]) || 0) : 0;
+    }
+  }
+  return { byCod, invoices };
+}
+
+async function computeCuadre(brand, season) {
+  const key = `${brand}|${season}`;
+  const rows = key === sbKey() ? S.rows : await dbSeason(key);
+  const led = getLedger(key);
+  const compra = ledgerTotals(led);
+  const billed = billedByBrandForSeason(brand, season);
+  const skus = new Map();
+  const ensure = (c, codigo, desc) => {
+    if (!skus.has(c)) {
+      skus.set(c, { cod: c, codigo, desc: desc || '', stages: Object.fromEntries(CUADRE_STAGES.map(s => [s, { u: 0, f: 0 }])), total: 0, totalF: 0, compra: 0, compraF: 0, billedBrand: 0, billedTracking: 0, tallas: new Map(), noCompraRows: 0 });
+    }
+    const s = skus.get(c);
+    if (!s.desc && desc) s.desc = desc;
+    return s;
+  };
+  for (const r of rows) {
+    const c = norm(r['Código']);
+    const q = Number(r['Cantidad']) || 0;
+    if (!c || q <= 0) continue;
+    const s = ensure(c, String(r['Código']).trim(), r['Descripción']);
+    const sub = getRowSubEtapa(r, brand);
+    const f = Number(r['Valor Neto']) || calcValorNeto(r);
+    s.stages[sub].u += q; s.stages[sub].f += f;
+    s.total += q; s.totalF += f;
+    const t = String(r['Talla'] || r['Talla marca'] || '—');
+    s.tallas.set(t, (s.tallas.get(t) || 0) + q);
+    if (r['Factura'] && billed.invoices.has(norm(r['Factura']))) s.billedTracking += q;
+    if (String(r['OBS'] || '').includes('SIN SALDO 10A PREVIO')) s.noCompraRows += q;
+  }
+  for (const [c, v] of compra.entries()) { const s = ensure(c, v.codigo, v.desc); s.compra = v.qty; s.compraF = v.fob; }
+  for (const [c, v] of billed.byCod.entries()) {
+    const s = skus.get(c) || ensure(c, c.toUpperCase(), '');
+    s.billedBrand = v.qty;
+  }
+  const list = [...skus.values()].map(s => {
+    s.diff = led ? Math.round((s.total - s.compra) * 100) / 100 : null;
+    s.sinCompra = Math.max(0, Math.round((s.billedBrand - s.billedTracking) * 100) / 100);
+    s.estado = !led ? 'SIN LIBRO' : (s.diff === 0 && s.sinCompra === 0 ? 'OK' : 'REVISAR');
+    return s;
+  });
+  const tot = { compra: 0, compraF: 0, total: 0, totalF: 0, stages: Object.fromEntries(CUADRE_STAGES.map(s => [s, { u: 0, f: 0 }])), sinCompra: 0, diffSkus: 0, diffUnits: 0 };
+  for (const s of list) {
+    tot.compra += s.compra; tot.compraF += s.compraF; tot.total += s.total; tot.totalF += s.totalF;
+    for (const k of CUADRE_STAGES) { tot.stages[k].u += s.stages[k].u; tot.stages[k].f += s.stages[k].f; }
+    tot.sinCompra += s.sinCompra;
+    if (s.estado === 'REVISAR') { tot.diffSkus++; tot.diffUnits += Math.abs(s.diff || 0); }
+  }
+  return { key, brand, season, led, list, tot };
+}
+
+/* ---------- Pestaña CUADRE DE SALDOS ---------- */
+let vCuadreToken = 0;
+async function vCuadre() {
+  const view = $('view');
+  if (!S.cuadreTab) S.cuadreTab = { season: '', q: '', onlyDiff: false, page: 1 };
+  const ct = S.cuadreTab;
+  const seasons = (S.seasons[S.brand] || []).slice().sort((a, b) => (parseSeasonCode(a)?.sortKey ?? 99999) - (parseSeasonCode(b)?.sortKey ?? 99999));
+  if (!ct.season || !seasons.includes(ct.season)) ct.season = S.season;
+  const myToken = ++vCuadreToken;
+  const brandAtStart = S.brand, seasonAtStart = ct.season;
+  view.innerHTML = `<div class="p-10 text-center text-sm text-slate-500">Calculando cuadre de saldos de ${esc(S.brand)} ${esc(ct.season)}…</div>`;
+  const C = await computeCuadre(brandAtStart, seasonAtStart);
+  // Solo dibuja el último cálculo pedido (evita que un cálculo anterior deje botones ligados a otra temporada)
+  if (myToken !== vCuadreToken || S.tab !== 'cuadre' || S.brand !== brandAtStart || ct.season !== seasonAtStart) return;
+  const t = C.tot;
+  const pct = (a, b) => b > 0 ? (a / b * 100).toFixed(1) + '%' : '—';
+  const inmov = ['FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NAC_SIN_CANAL'];
+  const inmovU = inmov.reduce((a, k) => a + t.stages[k].u, 0);
+  const inmovF = inmov.reduce((a, k) => a + t.stages[k].f, 0);
+  const facturadoU = t.total - t.stages.PENDIENTE.u - t.stages.DROP.u;
+  const base = C.led ? t.compra : t.total;
+  const closes = ((S.monthCloses || {})[C.key] || []).slice().sort((a, b) => String(b.period).localeCompare(String(a.period)));
+  const statusOk = C.led && t.diffSkus === 0 && t.sinCompra === 0;
+
+  const stageBar = CUADRE_STAGES.filter(k => t.stages[k].u > 0).map(k => {
+    const w = t.total ? t.stages[k].u / t.total * 100 : 0;
+    return `<div class="${SUBETAPAS[k].dot} h-full" style="width:${w}%" title="${esc(SUBETAPAS[k].short)}: ${fn(t.stages[k].u)} u. (${w.toFixed(1)}%)"></div>`;
+  }).join('');
+
+  view.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-4 bg-white p-4 rounded-lg border">
+      <div>
+        <div class="flex items-center gap-2">
+          <h2 class="text-base font-bold text-slate-900">Cuadre de Saldos · ${esc(S.brand)}</h2>
+          <select id="cqSeason" class="border rounded px-2 py-1 text-sm font-semibold bg-white">${seasons.map(s => `<option ${s === ct.season ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+          ${!C.led ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-700">SIN LIBRO DE COMPRA</span>'
+            : statusOk ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">✓ CUADRADO</span>'
+            : `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300">${fn(t.diffSkus)} SKU(s) por revisar</span>`}
+        </div>
+        <p class="text-xs text-slate-500 mt-0.5">Compra registrada = Pendiente + DROP + Forwarder + En tránsito + DEPCO + TRANS + DEPSI + Sin canal final + Nacionalizado. ${C.led ? `Libro abierto el ${esc(fmtDateTimeEs(C.led.openedAt))} (${esc(C.led.origin === 'APERTURA' ? 'apertura con saldos del día' : 'carga de compra inicial')}).` : ''}</p>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        <button type="button" id="cqLedger" class="btn !text-xs"><i data-lucide="book-open" class="w-4 h-4 text-indigo-700"></i> Libro de compra</button>
+        <button type="button" id="cqClose" class="btn !text-xs" ${C.list.length ? '' : 'disabled'}><i data-lucide="lock" class="w-4 h-4 text-slate-700"></i> Cerrar mes</button>
+        <button type="button" id="cqXlsx" class="btn !bg-emerald-700 !text-white !border-emerald-700 !text-xs"><i data-lucide="download" class="w-4 h-4"></i> Excel</button>
+      </div>
+    </div>
+
+    ${!C.led ? `<div class="mb-4 p-4 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-950">
+      <div class="font-bold">Esta temporada todavía no tiene libro de compra</div>
+      <p class="text-xs mt-1">El libro se abre solo al cargar la <b>Compra Inicial</b> (así funcionará desde <b>SS27</b>). Para una temporada que ya venía en curso (como <b>FW26</b>) crea una <b>apertura</b>: toma las unidades actuales de cada SKU como compra registrada a hoy y, desde ese momento, cualquier diferencia queda a la vista.</p>
+      <button type="button" id="cqOpen" class="btn btn-p !text-xs mt-2">Crear apertura con los saldos de hoy</button>
+    </div>` : ''}
+
+    <div class="grid gap-3 grid-cols-2 xl:grid-cols-6 mb-3">
+      ${kpi('Compra registrada', fn(C.led ? t.compra : t.total), C.led ? 'según libro de compra' : 'unidades en tracking (sin libro)', 'border-l-4 border-l-slate-700', C.led ? t.compraF : t.totalF)}
+      ${kpi('Facturado por la marca', fn(facturadoU), `${pct(facturadoU, base)} de la compra`, 'sky', t.totalF - t.stages.PENDIENTE.f - t.stages.DROP.f)}
+      ${kpi('Nacionalizado con canal final', fn(t.stages.NACIONALIZADO.u), `${pct(t.stages.NACIONALIZADO.u, base)} · fill rate`, 'emerald', t.stages.NACIONALIZADO.f)}
+      ${kpi('Facturado sin canal final', fn(inmovU), 'inventario inmovilizado (caja)', 'orange', inmovF)}
+      ${kpi('Pendiente por facturar', fn(t.stages.PENDIENTE.u), `${pct(t.stages.PENDIENTE.u, base)} · compromiso de pago`, 'amber', t.stages.PENDIENTE.f)}
+      ${kpi('Diferencias', fn(t.diffSkus), `${fn(t.sinCompra)} u. facturadas sin compra`, t.diffSkus || t.sinCompra ? 'red' : 'green')}
+    </div>
+
+    <div class="panel-card p-4 mb-4">
+      <div class="flex h-4 rounded overflow-hidden bg-slate-100">${stageBar}</div>
+      <div class="grid grid-cols-3 md:grid-cols-5 xl:grid-cols-9 gap-2 mt-3 text-xs">
+        ${CUADRE_STAGES.map(k => `<div class="p-2 rounded border bg-white"><div class="flex items-center gap-1.5 text-[10px] font-bold uppercase text-slate-500"><span class="w-2 h-2 rounded-full ${SUBETAPAS[k].dot}"></span>${esc(SUBETAPAS[k].short)}</div><div class="text-base font-bold mt-0.5">${fn(t.stages[k].u)}</div><div class="text-[10px] text-slate-500">${pct(t.stages[k].u, t.total)} · ${fmoney(t.stages[k].f)}</div></div>`).join('')}
+      </div>
+      <div class="mt-3 text-xs ${C.led ? (Math.abs(t.total - t.compra) < 0.001 ? 'text-emerald-700' : 'text-rose-700') : 'text-slate-500'} font-semibold">
+        Suma de etapas: ${fn(t.total)} u.${C.led ? ` · Compra registrada: ${fn(t.compra)} u. · Diferencia: ${fn(Math.round((t.total - t.compra) * 100) / 100)} u.` : ''}
+      </div>
+    </div>
+
+    ${closes.length ? `<div class="panel-card p-3 mb-4 text-xs">
+      <div class="font-bold text-slate-700 mb-1.5">Cierres de mes guardados</div>
+      <div class="flex flex-wrap gap-2">${closes.map(c => `<button type="button" data-cq-close="${esc(c.id)}" class="px-2.5 py-1 rounded-lg border bg-slate-50 hover:bg-slate-100 font-semibold">${esc(c.period)} · ${fn(c.tot.total)} u. <span class="text-slate-500 font-normal">→ comparar con hoy</span></button>`).join('')}</div>
+    </div>` : ''}
+
+    <div class="panel-card overflow-hidden">
+      <div class="px-4 py-2.5 border-b flex flex-wrap items-center gap-2">
+        <span class="text-xs font-bold uppercase tracking-wide text-slate-700 mr-2">Cuadre por SKU</span>
+        <input id="cqQ" class="border rounded px-2.5 py-1 text-xs w-52 bg-white" placeholder="Código o descripción..." value="${esc(ct.q)}">
+        <label class="text-xs flex items-center gap-1.5"><input type="checkbox" id="cqDiff" ${ct.onlyDiff ? 'checked' : ''}> Solo SKUs por revisar</label>
+        <span id="cqCount" class="ml-auto text-xs text-slate-500"></span>
+      </div>
+      <div id="cqTable" class="overflow-auto max-h-[34rem]"></div>
+      <div class="flex items-center justify-end gap-2 text-xs p-2 border-t">
+        <span id="cqPage" class="text-slate-600 mr-auto"></span>
+        <button type="button" id="cqPrev" class="btn !py-1 !px-2.5 !text-xs">Anterior</button>
+        <button type="button" id="cqNext" class="btn !py-1 !px-2.5 !text-xs">Siguiente</button>
+      </div>
+    </div>`;
+
+  const sorted = C.list.slice().sort((a, b) => (a.estado === 'REVISAR' ? 0 : 1) - (b.estado === 'REVISAR' ? 0 : 1) || Math.abs(b.diff || 0) + b.sinCompra - (Math.abs(a.diff || 0) + a.sinCompra) || String(a.codigo).localeCompare(String(b.codigo)));
+  const filtered = () => {
+    const q = String(ct.q || '').toLowerCase();
+    return sorted.filter(s => (!ct.onlyDiff || s.estado === 'REVISAR') && (!q || `${s.codigo} ${s.desc}`.toLowerCase().includes(q)));
+  };
+  const cell = v => v ? fn(v) : '<span class="text-slate-300">·</span>';
+  const draw = () => {
+    const rows = filtered();
+    const size = 50, pages = Math.max(1, Math.ceil(rows.length / size));
+    if (ct.page > pages) ct.page = pages;
+    $('cqTable').innerHTML = `<table class="w-full text-xs">
+      <thead><tr class="text-left">
+        <th class="px-2 py-2">Estado</th><th class="px-2 py-2">Código</th><th class="px-2 py-2">Descripción</th>
+        <th class="px-2 py-2 text-right">Compra</th>
+        ${CUADRE_STAGES.map(k => `<th class="px-2 py-2 text-right whitespace-nowrap" title="${esc(SUBETAPAS[k].label)}">${esc(SUBETAPAS[k].short)}</th>`).join('')}
+        <th class="px-2 py-2 text-right">Suma</th><th class="px-2 py-2 text-right">Dif.</th><th class="px-2 py-2 text-right" title="Facturado por la marca sin saldo en la compra (mismas facturas)">Fact. sin compra</th>
+      </tr></thead>
+      <tbody>${rows.slice((ct.page - 1) * size, ct.page * size).map(s => `<tr class="border-t hover:bg-slate-50 ${s.estado === 'REVISAR' ? 'bg-rose-50/40' : ''}">
+        <td class="px-2 py-1.5 whitespace-nowrap">${s.estado === 'OK' ? '<span class="text-emerald-700 font-bold">✓ OK</span>' : s.estado === 'REVISAR' ? '<span class="text-rose-700 font-bold">⚠ Revisar</span>' : '<span class="text-slate-400">—</span>'}</td>
+        <td class="px-2 py-1.5 font-bold whitespace-nowrap"><button type="button" class="text-indigo-900 hover:underline" onclick="openSkuTrace('${esc(s.codigo).replace(/'/g, '')}')">${esc(s.codigo)}</button></td>
+        <td class="px-2 py-1.5 max-w-[12rem] truncate" title="${esc(s.desc)}">${esc(s.desc)}</td>
+        <td class="px-2 py-1.5 num font-semibold">${C.led ? fn(s.compra) : '—'}</td>
+        ${CUADRE_STAGES.map(k => `<td class="px-2 py-1.5 num">${cell(s.stages[k].u)}</td>`).join('')}
+        <td class="px-2 py-1.5 num font-bold">${fn(s.total)}</td>
+        <td class="px-2 py-1.5 num font-bold ${s.diff ? 'text-rose-700' : 'text-emerald-700'}" title="${s.diff > 0 ? 'Hay más unidades que las compradas (filas agregadas sin compra, p. ej. DEPCO sin saldo 10A)' : s.diff < 0 ? 'Faltan unidades respecto a la compra (filas borradas o no registradas)' : ''}">${s.diff === null ? '—' : (s.diff > 0 ? '+' : '') + fn(s.diff)}</td>
+        <td class="px-2 py-1.5 num font-bold ${s.sinCompra ? 'text-amber-700' : 'text-slate-300'}">${s.sinCompra ? fn(s.sinCompra) : '·'}</td>
+      </tr>`).join('') || `<tr><td colspan="${CUADRE_STAGES.length + 7}" class="p-6 text-center text-slate-400">Sin resultados.</td></tr>`}</tbody>
+      <tfoot><tr class="font-bold">
+        <td class="px-2 py-2" colspan="3">Total temporada</td>
+        <td class="px-2 py-2 num">${C.led ? fn(t.compra) : '—'}</td>
+        ${CUADRE_STAGES.map(k => `<td class="px-2 py-2 num">${fn(t.stages[k].u)}</td>`).join('')}
+        <td class="px-2 py-2 num">${fn(t.total)}</td>
+        <td class="px-2 py-2 num">${C.led ? fn(Math.round((t.total - t.compra) * 100) / 100) : '—'}</td>
+        <td class="px-2 py-2 num">${fn(t.sinCompra)}</td>
+      </tr></tfoot>
+    </table>`;
+    $('cqCount').textContent = `${fn(rows.length)} SKU(s)`;
+    $('cqPage').textContent = `Página ${ct.page} de ${pages}`;
+    $('cqPrev').disabled = ct.page <= 1;
+    $('cqNext').disabled = ct.page >= pages;
+  };
+
+  $('cqSeason').onchange = () => { ct.season = $('cqSeason').value; ct.page = 1; vCuadre(); };
+  $('cqQ').oninput = () => { ct.q = $('cqQ').value; ct.page = 1; draw(); };
+  $('cqDiff').onchange = () => { ct.onlyDiff = $('cqDiff').checked; ct.page = 1; draw(); };
+  $('cqPrev').onclick = () => { if (ct.page > 1) { ct.page--; draw(); } };
+  $('cqNext').onclick = () => { ct.page++; draw(); };
+  $('cqXlsx').onclick = () => exportCuadreExcel(C);
+  $('cqLedger').onclick = () => viewLedgerModal(C);
+  $('cqClose').onclick = () => promptMonthClose(C);
+  if ($('cqOpen')) $('cqOpen').onclick = () => createLedgerOpening(C.key);
+  view.querySelectorAll('[data-cq-close]').forEach(b => { b.onclick = () => compareMonthClose(C, b.dataset.cqClose); });
+  draw();
+  icons();
+}
+
+async function createLedgerOpening(key) {
+  const rows = key === sbKey() ? S.rows : await dbSeason(key);
+  const units = rows.reduce((a, r) => a + (Number(r['Cantidad']) || 0), 0);
+  const existing = getLedger(key);
+  const ok = await modal(
+    existing ? 'Rehacer apertura del libro de compra' : 'Crear apertura del libro de compra',
+    `Se registrarán las <b>${fn(units)} unidades</b> actuales de <b>${esc(key.replace('|', ' '))}</b> (todas las etapas) como <b>compra registrada</b> a hoy.<br><br>
+     Úsala para temporadas que ya estaban en curso, como <b>FW26</b>. Desde ese momento, las compras extra y los borrados se suman automáticamente y cualquier diferencia se verá en el cuadre.
+     ${existing ? '<div class="mt-2 p-2 rounded bg-rose-50 border border-rose-200 text-xs text-rose-900">⚠️ Reemplaza el libro actual y su historial de movimientos.</div>' : ''}`,
+    [['Cancelar', 'c'], [existing ? 'Rehacer apertura' : 'Crear apertura', 'ok', existing ? 'danger' : 1]]
+  );
+  if (ok !== 'ok') return;
+  if (!S.purchaseLedger) S.purchaseLedger = {};
+  S.purchaseLedger[key] = { openedAt: new Date().toISOString(), origin: 'APERTURA', events: [ledgerEventFromRows('APERTURA', null, rows)] };
+  await saveMeta();
+  if (S.tab === 'cuadre') vCuadre();
+}
+
+function viewLedgerModal(C) {
+  const led = C.led;
+  const evs = led ? led.events.slice().reverse() : [];
+  modal(
+    `Libro de compra · ${esc(C.brand)} ${esc(C.season)}`,
+    `${led ? `<p class="text-xs text-slate-600">Abierto el <b>${esc(fmtDateTimeEs(led.openedAt))}</b> por <b>${esc(led.origin)}</b>. Compra registrada: <b>${fn(C.tot.compra)} u.</b> · <b>${fmoney(C.tot.compraF)}</b>.</p>
+      <div class="max-h-72 overflow-y-auto border rounded mt-2">
+        <table class="w-full text-xs"><thead><tr class="text-left"><th class="px-2 py-1.5">Fecha</th><th class="px-2 py-1.5">Movimiento</th><th class="px-2 py-1.5">Archivo</th><th class="px-2 py-1.5 text-right">Unid.</th><th class="px-2 py-1.5 text-right">FOB</th></tr></thead>
+        <tbody>${evs.map(e => `<tr class="border-t"><td class="px-2 py-1 whitespace-nowrap">${esc(fmtDateTimeEs(e.date))}</td><td class="px-2 py-1 font-semibold ${e.units < 0 ? 'text-rose-700' : ''}">${esc(e.type)}</td><td class="px-2 py-1 max-w-[10rem] truncate" title="${esc(e.fileName)}">${esc(e.fileName || '—')}</td><td class="px-2 py-1 num">${fn(e.units)}</td><td class="px-2 py-1 num">${fmoney(e.fob)}</td></tr>`).join('')}</tbody></table>
+      </div>
+      <p class="text-[11px] text-slate-500 mt-2">Se registra solo: compra inicial (abre el libro), anexos a la compra inicial, compras extra y borrado de compras extra. Si borras la temporada completa, el libro se reinicia.</p>`
+      : '<p>Esta temporada no tiene libro de compra. Cárgala con <b>Compra Inicial</b> o crea una <b>apertura</b> desde el Cuadre de Saldos.</p>'}`,
+    led ? [['Cerrar', 'c'], ['Rehacer apertura', 'redo']] : [['Cerrar', 'c']]
+  ).then(ch => { if (ch === 'redo') createLedgerOpening(C.key); });
+}
+
+/* ---------- Cierre de mes ---------- */
+function snapshotFromCuadre(C, period) {
+  const bySku = {};
+  for (const s of C.list) bySku[s.cod] = { c: s.codigo, d: s.desc, compra: s.compra, st: CUADRE_STAGES.map(k => s.stages[k].u), sc: s.sinCompra };
+  return {
+    id: 'CIE_' + Date.now(), period, date: new Date().toISOString(),
+    tot: { compra: C.tot.compra, compraF: Math.round(C.tot.compraF * 100) / 100, total: C.tot.total, sinCompra: C.tot.sinCompra, diffSkus: C.tot.diffSkus,
+      stages: Object.fromEntries(CUADRE_STAGES.map(k => [k, { u: C.tot.stages[k].u, f: Math.round(C.tot.stages[k].f * 100) / 100 }])) },
+    bySku
+  };
+}
+async function promptMonthClose(C) {
+  const now = new Date();
+  const def = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const ch = await modal(
+    `Cerrar mes · ${esc(C.brand)} ${esc(C.season)}`,
+    `<p class="text-xs text-slate-600">Guarda una foto del cuadre de hoy (totales por etapa y por SKU). Sirve para comparar el mes siguiente y saber qué se movió: qué se facturó, qué arribó, qué salió de TRANS y qué sigue pendiente.</p>
+     <label class="block text-xs font-semibold mt-3 mb-1">Periodo del cierre</label>
+     <input type="month" id="cqPeriod" class="border rounded px-2.5 py-1.5 text-sm bg-white" value="${def}">
+     ${C.tot.diffSkus ? `<div class="mt-2 p-2 rounded bg-amber-50 border border-amber-200 text-xs text-amber-900">⚠️ Hay ${fn(C.tot.diffSkus)} SKU(s) por revisar. El cierre se guardará igual, con esas diferencias.</div>` : ''}`,
+    [['Cancelar', 'c'], ['Guardar cierre', 'ok', 1]]
+  );
+  if (ch !== 'ok') return;
+  const period = ($('cqPeriod') && $('cqPeriod').value) || def;
+  if (!S.monthCloses) S.monthCloses = {};
+  const list = S.monthCloses[C.key] || [];
+  const prev = list.find(c => c.period === period);
+  if (prev) {
+    const ow = await modal('Reemplazar cierre', `Ya existe un cierre de <b>${esc(period)}</b> guardado el ${esc(fmtDateTimeEs(prev.date))}. ¿Reemplazarlo?`, [['Cancelar', 'c'], ['Reemplazar', 'ok', 'danger']]);
+    if (ow !== 'ok') return;
+  }
+  S.monthCloses[C.key] = [...list.filter(c => c.period !== period), snapshotFromCuadre(C, period)];
+  await saveMeta();
+  if (S.tab === 'cuadre') vCuadre();
+}
+function compareMonthClose(C, closeId) {
+  const cl = ((S.monthCloses || {})[C.key] || []).find(c => c.id === closeId);
+  if (!cl) return;
+  const now = snapshotFromCuadre(C, 'HOY');
+  const rowsHtml = CUADRE_STAGES.map(k => {
+    const a = cl.tot.stages[k].u, b = now.tot.stages[k].u, d = b - a;
+    return `<tr class="border-t"><td class="px-2 py-1.5"><span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full ${SUBETAPAS[k].dot}"></span>${esc(SUBETAPAS[k].short)}</span></td><td class="px-2 py-1.5 num">${fn(a)}</td><td class="px-2 py-1.5 num">${fn(b)}</td><td class="px-2 py-1.5 num font-bold ${d > 0 ? 'text-sky-700' : d < 0 ? 'text-orange-700' : 'text-slate-400'}">${d > 0 ? '+' : ''}${fn(d)}</td></tr>`;
+  }).join('');
+  modal(
+    `Movimiento desde el cierre ${esc(cl.period)} · ${esc(C.season)}`,
+    `<p class="text-xs text-slate-600">Cierre guardado el ${esc(fmtDateTimeEs(cl.date))}. Variación de unidades por etapa hasta hoy.</p>
+     <table class="w-full text-xs mt-2"><thead><tr class="text-left"><th class="px-2 py-1.5">Etapa</th><th class="px-2 py-1.5 text-right">Cierre ${esc(cl.period)}</th><th class="px-2 py-1.5 text-right">Hoy</th><th class="px-2 py-1.5 text-right">Movimiento</th></tr></thead>
+     <tbody>${rowsHtml}<tr class="border-t font-bold"><td class="px-2 py-1.5">Compra registrada</td><td class="px-2 py-1.5 num">${fn(cl.tot.compra)}</td><td class="px-2 py-1.5 num">${fn(now.tot.compra)}</td><td class="px-2 py-1.5 num">${fn(now.tot.compra - cl.tot.compra)}</td></tr></tbody></table>`,
+    [['Cerrar', 'c'], ['Descargar detalle por SKU', 'xlsx', 1]]
+  ).then(ch => {
+    if (ch !== 'xlsx') return;
+    const cods = new Set([...Object.keys(cl.bySku || {}), ...Object.keys(now.bySku)]);
+    const aoa = [['Código', 'Descripción', ...CUADRE_STAGES.flatMap(k => [`${SUBETAPAS[k].short} cierre`, `${SUBETAPAS[k].short} hoy`, `${SUBETAPAS[k].short} mov.`])]];
+    for (const c of cods) {
+      const a = (cl.bySku || {})[c], b = now.bySku[c];
+      const st = i => [(a ? a.st[i] : 0), (b ? b.st[i] : 0), (b ? b.st[i] : 0) - (a ? a.st[i] : 0)];
+      aoa.push([(b || a).c, (b || a).d, ...CUADRE_STAGES.flatMap((k, i) => st(i))]);
+    }
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'MOVIMIENTO');
+    writeModernExcelFile(wb, `MOVIMIENTO_CUADRE_${C.brand}_${C.season}_desde_${cl.period}.xlsx`);
+  });
+}
+
+function exportCuadreExcel(C) {
+  const t = C.tot;
+  const resumen = [
+    [`CUADRE DE SALDOS · ${C.brand} ${C.season}`],
+    [`Generado: ${fmtDateTimeEs(new Date().toISOString())} · ${C.led ? `Libro abierto el ${fmtDateTimeEs(C.led.openedAt)} (${C.led.origin})` : 'Sin libro de compra'}`],
+    [],
+    ['Etapa', 'Unidades', 'Valor FOB', '% de la compra'],
+    ['COMPRA REGISTRADA', C.led ? t.compra : '', C.led ? Math.round(t.compraF * 100) / 100 : '', C.led ? 100 : ''],
+    ...CUADRE_STAGES.map(k => [SUBETAPAS[k].label, t.stages[k].u, Math.round(t.stages[k].f * 100) / 100, (C.led ? t.compra : t.total) ? Math.round(t.stages[k].u / (C.led ? t.compra : t.total) * 1000) / 10 : '']),
+    ['SUMA DE ETAPAS', t.total, Math.round(t.totalF * 100) / 100, ''],
+    ['DIFERENCIA (suma - compra)', C.led ? Math.round((t.total - t.compra) * 100) / 100 : '', '', ''],
+    ['FACTURADO POR LA MARCA SIN COMPRA', t.sinCompra, '', ''],
+    ['SKUs POR REVISAR', t.diffSkus, '', '']
+  ];
+  const det = [['Estado', 'Código', 'Descripción', 'Compra registrada', ...CUADRE_STAGES.map(k => SUBETAPAS[k].short), 'Suma etapas', 'Diferencia', 'Facturado marca', 'Facturado en tracking (mismas facturas)', 'Facturado sin compra', 'Unid. sin saldo 10A previo (DEPCO)', 'Curva tallas actual', 'Valor FOB actual'],
+    ...C.list.map(s => [s.estado, s.codigo, s.desc, C.led ? s.compra : '', ...CUADRE_STAGES.map(k => s.stages[k].u), s.total, s.diff === null ? '' : s.diff, s.billedBrand, s.billedTracking, s.sinCompra, s.noCompraRows,
+      [...s.tallas.entries()].map(([tt, q]) => `${tt}: ${q}`).join(' | '), Math.round(s.totalF * 100) / 100])];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), 'RESUMEN');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(det), 'CUADRE POR SKU');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([det[0], ...det.slice(1).filter(r => r[0] === 'REVISAR')]), 'POR REVISAR');
+  writeModernExcelFile(wb, `CUADRE_SALDOS_${C.brand}_${C.season}_${todayIsoLocal()}.xlsx`);
 }
 
 function kpi(l, v, sub, c, moneyVal) {
@@ -13267,6 +13697,10 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     if (savedShipStatus && typeof savedShipStatus === 'object') S.shipmentStatus = savedShipStatus;
     const savedInterco = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('intercoDocs'));
     if (Array.isArray(savedInterco)) S.intercoDocs = savedInterco;
+    const savedLedger = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('purchaseLedger'));
+    if (savedLedger && typeof savedLedger === 'object') S.purchaseLedger = savedLedger;
+    const savedCloses = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('monthCloses'));
+    if (savedCloses && typeof savedCloses === 'object') S.monthCloses = savedCloses;
     const savedCalSync = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('calendarSync'));
     if (savedCalSync && typeof savedCalSync === 'object') S.calendarSync = savedCalSync;
     const act =await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('active'));
