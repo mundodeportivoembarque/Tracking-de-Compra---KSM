@@ -449,6 +449,7 @@ const S = {
   intercoDocs: [],
   purchaseLedger: {},
   monthCloses: {},
+  backupInfo: {},
   cuadreTab: { season: '', q: '', onlyDiff: false, page: 1 },
   prioCache: {},
   prioTab: { sub: '', level: '', season: '', q: '', page: 1 },
@@ -693,6 +694,7 @@ async function saveMeta() {
   t.objectStore('meta').put(S.intercoDocs || [], 'intercoDocs');
   t.objectStore('meta').put(S.purchaseLedger || {}, 'purchaseLedger');
   t.objectStore('meta').put(S.monthCloses || {}, 'monthCloses');
+  t.objectStore('meta').put(S.backupInfo || {}, 'backupInfo');
   t.objectStore('meta').put(S.calendarSync || null, 'calendarSync');
   await txDone(t);
 }
@@ -1971,6 +1973,7 @@ async function loadBuyInitial(file) {
       );
       if (c !== 'ok') return;
     }
+    if (S.rows.length) await autoBackupBefore('COMPRA INICIAL (REEMPLAZO)', true);
     busy('Guardando compra inicial…');
     await tick();
     await dbDelSeason(sbKey());
@@ -2092,6 +2095,7 @@ async function clearSeasonData() {
     [['Cancelar', 'c'], ['Confirmar y borrar todo', 'yes', 'danger']]
   );
   if (c2 !== 'yes') return;
+  await autoBackupBefore('BORRAR TEMPORADA', true);
   busy('Borrando registros…');
   await tick();
   await dbDelSeason(sbKey());
@@ -2132,6 +2136,7 @@ async function clearCompraExtraData() {
   );
   if (c1 !== 'yes') return;
 
+  await autoBackupBefore('BORRAR COMPRAS EXTRA', true);
   busy('Eliminando Compras Extra…');
   await tick();
   const idsToDelete = extraRows.map(r => r.id).filter(id => id != null);
@@ -2266,6 +2271,7 @@ async function promptDeleteOcs() {
   };
 }
 async function revertOcsByKeys(selectedKeys) {
+  await autoBackupBefore('REVERTIR OCs', true);
   busy('Revirtiendo OCs y consolidando saldos 10A…');
   await tick();
   const pool10A = new Map();
@@ -3172,6 +3178,7 @@ async function loadOcFinalProducto(file, opts = {}) {
       return;
     }
 
+    await autoBackupBefore('OC FINAL DE PRODUCTO');
     busy('Guardando actualización en la base local…');
     await tick();
     await dbPut([...changed]);
@@ -5283,6 +5290,7 @@ async function processDepcoConsolidatedOc(file) {
     const monthLabel = ($('inpTiendasMonth') ? $('inpTiendasMonth').value.trim().toUpperCase() : defaultMonthName) || defaultMonthName;
     const fechaIngreso = $('inpDepcoFechaIng') ? $('inpDepcoFechaIng').value.trim() : '';
 
+    await autoBackupBefore('DEPCO PASO 2');
     busy('Actualizando Tracking (P24 + DEPCO) y preparando Ingresos Tiendas…');
     await tick();
 
@@ -5806,6 +5814,7 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
   const fechaNac = $('inpDepcoNacFecha') ? $('inpDepcoNacFecha').value.trim() : '';
   const genTiendas = $('chkDepcoGenTiendas') ? $('chkDepcoGenTiendas').checked : true;
 
+  await autoBackupBefore('NACIONALIZAR DESDE DEPCO');
   busy('Nacionalizando parcial desde DEPCO a P24…');
   await tick();
 
@@ -6050,6 +6059,7 @@ async function loadTiendasFinalDistribution(file) {
     );
     if (ch !== 'ok') return;
 
+    await autoBackupBefore('DISTRIBUCION TIENDAS');
     busy('Guardando centros de Tiendas en base local…');
     await tick();
     if (changed.size) await dbPut([...changed]);
@@ -7432,6 +7442,7 @@ async function processBrandBilling(file, ptsFile = null) {
     if (extraAlert) logProductAlert('COMPRA_EXTRA', { source: 'Detalle de Facturación', fileName: billFileName, skus: extraAlert.skus, lines: extraLines });
     if (tplGapAlert || extraAlert) await saveMeta();
 
+    await autoBackupBefore('FACTURACION');
     busy('Guardando descuento de facturación en la base local…');
     await tick();
     if (changed.size) await dbPut([...changed]);
@@ -7521,6 +7532,246 @@ async function buildFullJsonBackupObject() {
   };
 }
 
+/* ============ CENTRO DE RESPALDOS ============
+   Los datos del tracking viven solo en este navegador (IndexedDB). Para no perder nunca los saldos:
+   - CARPETA CONECTADA (Chrome/Edge): se elige una vez (ideal: carpeta de OneDrive) y los respaldos se guardan solos ahí.
+   - Respaldo DIARIO automático (al abrir el tracking, si el último tiene más de 24 h).
+   - Respaldo ANTES de cada operación de riesgo (facturación, OC final, DEPCO, reversiones, borrados, intercompany, restauración).
+     Si no hay carpeta conectada, las operaciones destructivas descargan el respaldo al equipo.
+   - Respaldo al CERRAR MES.
+   - Historial de respaldos y retención automática (solo borra archivos KSM_RESPALDO_* creados por el tracking). */
+const BACKUP_PREFIX = 'KSM_RESPALDO_';
+let backupDirHandle = null;
+
+function getBackupInfo() {
+  if (!S.backupInfo || typeof S.backupInfo !== 'object') S.backupInfo = {};
+  const b = S.backupInfo;
+  if (!Array.isArray(b.history)) b.history = [];
+  if (b.autoDaily === undefined) b.autoDaily = true;
+  if (b.autoBeforeOps === undefined) b.autoBeforeOps = true;
+  if (!b.keep) b.keep = 30;
+  return b;
+}
+function backupSupportsFolder() { return typeof window.showDirectoryPicker === 'function'; }
+function backupAgeHours() {
+  const b = getBackupInfo();
+  if (!b.lastAt) return null;
+  return (Date.now() - Date.parse(b.lastAt)) / 3600000;
+}
+function backupPillHtml() {
+  const h = backupAgeHours();
+  let cls = 'bg-red-100 text-red-800 border-red-300', txt = 'Sin respaldo · Respaldar';
+  if (h !== null) {
+    const days = Math.floor(h / 24);
+    const ago = h < 1 ? 'hace minutos' : h < 24 ? `hace ${Math.floor(h)} h` : `hace ${days} día${days === 1 ? '' : 's'}`;
+    if (h < 24) { cls = 'bg-emerald-50 text-emerald-800 border-emerald-300'; txt = `Respaldo ${ago}`; }
+    else if (h < 24 * 7) { cls = 'bg-amber-50 text-amber-900 border-amber-300'; txt = `Respaldo ${ago}`; }
+    else { cls = 'bg-red-100 text-red-800 border-red-300'; txt = `Respaldo ${ago} · Respaldar`; }
+  }
+  const folder = backupDirHandle ? ' · 📁' : '';
+  return `<button type="button" id="backupPill" onclick="openBackupCenter()" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="Centro de respaldos">💾 ${esc(txt)}${folder}</button>`;
+}
+function refreshBackupPill() {
+  const el = $('backupPill');
+  if (el) el.outerHTML = backupPillHtml();
+}
+async function loadBackupDirHandle() {
+  try {
+    const h = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('backupDirHandle'));
+    if (h && typeof h.queryPermission === 'function') backupDirHandle = h;
+  } catch (e) {}
+}
+async function storeBackupDirHandle(h) {
+  const t = await dbTx('meta', 'readwrite');
+  if (h) t.objectStore('meta').put(h, 'backupDirHandle'); else t.objectStore('meta').delete('backupDirHandle');
+  await txDone(t);
+}
+async function backupFolderPermission(request = false) {
+  if (!backupDirHandle) return 'none';
+  try {
+    const opts = { mode: 'readwrite' };
+    let p = await backupDirHandle.queryPermission(opts);
+    if (p !== 'granted' && request) p = await backupDirHandle.requestPermission(opts);
+    return p;
+  } catch (e) { return 'error'; }
+}
+async function connectBackupFolder() {
+  if (!backupSupportsFolder()) return modal('Navegador no compatible', 'Guardar en una carpeta requiere <b>Google Chrome</b> o <b>Microsoft Edge</b>. Mientras tanto los respaldos se descargan a tu carpeta de Descargas.');
+  try {
+    const h = await window.showDirectoryPicker({ id: 'ksm-respaldos', mode: 'readwrite' });
+    backupDirHandle = h;
+    await storeBackupDirHandle(h);
+    const info = getBackupInfo();
+    info.folderName = h.name;
+    await saveMeta();
+    return true;
+  } catch (e) {
+    if (e && e.name === 'AbortError') return false;
+    modal('No se pudo conectar la carpeta', esc(e.message || e));
+    return false;
+  }
+}
+function backupStamp(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function backupFileName(reason) {
+  const slug = String(reason || 'MANUAL').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+  return `${BACKUP_PREFIX}${backupStamp()}_${slug}.json`;
+}
+async function pruneBackupFolder(keep) {
+  if (!backupDirHandle) return 0;
+  const names = [];
+  for await (const [name, handle] of backupDirHandle.entries()) {
+    if (handle.kind === 'file' && name.startsWith(BACKUP_PREFIX) && name.endsWith('.json')) names.push(name);
+  }
+  names.sort().reverse();
+  const toDelete = names.slice(keep);
+  for (const n of toDelete) { try { await backupDirHandle.removeEntry(n); } catch (e) {} }
+  return toDelete.length;
+}
+/* Crea el respaldo completo. method: 'carpeta' (si hay permiso), 'descarga' (si allowDownload) o null (no se pudo sin interacción). */
+async function runBackup(reason, { allowDownload = true, forceDownload = false } = {}) {
+  const payload = await buildFullJsonBackupObject();
+  payload.backupReason = reason;
+  const rowsCount = Object.values(payload.seasonsData || {}).reduce((a, s) => a + (s.rows || []).length, 0);
+  const json = JSON.stringify(payload);
+  const name = backupFileName(reason);
+  let method = null;
+  if (!forceDownload && backupDirHandle && (await backupFolderPermission(false)) === 'granted') {
+    const fh = await backupDirHandle.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    await w.write(json);
+    await w.close();
+    method = 'carpeta';
+    await pruneBackupFolder(getBackupInfo().keep);
+  } else if (allowDownload || forceDownload) {
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    method = 'descarga';
+  }
+  if (!method) return null;
+  const info = getBackupInfo();
+  info.lastAt = new Date().toISOString();
+  info.lastReason = reason;
+  info.lastMethod = method;
+  info.history.unshift({ at: info.lastAt, name, reason, method, size: json.length, rows: rowsCount });
+  info.history = info.history.slice(0, 40);
+  await saveMeta();
+  refreshBackupPill();
+  return { method, name, size: json.length, rows: rowsCount };
+}
+/* Respaldo de seguridad antes de una operación de riesgo. destructive = descarga si no hay carpeta conectada. */
+async function autoBackupBefore(reason, destructive = false) {
+  const info = getBackupInfo();
+  if (!info.autoBeforeOps) return null;
+  try {
+    busy('Creando respaldo de seguridad antes de continuar…');
+    await tick();
+    return await runBackup(`ANTES ${reason}`, { allowDownload: destructive });
+  } catch (e) {
+    console.warn('Respaldo previo no realizado:', e);
+    return null;
+  }
+}
+/* Respaldo diario al abrir el tracking (silencioso si la carpeta tiene permiso) */
+async function maybeDailyBackup() {
+  const info = getBackupInfo();
+  if (!info.autoDaily) return;
+  const h = backupAgeHours();
+  if (h !== null && h < 24) return;
+  if (!backupDirHandle || (await backupFolderPermission(false)) !== 'granted') return; // sin carpeta: el indicador queda en ámbar/rojo como recordatorio
+  try { await runBackup('DIARIO', { allowDownload: false }); } catch (e) { console.warn('Respaldo diario no realizado:', e); }
+}
+
+async function openBackupCenter() {
+  const info = getBackupInfo();
+  const perm = await backupFolderPermission(false);
+  const supports = backupSupportsFolder();
+  const h = backupAgeHours();
+  const fmtSize = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+  const folderHtml = !supports
+    ? `<div class="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">Este navegador no permite guardar en una carpeta. Usa <b>Google Chrome</b> o <b>Microsoft Edge</b> para respaldos automáticos; mientras tanto se descargan a <b>Descargas</b>.</div>`
+    : backupDirHandle
+      ? `<div class="p-3 rounded-lg ${perm === 'granted' ? 'bg-emerald-50 border-emerald-200 text-emerald-950' : 'bg-amber-50 border-amber-300 text-amber-950'} border text-xs flex items-center justify-between gap-2">
+           <div>📁 Carpeta conectada: <b>${esc(backupDirHandle.name || info.folderName || '')}</b><br>${perm === 'granted' ? 'Los respaldos se guardan aquí automáticamente.' : 'El navegador pide confirmar el permiso en esta sesión.'}</div>
+           <div class="flex gap-1.5 shrink-0">${perm !== 'granted' ? '<button type="button" id="bkReconnect" class="btn btn-p !text-xs">Reconectar</button>' : ''}<button type="button" id="bkConnect" class="btn !text-xs">Cambiar carpeta</button></div>
+         </div>`
+      : `<div class="p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 flex items-center justify-between gap-2">
+           <div><b>Recomendado:</b> conecta una carpeta de <b>OneDrive</b> (por ejemplo "Respaldos Tracking KSM"). Así cada respaldo queda también en la nube y con historial de versiones.</div>
+           <button type="button" id="bkConnect" class="btn btn-p !text-xs shrink-0">Conectar carpeta</button>
+         </div>`;
+  const m = $('modal');
+  m.innerHTML = `<div class="bg-white rounded-lg shadow-xl w-full max-w-3xl max-h-[92vh] overflow-y-auto p-6">
+    <h3 class="text-lg font-semibold text-slate-900">💾 Centro de respaldos</h3>
+    <p class="text-xs text-slate-500 mt-1">Los datos del tracking viven <b>solo en este navegador</b>. Si se borra el historial o cambias de equipo, sin respaldo se pierden. El respaldo completo incluye todas las marcas, temporadas, plantillas, libro de compra, cierres, facturación, alertas e intercompanies.</p>
+    <div class="grid grid-cols-3 gap-2 mt-3 text-xs">
+      <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Último respaldo</div><div class="text-sm font-bold">${info.lastAt ? esc(fmtDateTimeEs(info.lastAt)) : 'Nunca'}</div><div class="text-[11px] text-slate-500">${esc(info.lastReason || '')}</div></div>
+      <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Antigüedad</div><div class="text-sm font-bold ${h === null || h >= 168 ? 'text-red-700' : h >= 24 ? 'text-amber-700' : 'text-emerald-700'}">${h === null ? '—' : h < 24 ? Math.floor(h) + ' h' : Math.floor(h / 24) + ' día(s)'}</div></div>
+      <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Destino</div><div class="text-sm font-bold">${supports && backupDirHandle && perm === 'granted' ? 'Carpeta' : 'Descargas'}</div></div>
+    </div>
+    <div class="mt-3">${folderHtml}</div>
+    <div class="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+      <label class="flex items-start gap-2 p-2.5 rounded-lg border"><input type="checkbox" id="bkDaily" ${info.autoDaily ? 'checked' : ''} class="mt-0.5"><span><b>Respaldo diario</b> al abrir el tracking (requiere carpeta conectada).</span></label>
+      <label class="flex items-start gap-2 p-2.5 rounded-lg border"><input type="checkbox" id="bkOps" ${info.autoBeforeOps ? 'checked' : ''} class="mt-0.5"><span><b>Antes de operaciones de riesgo</b> (facturación, OC final, DEPCO, reversiones, borrados, intercompany).</span></label>
+      <label class="p-2.5 rounded-lg border"><b>Conservar</b> en la carpeta los últimos
+        <select id="bkKeep" class="border rounded px-1.5 py-0.5 bg-white">${[10, 20, 30, 60, 90].map(n => `<option ${n === info.keep ? 'selected' : ''}>${n}</option>`).join('')}</select> respaldos
+        <span class="block text-[10px] text-slate-500 mt-0.5">Solo se borran archivos <code>KSM_RESPALDO_*</code> creados por el tracking.</span></label>
+    </div>
+    <div class="flex flex-wrap gap-2 mt-3">
+      <button type="button" id="bkNow" class="btn btn-p">Respaldar ahora</button>
+      <button type="button" id="bkRestore" class="btn">Restaurar desde un archivo…</button>
+    </div>
+    <div class="mt-4">
+      <div class="text-xs font-bold text-slate-700 mb-1">Historial de respaldos</div>
+      <div class="border rounded max-h-56 overflow-y-auto">
+        <table class="w-full text-xs"><thead><tr class="text-left"><th class="px-2 py-1.5">Fecha</th><th class="px-2 py-1.5">Motivo</th><th class="px-2 py-1.5">Destino</th><th class="px-2 py-1.5 text-right">Filas</th><th class="px-2 py-1.5 text-right">Tamaño</th></tr></thead>
+        <tbody>${info.history.map(x => `<tr class="border-t"><td class="px-2 py-1 whitespace-nowrap">${esc(fmtDateTimeEs(x.at))}</td><td class="px-2 py-1">${esc(x.reason)}</td><td class="px-2 py-1">${x.method === 'carpeta' ? '📁 Carpeta' : '⬇ Descarga'}</td><td class="px-2 py-1 num">${fn(x.rows)}</td><td class="px-2 py-1 num">${fmtSize(x.size)}</td></tr>`).join('') || '<tr><td colspan="5" class="p-4 text-center text-slate-400">Aún no hay respaldos.</td></tr>'}</tbody></table>
+      </div>
+    </div>
+    <div class="flex justify-end mt-4"><button type="button" id="bkClose" class="btn">Cerrar</button></div>
+  </div>`;
+  m.classList.remove('hidden');
+  m.onclick = null;
+  const saveOpts = async () => {
+    info.autoDaily = $('bkDaily').checked;
+    info.autoBeforeOps = $('bkOps').checked;
+    info.keep = Number($('bkKeep').value) || 30;
+    await saveMeta();
+  };
+  $('bkDaily').onchange = saveOpts;
+  $('bkOps').onchange = saveOpts;
+  $('bkKeep').onchange = saveOpts;
+  if ($('bkConnect')) $('bkConnect').onclick = async () => { if (await connectBackupFolder()) openBackupCenter(); };
+  if ($('bkReconnect')) $('bkReconnect').onclick = async () => { await backupFolderPermission(true); openBackupCenter(); };
+  $('bkClose').onclick = () => { m.classList.add('hidden'); refreshBackupPill(); };
+  $('bkRestore').onclick = () => { m.classList.add('hidden'); $('fJsonImport').click(); };
+  $('bkNow').onclick = async () => {
+    try {
+      if (backupDirHandle && (await backupFolderPermission(false)) !== 'granted') await backupFolderPermission(true);
+      busy('Generando respaldo completo…');
+      await tick();
+      const res = await runBackup('MANUAL', { allowDownload: true });
+      busy();
+      await openBackupCenter();
+      if (res) {
+        const msg = document.createElement('div');
+        msg.className = 'mt-2 p-2 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-900';
+        msg.textContent = `✓ Respaldo guardado (${res.method === 'carpeta' ? 'en la carpeta' : 'en Descargas'}): ${res.name}`;
+        const host = $('bkNow') && $('bkNow').parentElement;
+        if (host) host.after(msg);
+      }
+    } catch (e) {
+      busy();
+      modal('No se pudo crear el respaldo', esc(e.message || e));
+    }
+  };
+}
+
 function downloadJsonPayload(obj, fileName) {
   const blob = new Blob([JSON.stringify(obj)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -7559,8 +7810,8 @@ async function exportFullJsonBackup() {
   try {
     busy('Generando respaldo JSON completo…');
     await tick();
-    const payload = await buildFullJsonBackupObject();
-    downloadJsonPayload(payload, `Tracking_KSM_COMPLETO_${new Date().toISOString().slice(0, 10)}.json`);
+    // Descarga directa (queda registrada en el historial del Centro de respaldos)
+    await runBackup('MANUAL (DESCARGA)', { forceDownload: true });
     busy();
   } catch (e) {
     busy();
@@ -7578,14 +7829,31 @@ async function importJsonBackup(file) {
     // Caso A: Respaldo completo multi-temporada (seasonsData)
     if (data && data.seasonsData && typeof data.seasonsData === 'object') {
       const seasonKeys = Object.keys(data.seasonsData);
+      // Vista previa: líneas y unidades del respaldo vs. lo que hay hoy en el navegador
+      await refreshCounts();
+      const prevRows = seasonKeys.map(k => {
+        const e = data.seasonsData[k] || {};
+        const rowsB = Array.isArray(e.rows) ? e.rows : [];
+        const unitsB = rowsB.reduce((a, r) => a + (Number(r['Cantidad']) || 0), 0);
+        const now = S.counts[k] || 0;
+        return { k, linesB: rowsB.length, unitsB, linesNow: now };
+      });
+      const notInBackup = Object.keys(S.counts || {}).filter(k => (S.counts[k] || 0) > 0 && !seasonKeys.includes(k));
+      const backupAge = data.exportedAt ? Math.floor((Date.now() - Date.parse(data.exportedAt)) / 86400000) : null;
       busy();
       const cFull = await modal(
-        'Importar respaldo JSON completo',
-        `El archivo contiene la base completa con <b>${fn(seasonKeys.length)} temporada(s)</b> (${esc(seasonKeys.join(', '))}), plantillas, tallas SAP, catálogo MAR SAP/EAN y facturación.<br><br>
-        ¿Deseas restaurar toda esta información en tu navegador?`,
-        [['Cancelar', 'c'], ['Sí, restaurar base completa', 'ok', 1]]
+        'Restaurar respaldo completo',
+        `<div class="space-y-2 text-slate-700">
+           <p class="text-xs">Archivo <b>${esc(file.name)}</b>${data.exportedAt ? ` · creado el <b>${esc(fmtDateTimeEs(data.exportedAt))}</b>${backupAge !== null ? ` (hace ${fn(backupAge)} día(s))` : ''}` : ''}${data.backupReason ? ` · motivo: <b>${esc(data.backupReason)}</b>` : ''}.</p>
+           <table class="w-full text-xs border rounded"><thead><tr class="text-left"><th class="px-2 py-1.5">Temporada</th><th class="px-2 py-1.5 text-right">Líneas hoy</th><th class="px-2 py-1.5 text-right">Líneas en respaldo</th><th class="px-2 py-1.5 text-right">Unid. en respaldo</th></tr></thead>
+           <tbody>${prevRows.map(p => `<tr class="border-t"><td class="px-2 py-1 font-semibold">${esc(p.k.replace('|', ' '))}</td><td class="px-2 py-1 num">${fn(p.linesNow)}</td><td class="px-2 py-1 num ${p.linesB < p.linesNow ? 'text-rose-700 font-bold' : ''}">${fn(p.linesB)}</td><td class="px-2 py-1 num">${fn(p.unitsB)}</td></tr>`).join('')}</tbody></table>
+           ${notInBackup.length ? `<p class="text-[11px] text-slate-500">Temporadas que tienes hoy y no vienen en el respaldo (se conservan): ${esc(notInBackup.join(', ').replace(/\|/g, ' '))}.</p>` : ''}
+           <div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">⚠️ Las temporadas del respaldo <b>reemplazan</b> a las actuales, junto con catálogos, facturación, libro de compra y cierres. Antes de restaurar se guardará un <b>respaldo del estado actual</b> por si necesitas volver atrás.</div>
+         </div>`,
+        [['Cancelar', 'c'], ['Sí, restaurar', 'ok', 'danger']]
       );
       if (cFull !== 'ok') return;
+      await autoBackupBefore('RESTAURAR RESPALDO', true);
 
       busy('Restaurando base completa en almacenamiento local…');
       await tick();
@@ -7651,6 +7919,7 @@ async function importJsonBackup(file) {
       [['Cancelar', 'c'], ['Sí, importar datos', 'ok', 1]]
     );
     if (c !== 'ok') return;
+    await autoBackupBefore('IMPORTAR TEMPORADA ' + b + ' ' + s, true);
     if (!S.seasons[b]) S.seasons[b] = [];
     if (!S.seasons[b].includes(s)) S.seasons[b].push(s);
     S.brand = b;
@@ -8000,7 +8269,7 @@ function renderMain() {
             <p class="text-xs text-slate-500 mt-1 flex items-center gap-2">
               <span>Sistema de Tracking - KSM · Compra, Facturación y Embarques</span>
               <span class="text-slate-300">•</span>
-              <span class="font-medium text-emerald-700">Guardado Local Automático</span>
+              ${backupPillHtml()}
             </p>
           </div>
         </div>
@@ -8117,6 +8386,14 @@ function renderMain() {
             </button>
             <div id="ddNube" class="dd-menu hidden">
               <div class="dd-lbl">Compartir y Restaurar JSON</div>
+              <button type="button" class="dd-item" onclick="$('ddNube').classList.add('hidden'); openBackupCenter()">
+                <i data-lucide="shield-check" class="w-4 h-4 text-emerald-700 shrink-0 mt-0.5"></i>
+                <div>
+                  <div class="font-semibold text-slate-900">Centro de respaldos</div>
+                  <div class="text-[11px] text-slate-500">Carpeta automática, historial y estado del último respaldo</div>
+                </div>
+              </button>
+              <div class="dd-sep"></div>
               <button type="button" class="dd-item" onclick="$('ddNube').classList.add('hidden'); exportJsonBackup()">
                 <i data-lucide="file-json" class="w-4 h-4 text-indigo-700 shrink-0 mt-0.5"></i>
                 <div>
@@ -8858,6 +9135,7 @@ async function loadIntercompanyFile(file) {
     m.classList.add('hidden');
     if (decision.action !== 'ok') return;
 
+    await autoBackupBefore('INTERCOMPANY');
     busy('Aplicando intercompany…');
     await tick();
     const changed = new Set();
@@ -9282,6 +9560,13 @@ async function promptMonthClose(C) {
   }
   S.monthCloses[C.key] = [...list.filter(c => c.period !== period), snapshotFromCuadre(C, period)];
   await saveMeta();
+  // Respaldo completo del cierre (carpeta conectada o descarga)
+  try {
+    busy('Guardando respaldo del cierre de mes…');
+    await tick();
+    await runBackup(`CIERRE ${C.brand} ${C.season} ${period}`, { allowDownload: true });
+  } catch (e) { console.warn('Respaldo de cierre no realizado:', e); }
+  busy();
   if (S.tab === 'cuadre') vCuadre();
 }
 function compareMonthClose(C, closeId) {
@@ -12040,6 +12325,7 @@ async function promptDeleteBillingBatch() {
   const targetBatch = hist.find(b => b.id === batchId);
   if (!targetBatch) return;
 
+  await autoBackupBefore('BORRAR DETALLE FACTURACION', true);
   busy('Eliminando detalle de facturación…');
   await tick();
 
@@ -12973,6 +13259,7 @@ async function promptReebokDropAssignmentModal(filterIds = null) {
 }
 
 async function applyReebokDropsToDatabase(selectionsMap) {
+  await autoBackupBefore('DROPS REEBOK');
   busy('Aplicando DROPs a los canales seleccionados en Reebok…');
   await tick();
 
@@ -13701,6 +13988,9 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     if (savedLedger && typeof savedLedger === 'object') S.purchaseLedger = savedLedger;
     const savedCloses = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('monthCloses'));
     if (savedCloses && typeof savedCloses === 'object') S.monthCloses = savedCloses;
+    const savedBackupInfo = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('backupInfo'));
+    if (savedBackupInfo && typeof savedBackupInfo === 'object') S.backupInfo = savedBackupInfo;
+    await loadBackupDirHandle();
     const savedCalSync = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('calendarSync'));
     if (savedCalSync && typeof savedCalSync === 'object') S.calendarSync = savedCalSync;
     const act =await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('active'));
@@ -13711,6 +14001,8 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     await reload();
     // Sincronización automática y silenciosa con el Calendario de Embarques (si no hay internet, no interrumpe nada)
     syncShipmentStatusFromCalendar({ silent: true }).catch(() => {});
+    // Respaldo diario automático (silencioso si hay carpeta conectada con permiso)
+    maybeDailyBackup().catch(() => {});
   } catch(e) {
     document.body.innerHTML = '<p class="p-8">Error iniciando IndexedDB: ' + esc(e.message) + '</p>';
   }
