@@ -443,6 +443,7 @@ const S = {
   tiendasConsolHistory: [],
   templateHistory: {},
   productAlerts: [],
+  depcoConsolidatedBatches: [],
   lastBillingPreview: null,
   billTab: { q: '', codigo: '', embarque: '', factura: '', temporada: '', canal: '', seasonScope: 'active', forwarderOnly: false, page: 1, size: 50 },
   depcoTab: { q: '', embarque: '', factura: '', canalFact: '', lpn: '', page: 1, size: 50 },
@@ -679,6 +680,7 @@ async function saveMeta() {
   t.objectStore('meta').put(S.tiendasConsolHistory || [], 'tiendasConsolHistory');
   t.objectStore('meta').put(S.templateHistory || {}, 'templateHistory');
   t.objectStore('meta').put(S.productAlerts || [], 'productAlerts');
+  t.objectStore('meta').put(S.depcoConsolidatedBatches || [], 'depcoConsolidatedBatches');
   await txDone(t);
 }
 async function refreshCounts() {
@@ -2382,6 +2384,14 @@ async function promptOcType() {
            </div>
            <div class="text-xs text-slate-600 mt-1">Actualiza la columna <b>Referencia compra</b> en <b>P24</b> con la tienda/centro destino final (ej. <code>CONDADO</code>, <code>SCALA</code>, <code>QUICENTRO</code>, <code>SOL</code>, <code>WEB ADIDAS TIENDAS</code>) para saber exactamente en qué tienda está cada SKU.</div>
          </button>
+         ${!isReebok ? `
+         <button id="btnChooseDepcoFinalOc" class="w-full text-left p-3 mt-2 border-2 border-emerald-300 bg-emerald-50/60 rounded-lg hover:border-emerald-700 hover:bg-emerald-50 transition">
+           <div class="font-semibold text-emerald-950 flex items-center justify-between gap-2">
+             <span class="flex items-center gap-2"><i data-lucide="file-down" class="w-4 h-4 text-emerald-700"></i> Descargar OC Final DEPCO (LPN + Tiendas)</span>
+             <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-200 text-emerald-900">Paso 3 · DEPCO · Resultado final</span>
+           </div>
+           <div class="text-xs text-slate-600 mt-1">Une la <b>OC (LPN) - CONSOLIDADO</b> de Producto con la <b>Distribución Final de Tiendas</b>: solo líneas <b>IMPORTAR</b>, canales directos intactos y <b>TIENDAS</b> desglosado por tienda/centro con su LPN y precios finales. ${getDepcoConsolidatedBatches().length ? `<b>${fn(getDepcoConsolidatedBatches().length)} embarque(s)</b> disponible(s).` : 'Requiere procesar antes el Paso 2.'}</div>
+         </button>` : ''}
        </div>
      </div>`,
     [['Cancelar', 'c']]
@@ -2394,6 +2404,7 @@ document.addEventListener('click', e => {
   if (e.target.closest('#btnChooseDepcoStep1')) { $('modal').classList.add('hidden'); openDepcoLpnStep1Modal(); }
   if (e.target.closest('#btnChooseDepcoStep2')) { $('modal').classList.add('hidden'); $('fDepcoConsol').click(); }
   if (e.target.closest('#btnChooseTiendasDistFinal')) { $('modal').classList.add('hidden'); $('fTiendasDistFinal').click(); }
+  if (e.target.closest('#btnChooseDepcoFinalOc')) { promptDownloadFinalDepcoOc(); }
   if (e.target.closest('#btnChoosePtsAssign')) { $('modal').classList.add('hidden'); $('fPtsAssign').dataset.mode = ''; $('fPtsAssign').click(); }
   if (e.target.closest('#btnOpenLastBillingPreview')) { $('modal').classList.add('hidden'); viewBillingPreviewModal(S.lastBillingPreview); }
   if (e.target.closest('#btnChoosePrelim')) { $('modal').classList.add('hidden'); $('fOcPrelim').click(); }
@@ -5089,6 +5100,7 @@ async function processDepcoConsolidatedOc(file) {
     const allAdidasRows = await getAllBrandRows('Adidas');
 
     const parsedItems = [];
+    const rawToItem = new Map(); // fila original del archivo -> item interpretado (para guardar el lote consolidado completo)
     let importUnits = 0;
     let depcoUnits = 0;
     let tiendasUnits = 0;
@@ -5164,6 +5176,7 @@ async function processDepcoConsolidatedOc(file) {
       };
 
       parsedItems.push(item);
+      rawToItem.set(o, item);
       if (isNoImportar) {
         depcoUnits += qty;
       } else {
@@ -5426,6 +5439,46 @@ async function processDepcoConsolidatedOc(file) {
       });
     }
 
+    // Guardar el lote completo de la OC (LPN) - CONSOLIDADO (todas las columnas originales) para armar la OC Final DEPCO
+    {
+      const headerList = [];
+      const seenH = new Set();
+      for (const o of raw) {
+        for (const k of Object.keys(o)) {
+          if (!seenH.has(k)) { seenH.add(k); headerList.push(k); }
+        }
+      }
+      const cellVal = v => (v instanceof Date && !isNaN(v)) ? fdate(v) : (v == null ? '' : v);
+      const batchRows = [];
+      for (const o of raw) {
+        const it = rawToItem.get(o);
+        if (!it) continue;
+        batchRows.push({
+          cells: headerList.map(h => cellVal(o[h])),
+          meta: {
+            codNorm: it.codNorm,
+            talNorm: normTalla(it.tallaSap),
+            gridNorm: normTalla(it.itemSize),
+            instruccion: it.instruccion,
+            canalFinal: it.canalFinal,
+            refTiendaFinal: it.refTiendaFinal || '',
+            qty: Number(it.qty) || 0,
+            embarque: it.embarque
+          }
+        });
+      }
+      if (!Array.isArray(S.depcoConsolidatedBatches)) S.depcoConsolidatedBatches = [];
+      S.depcoConsolidatedBatches = S.depcoConsolidatedBatches.filter(b => b.embarque !== detectedEmb);
+      S.depcoConsolidatedBatches.unshift({
+        id: 'DCONS_' + Date.now(),
+        embarque: detectedEmb,
+        uploadedAt: new Date().toISOString(),
+        fileName: file ? file.name : '',
+        headers: headerList,
+        rows: batchRows
+      });
+    }
+
     if (changed.size) await dbPut([...changed]);
     if (added.length) await dbAdd(added);
     await saveMeta();
@@ -5458,6 +5511,222 @@ async function processDepcoConsolidatedOc(file) {
 }
 
 /* ============ NACIONALIZACIÓN PARCIAL DESDE INVENTARIO DEPCO (DEPCO → P24 + INGRESOS TIENDAS) ============ */
+/* ============ PASO 3 DEPCO: OC FINAL DEPCO (LPN + TIENDAS) ============
+   Une la OC (LPN) - CONSOLIDADO guardada en S.depcoConsolidatedBatches con la distribución final de Tiendas (P24):
+   - Solo líneas IMPORTAR (las NO IMPORTAR se quedan en DEPCO y se excluyen)
+   - Canales distintos de TIENDAS: fila original intacta (LPN, canal final y precios finales)
+   - CANAL FINAL = TIENDAS: se desglosa por tienda/centro según las líneas P24 del mismo embarque, código y talla */
+function getDepcoConsolidatedBatches() {
+  if (!Array.isArray(S.depcoConsolidatedBatches)) S.depcoConsolidatedBatches = [];
+  return S.depcoConsolidatedBatches;
+}
+
+async function buildFinalDepcoLpnRows(embarque) {
+  const batch = getDepcoConsolidatedBatches().find(b => b.embarque === embarque);
+  if (!batch) return null;
+  const H = batch.headers.slice();
+  const hIdx = aliases => { const ns = aliases.map(a => norm(a)); return H.findIndex(h => ns.includes(norm(h))); };
+
+  // Asegurar la columna "Referencia compra" (destino tienda) junto a CANAL FINAL y la columna de control al final
+  let refIdx = hIdx(['Referencia compra', 'REFERENCIA COMPRA', 'DESTINO TIENDA']);
+  let insertedRefAt = -1;
+  if (refIdx === -1) {
+    const cfIdx0 = hIdx(['CANAL FINAL', 'Canal Final']);
+    refIdx = cfIdx0 !== -1 ? cfIdx0 + 1 : H.length;
+    H.splice(refIdx, 0, 'Referencia compra');
+    insertedRefAt = refIdx;
+  }
+  H.push('ESTADO DISTRIBUCIÓN');
+  const estadoIdx = H.length - 1;
+  const qtyIdx = hIdx(['LPN Detail Size Value', 'Cantidad', 'QTY', 'Delivery quantity']);
+  const instrIdx = hIdx(['INSTRUCCIÓN', 'INSTRUCCION', 'Instrucción']);
+  const cfIdx = hIdx(['CANAL FINAL', 'Canal Final']);
+
+  const baseCells = row => {
+    const c = row.cells.slice();
+    if (insertedRefAt !== -1) c.splice(insertedRefAt, 0, '');
+    while (c.length < H.length) c.push('');
+    return c;
+  };
+
+  // Pool de líneas P24 de TIENDAS por embarque + código (primero las ya distribuidas con el archivo de Tiendas)
+  const allRows = await getAllBrandRows('Adidas');
+  const pool = new Map();
+  for (const r of allRows) {
+    if (st(r) !== 'p' || Number(r['Cantidad'] || 0) <= 0) continue;
+    if (normalizarCanal(r['Canal Final']) !== 'TIENDAS') continue;
+    const ref = String(r['Referencia compra'] || '').trim().toUpperCase();
+    const k = `${norm(r['EMBARQUE'])}|${norm(r['Código'])}`;
+    if (!pool.has(k)) pool.set(k, []);
+    pool.get(k).push({
+      tal: normTalla(r['Talla']), talM: normTalla(r['Talla marca']),
+      store: (ref && ref !== 'TIENDAS') ? ref : '',
+      distributed: Boolean(r._tiendaDistApplied),
+      rem: Number(r['Cantidad']) || 0
+    });
+  }
+  for (const list of pool.values()) list.sort((a, b) => (b.distributed ? 1 : 0) - (a.distributed ? 1 : 0));
+
+  const ESTADO_DIST = 'DISTRIBUIDO (archivo Tiendas)';
+  const ESTADO_REF = 'REFERENCIA ACTUAL (sin archivo Tiendas)';
+  const ESTADO_PEND = 'PENDIENTE DISTRIBUCIÓN TIENDAS';
+  const outRows = [];
+  const summary = { totalUnits: 0, lines: 0, byCanal: {}, byStore: {}, pendingUnits: 0, refOnlyUnits: 0, excludedDepcoUnits: 0, excludedDepcoLines: 0 };
+
+  for (const row of batch.rows) {
+    const mt = row.meta || {};
+    if (mt.instruccion !== 'IMPORTAR') {
+      summary.excludedDepcoUnits += Number(mt.qty) || 0;
+      summary.excludedDepcoLines++;
+      continue;
+    }
+    const qty = Number(mt.qty) || 0;
+    if (mt.canalFinal !== 'TIENDAS') {
+      const c = baseCells(row);
+      if (!String(c[refIdx] || '').trim()) c[refIdx] = mt.canalFinal || '';
+      c[estadoIdx] = 'CANAL DIRECTO (sin distribución)';
+      outRows.push(c);
+      summary.totalUnits += qty;
+      summary.byCanal[mt.canalFinal || 'SIN CANAL'] = (summary.byCanal[mt.canalFinal || 'SIN CANAL'] || 0) + qty;
+      continue;
+    }
+
+    // TIENDAS: desglosar por tienda según P24
+    const candidates = (pool.get(`${norm(mt.embarque)}|${mt.codNorm}`) || [])
+      .filter(p => p.rem > 0 && (p.tal === mt.talNorm || (mt.gridNorm && p.talM === mt.gridNorm) || (mt.gridNorm && p.tal === mt.gridNorm)));
+    let rem = qty;
+    const parts = new Map(); // store|estado -> qty
+    for (const p of candidates) {
+      if (rem <= 0) break;
+      const take = Math.min(p.rem, rem);
+      p.rem = Math.round((p.rem - take) * 10000) / 10000;
+      rem = Math.round((rem - take) * 10000) / 10000;
+      const store = p.store || mt.refTiendaFinal || '';
+      const estado = p.distributed ? ESTADO_DIST : (store ? ESTADO_REF : ESTADO_PEND);
+      const pk = `${store}|||${estado}`;
+      parts.set(pk, (parts.get(pk) || 0) + take);
+    }
+    if (rem > 0) {
+      const store = mt.refTiendaFinal || '';
+      const pk = `${store}|||${ESTADO_PEND}`;
+      parts.set(pk, (parts.get(pk) || 0) + rem);
+    }
+    for (const [pk, q] of parts.entries()) {
+      const [store, estado] = pk.split('|||');
+      const c = baseCells(row);
+      if (qtyIdx !== -1) c[qtyIdx] = q;
+      c[refIdx] = store;
+      if (instrIdx !== -1) c[instrIdx] = 'IMPORTAR';
+      if (cfIdx !== -1) c[cfIdx] = 'TIENDAS';
+      c[estadoIdx] = estado;
+      outRows.push(c);
+      summary.totalUnits += q;
+      summary.byCanal['TIENDAS'] = (summary.byCanal['TIENDAS'] || 0) + q;
+      if (estado === ESTADO_PEND) summary.pendingUnits += q;
+      else {
+        summary.byStore[store] = (summary.byStore[store] || 0) + q;
+        if (estado === ESTADO_REF) summary.refOnlyUnits += q;
+      }
+    }
+  }
+  summary.lines = outRows.length;
+  return { batch, headers: H, rows: outRows, summary };
+}
+
+async function exportFinalDepcoOc(embarque) {
+  const res = await buildFinalDepcoLpnRows(embarque);
+  if (!res || !res.rows.length) {
+    return modal('Sin líneas para la OC Final', `El embarque <b>${esc(embarque)}</b> no tiene líneas <b>IMPORTAR</b> en la OC (LPN) - CONSOLIDADO.`);
+  }
+  const { headers, rows, summary, batch } = res;
+  const resumen = [
+    [`OC FINAL DEPCO (LPN + TIENDAS) · ${embarque}`],
+    [`Archivo consolidado: ${batch.fileName || ''} · Generado: ${fmtDateTimeEs(new Date().toISOString())}`],
+    [],
+    ['Total unidades IMPORTAR', summary.totalUnits],
+    ['Líneas', summary.lines],
+    ['Unidades pendientes de distribución de Tiendas', summary.pendingUnits],
+    ['Excluido (NO IMPORTAR · queda en DEPCO)', summary.excludedDepcoUnits],
+    [],
+    ['CANAL FINAL', 'Unidades'],
+    ...Object.entries(summary.byCanal).sort((a, b) => b[1] - a[1]),
+    [],
+    ['TIENDA / CENTRO', 'Unidades'],
+    ...Object.entries(summary.byStore).sort((a, b) => b[1] - a[1])
+  ];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([headers, ...rows]), 'OC FINAL DEPCO');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), 'RESUMEN');
+  const safeEmb = String(embarque || 'EMBARQUE').replace(/[\\/:*?"<>|]/g, '-').trim();
+  writeModernExcelFile(wb, `OC_FINAL_DEPCO_${safeEmb}.xlsx`);
+  return res;
+}
+
+// Ventana de descarga: selector de embarque (si hay más de uno) + resumen antes de descargar
+async function promptDownloadFinalDepcoOc(preselectEmb = '') {
+  const batches = getDepcoConsolidatedBatches();
+  if (!batches.length) {
+    return modal('Sin OC (LPN) - CONSOLIDADO procesada',
+      'Primero procesa la <b>OC (LPN) - CONSOLIDADO</b> devuelta por Producto (<b>Paso 2 · DEPCO</b>). Después carga la <b>Distribución Final de Tiendas</b> y vuelve aquí para descargar la OC Final.');
+  }
+  const embs = batches.map(b => b.embarque);
+  const initial = embs.includes(preselectEmb) ? preselectEmb : embs[0];
+  const m = $('modal');
+  m.innerHTML = `<div class="bg-white rounded-lg shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6">
+    <div class="flex items-center gap-2 mb-1">
+      <span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-bold uppercase">Paso 3 · DEPCO · Resultado final</span>
+      <h3 class="text-lg font-semibold text-slate-900">Descargar OC Final DEPCO (LPN + Tiendas)</h3>
+    </div>
+    <p class="text-xs text-slate-500 mb-3">Une la OC (LPN) - CONSOLIDADO de Producto con la distribución final de Tiendas. Solo incluye líneas <b>IMPORTAR</b>; las <b>NO IMPORTAR</b> quedan en DEPCO.</p>
+    ${embs.length > 1 ? `
+    <label class="block text-xs font-semibold text-slate-700 mb-1">Embarque DEPCO</label>
+    <select id="dfEmb" class="border rounded px-2.5 py-1.5 text-sm w-full bg-white font-semibold mb-3">
+      ${batches.map(b => `<option value="${esc(b.embarque)}" ${b.embarque === initial ? 'selected' : ''}>${esc(b.embarque)} · ${esc(fmtDateTimeEs(b.uploadedAt))} · ${esc(b.fileName || '')}</option>`).join('')}
+    </select>` : `<div class="mb-3 text-sm">Embarque: <b>${esc(initial)}</b></div>`}
+    <div id="dfSummary" class="text-xs text-slate-500">Calculando…</div>
+    <div class="flex justify-end gap-2 mt-5 pt-3 border-t">
+      <button type="button" id="dfCancel" class="btn">Cerrar</button>
+      <button type="button" id="dfDownload" class="btn !bg-emerald-700 !text-white !border-emerald-700" disabled>Descargar OC_FINAL_DEPCO</button>
+    </div>
+  </div>`;
+  m.classList.remove('hidden');
+  m.onclick = null;
+  const currentEmb = () => ($('dfEmb') ? $('dfEmb').value : initial);
+  const drawSummary = async () => {
+    const emb = currentEmb();
+    $('dfDownload').disabled = true;
+    $('dfSummary').textContent = 'Calculando…';
+    const res = await buildFinalDepcoLpnRows(emb);
+    if (emb !== currentEmb()) return;
+    if (!res || !res.rows.length) {
+      $('dfSummary').innerHTML = `<div class="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900">El embarque <b>${esc(emb)}</b> no tiene líneas IMPORTAR.</div>`;
+      return;
+    }
+    const s = res.summary;
+    const badges = obj => Object.entries(obj).sort((a, b) => b[1] - a[1]).map(([k, u]) => `<span class="inline-block bg-white border px-2 py-0.5 rounded text-[11px] font-semibold mr-1 mb-1">${esc(k || 'SIN TIENDA')}: ${fn(u)}</span>`).join('') || '<span class="text-slate-400">—</span>';
+    $('dfSummary').innerHTML = `<div class="space-y-2 text-slate-700">
+      <div class="grid grid-cols-3 gap-2">
+        <div class="p-2.5 rounded-lg border bg-emerald-50 border-emerald-200"><div class="text-[10px] uppercase font-bold text-emerald-800">Unidades IMPORTAR</div><div class="text-lg font-bold">${fn(s.totalUnits)}</div></div>
+        <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Líneas en la OC</div><div class="text-lg font-bold">${fn(s.lines)}</div></div>
+        <div class="p-2.5 rounded-lg border bg-indigo-50 border-indigo-200"><div class="text-[10px] uppercase font-bold text-indigo-800">Excluido (queda en DEPCO)</div><div class="text-lg font-bold">${fn(s.excludedDepcoUnits)}</div></div>
+      </div>
+      <div class="p-2.5 rounded-lg bg-slate-50 border"><div class="font-bold mb-1">Por canal final</div>${badges(s.byCanal)}</div>
+      <div class="p-2.5 rounded-lg bg-slate-50 border"><div class="font-bold mb-1">TIENDAS por tienda / centro</div>${badges(s.byStore)}</div>
+      ${s.pendingUnits > 0 ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900">⚠️ <b>${fn(s.pendingUnits)} unidades de TIENDAS</b> aún no tienen tienda asignada (columna <i>ESTADO DISTRIBUCIÓN = PENDIENTE</i>). Carga la <b>Distribución Final de Tiendas</b> para completarlas, o descarga así y complétalas a mano.</div>` : ''}
+      ${s.refOnlyUnits > 0 ? `<div class="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-900">ℹ️ <b>${fn(s.refOnlyUnits)} unidades</b> usan la tienda que ya tenía la línea (sin archivo de distribución de Tiendas).</div>` : ''}
+    </div>`;
+    $('dfDownload').disabled = false;
+  };
+  if ($('dfEmb')) $('dfEmb').onchange = drawSummary;
+  $('dfCancel').onclick = () => m.classList.add('hidden');
+  $('dfDownload').onclick = async () => {
+    await exportFinalDepcoOc(currentEmb());
+    const btn = $('dfDownload');
+    if (btn) btn.textContent = '✓ Descargado · Descargar de nuevo';
+  };
+  await drawSummary();
+}
+
 async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
   const hist = S.depcoLpnHistory || [];
   const targets = [];
@@ -7210,6 +7479,7 @@ async function buildFullJsonBackupObject() {
     tiendasConsolHistory: S.tiendasConsolHistory || [],
     templateHistory: S.templateHistory || {},
     productAlerts: S.productAlerts || [],
+    depcoConsolidatedBatches: S.depcoConsolidatedBatches || [],
     seasonsData
   };
 }
@@ -7294,6 +7564,7 @@ async function importJsonBackup(file) {
       if (Array.isArray(data.tiendasConsolHistory)) S.tiendasConsolHistory = data.tiendasConsolHistory;
       if (data.templateHistory && typeof data.templateHistory === 'object') S.templateHistory = data.templateHistory;
       if (Array.isArray(data.productAlerts)) S.productAlerts = data.productAlerts;
+      if (Array.isArray(data.depcoConsolidatedBatches)) S.depcoConsolidatedBatches = data.depcoConsolidatedBatches;
 
       for (const [key, entry] of Object.entries(data.seasonsData)) {
         const b = entry.brand || key.split('|')[0];
@@ -7485,6 +7756,11 @@ async function promptExcelExport() {
          <div class="font-semibold text-indigo-950 flex items-center gap-2"><i data-lucide="ship" class="w-4 h-4 text-indigo-700"></i> 3. OC por Embarque para Producto (P24 · Consolidar Temporadas)</div>
          <div class="text-xs text-slate-600 mt-1">Exporta lo descontado en <b>P24</b> por embarque (ej. <code>PANAMA 74</code>) uniendo automáticamente varias temporadas (ej. <b>FW26 + SS27</b>) para enviar a Producto.</div>
        </button>
+       ${String(S.brand).toUpperCase().includes('ADI') ? `
+       <button id="btnExpDepcoFinal" class="w-full text-left p-3.5 border-2 border-emerald-200 bg-emerald-50/40 rounded-lg hover:border-emerald-700 hover:bg-emerald-50 transition">
+         <div class="font-semibold text-emerald-950 flex items-center gap-2"><i data-lucide="file-down" class="w-4 h-4 text-emerald-700"></i> 4. OC Final DEPCO (LPN + Tiendas)${getDepcoConsolidatedBatches().length ? ` · ${fn(getDepcoConsolidatedBatches().length)} embarque(s)` : ''}</div>
+         <div class="text-xs text-slate-600 mt-1">OC (LPN) - CONSOLIDADO de Producto + distribución final de Tiendas: solo <b>IMPORTAR</b>, con <b>TIENDAS</b> desglosado por tienda/centro (<code>OC_FINAL_DEPCO_[EMBARQUE].xlsx</code>).</div>
+       </button>` : ''}
      </div>`,
     [['Cancelar', 'c']]
   );
@@ -7508,6 +7784,9 @@ document.addEventListener('click', async e => {
   if (bOcShip) {
     $('modal').classList.add('hidden');
     await openShipmentOcExportModal();
+  }
+  if (e.target.closest('#btnExpDepcoFinal')) {
+    await promptDownloadFinalDepcoOc();
   }
 });
 
@@ -10290,6 +10569,9 @@ function vDepco() {
         <button type="button" onclick="$('fDepcoConsol').click()" class="btn btn-p !text-xs">
           <i data-lucide="file-check-2" class="w-4 h-4"></i> 2. Cargar OC (LPN) - CONSOLIDADO
         </button>
+        <button type="button" id="btnDepcoFinalOcTab" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 !text-xs" title="Une la OC (LPN) - CONSOLIDADO con la distribución final de Tiendas (solo IMPORTAR)">
+          <i data-lucide="file-down" class="w-4 h-4"></i> 3. Descargar OC Final DEPCO (LPN + Tiendas)${getDepcoConsolidatedBatches().length ? ` <span class="ml-1 px-1.5 rounded-full bg-white/20 text-[10px] font-bold">${fn(getDepcoConsolidatedBatches().length)}</span>` : ''}
+        </button>
       </div>
     </div>
 
@@ -10352,6 +10634,9 @@ function vDepco() {
       <div id="dpTableWrap"></div>
     `}
   `;
+
+  // OC Final DEPCO: preselecciona el embarque filtrado en la tabla (si hay uno elegido)
+  if ($('btnDepcoFinalOcTab')) $('btnDepcoFinalOcTab').onclick = () => promptDownloadFinalDepcoOc(dt.embarque || '');
 
   view.querySelectorAll('[data-dl-tconsol]').forEach(btn => {
     btn.onclick = () => {
@@ -12218,6 +12503,8 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     if (savedTplHist && typeof savedTplHist === 'object') S.templateHistory = savedTplHist;
     const savedProdAlerts = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('productAlerts'));
     if (Array.isArray(savedProdAlerts)) S.productAlerts = savedProdAlerts;
+    const savedDepcoConsol = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('depcoConsolidatedBatches'));
+    if (Array.isArray(savedDepcoConsol)) S.depcoConsolidatedBatches = savedDepcoConsol;
     const act =await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('active'));
     if (act && act.brand && act.season) {
       S.brand = act.brand;
