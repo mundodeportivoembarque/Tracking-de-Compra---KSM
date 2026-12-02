@@ -11595,46 +11595,74 @@ function parseYearMonth(dateStr) {
   return null;
 }
 
-function getRowIngresoDate(r) {
-  // Prioridad absoluta: Fecha de ingreso embarque (colocada en la OC), luego Fecha de factura, luego Fecha de entrega
-  return r['Fecha de ingreso embarque'] || r['Fecha de factura'] || r['Fecha de entrega'] || '';
-}
+/* ---------- INGRESOS POR MES (resumen operativo) ----------
+   Cada línea va al mes de UNA fecha real según su etapa (sin respaldos silenciosos):
+   - Base "Ingreso":
+       Nac. en Canal Final / TRANS / DEPSI → fecha de ingreso al CD (OC final / Calendario)
+       DEPCO → fecha de arribo a DEPCO (Calendario) o de ingreso registrada (no está nacionalizado)
+       P24 En tránsito → fecha ESTIMADA de arribo al CD (Calendario)
+       P30 Forwarder → sin fecha de ingreso (no tiene embarque)
+   - Base "Facturación": todo lo facturado por su fecha de factura.
+   - 10A (pendiente por facturar) no tiene fecha de ingreso ni de factura: se muestra aparte, nunca en un mes.
+     (Antes se ubicaba con "Fecha de entrega", que la plantilla sobrescribe con su FECHA DE ENTREGA). */
+const CORP_STAGE_COLS = [
+  { key: 'NACIONALIZADO', label: 'Nac. en Canal Final', reg: 'CONSUMO', cls: 'text-emerald-800' },
+  { key: 'TRANS', label: 'TRANS', reg: 'CONSUMO', cls: 'text-orange-700' },
+  { key: 'DEPSI', label: 'DEPSI', reg: 'CONSUMO', cls: 'text-violet-700' },
+  { key: 'DEPCO', label: 'DEPCO', reg: 'DEPCO', cls: 'text-indigo-800' },
+  { key: 'TRANSITO', label: 'P24 En tránsito (est.)', reg: 'CONSUMO', cls: 'text-sky-700' },
+  { key: 'FORWARDER', label: 'P30 Forwarder', reg: 'CONSUMO', cls: 'text-amber-700' }
+];
+const CORP_ETAPA_FILTERS = [
+  { key: '', label: 'Todas las etapas facturadas' },
+  { key: 'ingresado', label: 'Ingresado al CD (Canal Final + TRANS + DEPSI)', subs: ['NACIONALIZADO', 'TRANS', 'DEPSI'] },
+  { key: 'bodegas', label: 'Bodegas temporales (TRANS + DEPSI)', subs: ['TRANS', 'DEPSI'] },
+  { key: 'sin_ingresar', label: 'Facturado sin ingresar (P30 + P24 + DEPCO)', subs: ['FORWARDER', 'TRANSITO', 'DEPCO'] },
+  ...CORP_STAGE_COLS.map(c => ({ key: c.key, label: (SUBETAPAS[c.key] || {}).label || c.label, subs: [c.key] }))
+];
 
-function getRowPendienteDate(r) {
-  // Para el saldo pendiente 10A, proyectar según Fecha de ingreso embarque (si tuviera) o Fecha de entrega / venta
-  return r['Fecha de ingreso embarque'] || r['Fecha de entrega'] || r['Fecha de venta'] || '';
+function corpRowDate(r, sub, base, brand) {
+  if (base === 'factura') return { date: traceDay(r['Fecha de factura']), est: false, origen: 'Fecha de factura' };
+  const emb = String(r['EMBARQUE'] || '').trim();
+  const ss = emb && !isForwarderEmb(emb) ? getShipmentStatus(brand, emb) : null;
+  if (sub === 'NACIONALIZADO' || sub === 'TRANS' || sub === 'DEPSI') {
+    const d = traceDay(r['Fecha de ingreso embarque']);
+    if (d) return { date: d, est: false, origen: 'Fecha de ingreso embarque' };
+    return { date: ss ? traceDay(ss.fechaArribo) : '', est: false, origen: 'Calendario (arribo CD)' };
+  }
+  if (sub === 'DEPCO') {
+    const d = ss ? traceDay(ss.fechaArriboDepco) : '';
+    if (d) return { date: d, est: false, origen: 'Calendario (arribo DEPCO)' };
+    return { date: traceDay(r['Fecha de ingreso embarque']), est: false, origen: 'Fecha de ingreso embarque' };
+  }
+  if (sub === 'TRANSITO') return { date: ss ? traceDay(ss.fechaEstimadaCD) : '', est: true, origen: 'Calendario (fecha estimada CD)' };
+  return { date: '', est: false, origen: '' };
 }
 
 let lastCorpExportData = null;
 
 function exportCorpExcel() {
   if (!lastCorpExportData) return modal('Sin datos', 'No hay información mensual para exportar.');
-  const { brand, scopeLabel, year, rowsSummary, shipmentsDetail } = lastCorpExportData;
+  const { brand, scopeLabel, year, baseLabel, filtersLabel, cols, rowsSummary, lines } = lastCorpExportData;
   const aoaSummary = [
-    [`RESUMEN CORPORATIVO DE INGRESOS POR MES · ${brand.toUpperCase()} (${scopeLabel}) · AÑO ${year}`],
+    [`INGRESOS POR MES · ${brand.toUpperCase()} (${scopeLabel}) · AÑO ${year} · Base: ${baseLabel}`],
+    [`Filtros: ${filtersLabel}`],
     [],
-    ['Mes', 'Embarques del Mes', 'Unidades Ingresadas (P24)', 'FOB Ingresado ($)', 'Unidades Faltantes (10A)', 'FOB Faltante ($)', 'Total Proyectado Mes (Unid.)', '% Cumplimiento Mes'],
+    ['Mes', 'Embarques', ...cols.flatMap(c => [`${c.label} (Unid.)`, `${c.label} ($)`]), 'Total (Unid.)', 'Total ($)'],
     ...rowsSummary.map(m => [
-      m.label,
-      m.shipmentsList.join(', ') || 'Sin embarques',
-      m.p24Units,
-      Math.round(m.p24Fob * 100) / 100,
-      m.o10aUnits,
-      Math.round(m.o10aFob * 100) / 100,
-      m.p24Units + m.o10aUnits,
-      m.pctStr
+      m.label, m.embArr.map(e => `${e.emb} (${e.units})`).join(', '),
+      ...cols.flatMap(c => [m.bySub[c.key].u, Math.round(m.bySub[c.key].f * 100) / 100]),
+      m.totU, Math.round(m.totF * 100) / 100
     ])
   ];
-  const aoaEmbs = [
-    ['Mes', 'Embarque', 'Temporada', 'Fecha Ingreso Embarque', 'Facturas', 'Líneas', 'Unidades', 'Valor FOB Neto ($)'],
-    ...shipmentsDetail.map(e => [
-      e.monthLabel, e.emb, e.season, e.fechaIngreso || '', e.facturas.join(', '), e.lines, e.units, Math.round(e.fob * 100) / 100
-    ])
+  const aoaLines = [
+    ['Mes', 'Fecha', 'Estimada', 'Origen de la fecha', 'Temporada', 'Código', 'Descripción', 'Talla', 'Etapa', 'Régimen', 'Embarque', 'Factura', 'Fecha factura', 'Canal Inicial', 'Canal Final', 'Detalle compra', 'Unidades', 'FOB ($)'],
+    ...lines.map(l => [l.monthLabel, l.date ? traceFmt(l.date) : '', l.est ? 'SÍ' : '', l.origen, l.season, l.cod, l.desc, l.talla, l.subLabel, l.regimen, l.emb, l.factura, l.fechaFactura ? traceFmt(l.fechaFactura) : '', l.canalIni, l.canalFin, l.det, l.qty, Math.round(l.fob * 100) / 100])
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaSummary), 'Resumen_Mensual');
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaEmbs), 'Detalle_Embarques');
-  writeModernExcelFile(wb, `RESUMEN_INGRESOS_MENSUAL_${brand}_${year}.xlsx`);
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaLines), 'Detalle_Lineas');
+  writeModernExcelFile(wb, `INGRESOS_POR_MES_${brand}_${year}.xlsx`);
 }
 
 const DEFAULT_CALENDAR_URL = 'https://mundodeportivoembarque.github.io/Calendario-Embarques-V2/';
@@ -11691,323 +11719,254 @@ async function promptConfigureCalendarUrl() {
 
 async function vCorp() {
   const view = $('view');
-  view.innerHTML = `<div class="p-8 text-center text-sm text-slate-500">Calculando consolidado mensual corporativo…</div>`;
+  const C = S.corp || (S.corp = { year: '', scope: 'season', expandedMonth: null });
+  if (!C.base) C.base = 'ingreso';
+  ['month', 'etapa', 'regimen', 'canal', 'grupo', 'detalle', 'q'].forEach(k => { if (C[k] === undefined) C[k] = ''; });
+  view.innerHTML = `<div class="p-8 text-center text-sm text-slate-500">Calculando ingresos por mes…</div>`;
   await tick();
 
-  const sourceRows = S.corp.scope === 'brand'
-    ? await getAllBrandRows(S.brand)
-    : S.rows;
+  const brand = S.brand;
+  const sourceRows = C.scope === 'brand' ? await getAllBrandRows(brand) : S.rows;
+  const etapaDef = CORP_ETAPA_FILTERS.find(e => e.key === C.etapa) || CORP_ETAPA_FILTERS[0];
+  if (!CORP_ETAPA_FILTERS.some(e => e.key === C.etapa)) C.etapa = '';
+  const q = String(C.q || '').trim().toUpperCase();
 
-  // Detectar años disponibles en los registros
-  const yearsSet = new Set();
+  // 1) Clasificar cada línea (etapa, régimen, fecha) y aplicar filtros que no dependen de la fecha
+  const canalesSet = new Set(), gruposSet = new Set();
+  const classified = [];
+  let pend10U = 0, pend10F = 0, dropU = 0;
   for (const r of sourceRows) {
-    const k = st(r);
-    const ym = k === 'p' ? parseYearMonth(getRowIngresoDate(r)) : parseYearMonth(getRowPendienteDate(r));
-    if (ym) yearsSet.add(ym.year);
+    const qty = Number(r['Cantidad'] || 0);
+    if (qty <= 0) continue;
+    const sub = getRowSubEtapa(r, brand);
+    const fob = Number(r['Valor Neto'] || calcValorNeto(r)) || 0;
+    const canalFin = normalizarCanal(r['Canal Final']) || '';
+    const grupo = String(r['Grupo'] || '').trim();
+    const det = String(r['Detalle compra'] || 'COMPRA CANAL').toUpperCase() === 'COMPRA EXTRA' ? 'COMPRA EXTRA' : 'COMPRA CANAL';
+    if (canalFin) canalesSet.add(canalFin);
+    if (grupo) gruposSet.add(grupo);
+    if (C.grupo && grupo !== C.grupo) continue;
+    if (C.detalle && det !== C.detalle) continue;
+    if (q) {
+      const hay = [r['Código'], r['Descripción'], r['EMBARQUE'], r['Factura']].map(x => String(x || '').toUpperCase()).join(' ');
+      if (!hay.includes(q)) continue;
+    }
+    if (sub === 'PENDIENTE') { if (!C.canal) { pend10U += qty; pend10F += fob; } continue; }
+    if (sub === 'DROP') { dropU += qty; continue; }
+    if (C.canal && canalFin !== C.canal) continue;
+    const col = CORP_STAGE_COLS.find(c => c.key === sub);
+    if (!col) continue;
+    if (etapaDef.subs && !etapaDef.subs.includes(sub)) continue;
+    if (C.regimen && col.reg !== C.regimen) continue;
+    const dt = corpRowDate(r, sub, C.base, brand);
+    classified.push({
+      r, sub, qty, fob, col, ...dt,
+      season: traceSeasonOf(r), cod: r_cod(r), desc: String(r['Descripción'] || '').trim(), talla: String(r['Talla'] || '').trim(),
+      subLabel: (SUBETAPAS[sub] || {}).short || sub, regimen: col.reg === 'DEPCO' ? 'DEPCO (en depósito)' : 'CONSUMO',
+      emb: String(r['EMBARQUE'] || '').trim() || (sub === 'FORWARDER' ? 'FORWARDER' : 'SIN EMBARQUE'),
+      factura: String(r['Factura'] || '').trim(), fechaFactura: traceDay(r['Fecha de factura']),
+      canalIni: String(r['Canal Inicial'] || '').trim(), canalFin, det
+    });
   }
+
+  // 2) Años disponibles y filtro de año / mes
+  const yearsSet = new Set(classified.filter(l => l.date).map(l => l.date.slice(0, 4)));
   const currentYearStr = String(new Date().getFullYear());
   if (!yearsSet.size) yearsSet.add(currentYearStr);
   const availableYears = [...yearsSet].sort();
-  if (!S.corp.year || !availableYears.includes(S.corp.year)) {
-    S.corp.year = availableYears.includes(currentYearStr) ? currentYearStr : availableYears[availableYears.length - 1];
-  }
-  const selYear = S.corp.year;
+  if (!C.year || !availableYears.includes(C.year)) C.year = availableYears.includes(currentYearStr) ? currentYearStr : availableYears[availableYears.length - 1];
+  const selYear = C.year;
+  const selMonth = Number(C.month) || 0;
 
-  // Estructura de 12 meses + índice 0 para "Sin fecha de ingreso / entrega asignada"
-  const monthsData = Array.from({ length: 13 }, (_, idx) => ({
-    idx,
-    label: idx === 0 ? 'Sin fecha asignada' : MESES_ES[idx - 1],
-    p24Units: 0,
-    p24Fob: 0,
-    o10aUnits: 0,
-    o10aFob: 0,
-    dropUnits: 0,
-    shipments: new Map() // key: embName -> { emb, season, fechaIngreso, facturas: Set, lines, units, fob }
+  const months = Array.from({ length: 13 }, (_, idx) => ({
+    idx, label: idx === 0 ? 'Sin fecha' : MESES_ES[idx - 1],
+    bySub: Object.fromEntries(CORP_STAGE_COLS.map(c => [c.key, { u: 0, f: 0 }])), totU: 0, totF: 0, shipments: new Map(), lines: []
   }));
-
-  let totalYearBoughtUnits = 0, totalYearBoughtFob = 0;
-  let totalYearP24Units = 0, totalYearP24Fob = 0;
-  let totalYear10AUnits = 0, totalYear10AFob = 0;
-  let totalYearDropUnits = 0, totalYearDropFob = 0;
-  let p24WithoutIngresoDate = 0;
-
-  for (const r of sourceRows) {
-    const k = st(r);
-    const qty = Number(r['Cantidad'] || 0);
-    const fob = Number(r['Valor Neto'] || calcValorNeto(r));
-
-    if (k === 'p') {
-      const ym = parseYearMonth(getRowIngresoDate(r));
-      if (ym && ym.year !== selYear) continue;
-      if (!r['Fecha de ingreso embarque']) p24WithoutIngresoDate += qty;
-
-      const mIdx = ym ? ym.month : 0;
-      const bucket = monthsData[mIdx];
-      bucket.p24Units += qty;
-      bucket.p24Fob += fob;
-      totalYearP24Units += qty;
-      totalYearP24Fob += fob;
-      totalYearBoughtUnits += qty;
-      totalYearBoughtFob += fob;
-
-      const embName = String(r['EMBARQUE'] || '').trim() || 'SIN NOMBRE EMBARQUE';
-      if (!bucket.shipments.has(embName)) {
-        bucket.shipments.set(embName, {
-          emb: embName,
-          season: r.season || r['Temporada'] || S.season,
-          fechaIngreso: r['Fecha de ingreso embarque'] || '',
-          facturas: new Set(),
-          lines: 0,
-          units: 0,
-          fob: 0
-        });
-      }
-      const sh = bucket.shipments.get(embName);
-      sh.lines++;
-      sh.units += qty;
-      sh.fob += fob;
-      if (r['Factura']) sh.facturas.add(String(r['Factura']).trim());
-      if (!sh.fechaIngreso && r['Fecha de ingreso embarque']) sh.fechaIngreso = r['Fecha de ingreso embarque'];
-    } else if (k === 'o') {
-      const ym = parseYearMonth(getRowPendienteDate(r));
-      if (ym && ym.year !== selYear) continue;
-
-      const mIdx = ym ? ym.month : 0;
-      const bucket = monthsData[mIdx];
-      bucket.o10aUnits += qty;
-      bucket.o10aFob += fob;
-      totalYear10AUnits += qty;
-      totalYear10AFob += fob;
-      totalYearBoughtUnits += qty;
-      totalYearBoughtFob += fob;
-    } else if (k === 'd') {
-      const ym = parseYearMonth(getRowPendienteDate(r));
-      if (ym && ym.year !== selYear) continue;
-      const mIdx = ym ? ym.month : 0;
-      monthsData[mIdx].dropUnits += qty;
-      totalYearDropUnits += qty;
-      totalYearDropFob += fob;
-      totalYearBoughtUnits += qty;
-      totalYearBoughtFob += fob;
+  const inScope = [];
+  for (const l of classified) {
+    let mIdx = 0;
+    if (l.date) {
+      if (l.date.slice(0, 4) !== selYear) continue;
+      mIdx = Number(l.date.slice(5, 7));
     }
+    if (selMonth && mIdx !== selMonth) continue;
+    const m = months[mIdx];
+    l.monthLabel = mIdx ? `${m.label} ${selYear}` : 'Sin fecha';
+    m.bySub[l.sub].u += l.qty; m.bySub[l.sub].f += l.fob; m.totU += l.qty; m.totF += l.fob;
+    if (!m.shipments.has(l.emb)) m.shipments.set(l.emb, { emb: l.emb, seasons: new Set(), facturas: new Set(), fechas: new Set(), subs: new Map(), est: false, units: 0, fob: 0 });
+    const sh = m.shipments.get(l.emb);
+    sh.units += l.qty; sh.fob += l.fob; sh.seasons.add(l.season);
+    if (l.factura) sh.facturas.add(l.factura);
+    if (l.date) sh.fechas.add(l.date);
+    if (l.est) sh.est = true;
+    sh.subs.set(l.subLabel, (sh.subs.get(l.subLabel) || 0) + l.qty);
+    m.lines.push(l);
+    inScope.push(l);
   }
+  const rowsSummary = [...months.slice(1), months[0]]
+    .filter(m => (selMonth ? m.idx === selMonth || (m.idx === 0 && m.totU > 0) : m.idx !== 0 || m.totU > 0))
+    .map(m => ({ ...m, embArr: [...m.shipments.values()].sort((a, b) => b.units - a.units) }));
+  const cols = CORP_STAGE_COLS.filter(c => (!etapaDef.subs || etapaDef.subs.includes(c.key)) && (!C.regimen || c.reg === C.regimen) && (C.base === 'factura' || c.key !== 'FORWARDER' || rowsSummary.some(m => m.bySub[c.key].u)));
+  const tot = Object.fromEntries(CORP_STAGE_COLS.map(c => [c.key, { u: 0, f: 0 }]));
+  rowsSummary.forEach(m => CORP_STAGE_COLS.forEach(c => { tot[c.key].u += m.bySub[c.key].u; tot[c.key].f += m.bySub[c.key].f; }));
+  const totU = rowsSummary.reduce((a, m) => a + m.totU, 0), totF = rowsSummary.reduce((a, m) => a + m.totF, 0);
+  const sumKeys = (keys, f) => keys.reduce((a, k) => a + tot[k][f], 0);
+  const ingU = sumKeys(['NACIONALIZADO', 'TRANS', 'DEPSI'], 'u'), ingF = sumKeys(['NACIONALIZADO', 'TRANS', 'DEPSI'], 'f');
+  const noDate = months[0];
+  const noDateReasons = new Map();
+  for (const l of noDate.lines) noDateReasons.set(l.subLabel, (noDateReasons.get(l.subLabel) || 0) + l.qty);
 
-  const orderedBuckets = [
-    ...monthsData.slice(1),
-    ...(monthsData[0].p24Units > 0 || monthsData[0].o10aUnits > 0 ? [monthsData[0]] : [])
-  ];
+  const scopeLabel = C.scope === 'brand' ? `Todas las temporadas de ${brand}` : `${brand} ${S.season}`;
+  const baseLabel = C.base === 'factura' ? 'Fecha de factura' : 'Fecha de ingreso';
+  const filtersLabel = [
+    selMonth ? MESES_ES[selMonth - 1] : 'Todos los meses', etapaDef.label,
+    C.regimen ? (C.regimen === 'DEPCO' ? 'Solo DEPCO' : 'Solo consumo') : 'Consumo + DEPCO',
+    C.canal ? `Canal final: ${C.canal}` : '', C.grupo ? `Grupo: ${C.grupo}` : '', C.detalle || '', q ? `Búsqueda: ${q}` : ''
+  ].filter(Boolean).join(' · ');
+  lastCorpExportData = { brand, scopeLabel, year: selYear, baseLabel, filtersLabel, cols, rowsSummary, lines: inScope };
 
-  const rowsSummary = orderedBuckets.map(b => {
-    const embArr = [...b.shipments.values()].sort((a, z) => z.units - a.units);
-    const denom = b.p24Units + b.o10aUnits;
-    const pct = denom > 0 ? (b.p24Units / denom) * 100 : 0;
-    return {
-      ...b,
-      embArr,
-      shipmentsList: embArr.map(x => `${x.emb} (${fn(x.units)})`),
-      pct,
-      pctStr: denom > 0 ? pct.toFixed(1) + '%' : '-'
-    };
-  });
-
-  const shipmentsDetail = [];
-  rowsSummary.forEach(m => {
-    m.embArr.forEach(e => {
-      shipmentsDetail.push({
-        monthLabel: m.label,
-        emb: e.emb,
-        season: e.season,
-        fechaIngreso: e.fechaIngreso,
-        facturas: [...e.facturas],
-        lines: e.lines,
-        units: e.units,
-        fob: e.fob
-      });
-    });
-  });
-
-  const scopeLabel = S.corp.scope === 'brand'
-    ? `Todas las temporadas de ${S.brand}`
-    : `${S.brand} ${S.season}`;
-
-  lastCorpExportData = {
-    brand: S.brand,
-    scopeLabel,
-    year: selYear,
-    rowsSummary,
-    shipmentsDetail
-  };
-
-  const execPct = (totalYearP24Units + totalYear10AUnits) > 0
-    ? ((totalYearP24Units / (totalYearP24Units + totalYear10AUnits)) * 100).toFixed(1)
-    : '0.0';
-
-  const fallbackWarning = p24WithoutIngresoDate > 0
-    ? `<div class="mb-4 p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs flex items-center gap-2">
-         <i data-lucide="info" class="w-4 h-4 text-sky-700 shrink-0"></i>
-         <span>Hay <b>${fn(p24WithoutIngresoDate)} unidades</b> en P24 de OCs anteriores que aún no tienen la columna <b>"Fecha de ingreso embarque"</b>; el sistema las ubicó usando su <b>Fecha de factura / entrega</b> como respaldo.</span>
-       </div>`
-    : '';
+  const hasFilters = Boolean(C.month || C.etapa || C.regimen || C.canal || C.grupo || C.detalle || C.q);
+  const cell = (v, cls = '') => v.u ? `<div class="num font-bold ${cls}">${fn(v.u)}</div><div class="num text-[10px] text-slate-500">${fmoney(v.f)}</div>` : '<span class="text-slate-300">—</span>';
+  const sel = 'border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm bg-white text-slate-800 font-semibold focus:border-slate-900 focus:outline-none';
 
   view.innerHTML = `
-    <div class="flex flex-wrap items-center justify-between gap-3 mb-4 bg-white p-4 rounded-lg border">
-      <div>
-        <h2 class="text-base font-bold text-slate-900">Resumen Corporativo de Ingresos por Mes · ${esc(scopeLabel)}</h2>
-        <p class="text-xs text-slate-500">Agrupado por <b>Fecha de ingreso embarque</b> (ingresos P24) y proyección de saldo pendiente por ingresar (10A).</p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="inline-flex rounded-md border bg-slate-100 p-0.5 text-xs font-medium">
-          <button type="button" id="btnCorpScopeSeason" class="px-3 py-1.5 rounded ${S.corp.scope === 'season' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600 hover:text-slate-900'}">Solo ${esc(S.season)}</button>
-          <button type="button" id="btnCorpScopeBrand" class="px-3 py-1.5 rounded ${S.corp.scope === 'brand' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600 hover:text-slate-900'}">Consolidado ${esc(S.brand)}</button>
+    <div class="bg-white p-4 rounded-lg border mb-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-base font-bold text-slate-900">Ingresos por Mes · ${esc(scopeLabel)}</h2>
+          <p class="text-xs text-slate-500">${C.base === 'factura'
+            ? 'Cada línea facturada va al mes de su <b>fecha de factura</b>.'
+            : 'Cada línea va al mes en que <b>ingresó</b>: al CD (Canal Final / TRANS / DEPSI), a <b>DEPCO</b> (en depósito, aún no nacionalizado) o su arribo <b>estimado</b> si sigue en tránsito.'}
+            El 10A no tiene fecha de ingreso ni de factura: se muestra aparte.</p>
         </div>
-        <select id="selCorpYear" class="border rounded-md px-3 py-1.5 text-sm font-semibold bg-white text-slate-800">
-          ${availableYears.map(y => `<option value="${y}" ${y === selYear ? 'selected' : ''}>Año ${y}</option>`).join('')}
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="inline-flex rounded-md border bg-slate-100 p-0.5 text-xs font-medium">
+            <button type="button" id="btnCorpScopeSeason" class="px-3 py-1.5 rounded ${C.scope !== 'brand' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Solo ${esc(S.season)}</button>
+            <button type="button" id="btnCorpScopeBrand" class="px-3 py-1.5 rounded ${C.scope === 'brand' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Consolidado ${esc(brand)}</button>
+          </div>
+          <button type="button" onclick="promptConfigureCalendarUrl()" class="btn !bg-sky-50 !text-sky-900 !border-sky-200 hover:!bg-sky-100" title="Configurar enlace al Calendario de Embarques">
+            <i data-lucide="calendar-check-2" class="w-4 h-4 text-sky-700"></i>Calendario
+          </button>
+          <button type="button" onclick="exportCorpExcel()" class="btn !bg-emerald-700 !text-white !border-emerald-700"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i>Exportar</button>
+        </div>
+      </div>
+      <div class="mt-3 pt-3 border-t flex flex-wrap items-center gap-2">
+        <div class="inline-flex rounded-md border bg-slate-100 p-0.5 text-xs font-medium" title="Qué fecha ubica cada línea en el mes">
+          <button type="button" id="btnCorpBaseIng" class="px-3 py-1.5 rounded ${C.base !== 'factura' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Por fecha de ingreso</button>
+          <button type="button" id="btnCorpBaseFac" class="px-3 py-1.5 rounded ${C.base === 'factura' ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600'}">Por fecha de factura</button>
+        </div>
+        <select id="selCorpYear" class="${sel}">${availableYears.map(y => `<option value="${y}" ${y === selYear ? 'selected' : ''}>Año ${y}</option>`).join('')}</select>
+        <select id="selCorpMonth" class="${sel}"><option value="">Todos los meses</option>${MESES_ES.map((mn, i) => `<option value="${i + 1}" ${selMonth === i + 1 ? 'selected' : ''}>${mn}</option>`).join('')}</select>
+        <select id="selCorpEtapa" class="${sel}">${CORP_ETAPA_FILTERS.map(e => `<option value="${e.key}" ${C.etapa === e.key ? 'selected' : ''}>${esc(e.label)}</option>`).join('')}</select>
+        <select id="selCorpRegimen" class="${sel}">
+          <option value="">Consumo + DEPCO</option>
+          <option value="CONSUMO" ${C.regimen === 'CONSUMO' ? 'selected' : ''}>Solo consumo (nacionalizado / por nacionalizar)</option>
+          <option value="DEPCO" ${C.regimen === 'DEPCO' ? 'selected' : ''}>Solo DEPCO (en depósito)</option>
         </select>
-        <button type="button" onclick="promptConfigureCalendarUrl()" class="btn !bg-sky-50 !text-sky-900 !border-sky-200 hover:!bg-sky-100" title="Configurar enlace al Calendario de Embarques en GitHub Pages">
-          <i data-lucide="calendar-check-2" class="w-4 h-4 text-sky-700"></i>Calendario
-        </button>
-        <button type="button" onclick="exportCorpExcel()" class="btn !bg-emerald-700 !text-white !border-emerald-700">
-          <i data-lucide="file-spreadsheet" class="w-4 h-4"></i>Exportar Resumen Anual
-        </button>
+        <select id="selCorpCanal" class="${sel}"><option value="">Todos los canales finales</option>${[...canalesSet].sort().map(c => `<option value="${esc(c)}" ${C.canal === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+        <select id="selCorpGrupo" class="${sel}"><option value="">Todos los grupos</option>${[...gruposSet].sort().map(g => `<option value="${esc(g)}" ${C.grupo === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
+        <select id="selCorpDetalle" class="${sel}">
+          <option value="">Compra canal + extra</option>
+          <option value="COMPRA CANAL" ${C.detalle === 'COMPRA CANAL' ? 'selected' : ''}>Solo COMPRA CANAL</option>
+          <option value="COMPRA EXTRA" ${C.detalle === 'COMPRA EXTRA' ? 'selected' : ''}>Solo COMPRA EXTRA</option>
+        </select>
+        <input id="inpCorpQ" type="text" value="${esc(C.q || '')}" placeholder="Código, embarque o factura…" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-52">
+        ${hasFilters ? `<button type="button" id="btnCorpReset" class="btn !py-1.5 !px-3 !text-xs !bg-rose-50 !text-rose-700 !border-rose-200"><i data-lucide="x" class="w-3.5 h-3.5"></i> Limpiar filtros</button>` : ''}
       </div>
     </div>
 
-    ${fallbackWarning}
-
-    <div class="grid gap-3 grid-cols-2 xl:grid-cols-4 mb-5">
-      ${kpi('Total Comprado (' + selYear + ')', fn(totalYearBoughtUnits), 'Incluye P24 + 10A + DROP', '', totalYearBoughtFob)}
-      ${kpi('Ingresado / Embarcado (P24)', fn(totalYearP24Units), execPct + '% de avance sobre activo', 'border-l-4 border-l-emerald-600', totalYearP24Fob)}
-      ${kpi('Faltante por Ingresar (10A)', fn(totalYear10AUnits), 'Saldo pendiente por embarcar', 'border-l-4 border-l-amber-500', totalYear10AFob)}
-      ${kpi('Cancelado (DROP)', fn(totalYearDropUnits), 'Unidades caídas en el año', 'border-l-4 border-l-red-600', totalYearDropFob)}
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-6 mb-4">
+      ${kpi('Total en la vista', fn(totU), `${esc(baseLabel)} · ${selMonth ? MESES_ES[selMonth - 1] + ' ' : ''}${selYear}`, '', totF)}
+      ${kpi('Ingresado al CD', fn(ingU), 'Canal Final + TRANS + DEPSI', 'border-l-4 border-l-emerald-600', ingF)}
+      ${kpi('En DEPCO', fn(tot.DEPCO.u), 'En depósito, aún no nacionalizado', 'border-l-4 border-l-indigo-600', tot.DEPCO.f)}
+      ${kpi(C.base === 'factura' ? 'P24 En tránsito' : 'Tránsito (arribo estimado)', fn(tot.TRANSITO.u), C.base === 'factura' ? 'Facturado, con embarque' : 'Según fecha estimada del Calendario', 'border-l-4 border-l-sky-500', tot.TRANSITO.f)}
+      ${kpi('Sin fecha', fn(noDate.totU), noDate.totU ? [...noDateReasons.entries()].map(([k, v]) => `${k}: ${fn(v)}`).join(' · ') : 'Todas las líneas tienen fecha', 'border-l-4 border-l-slate-500', noDate.totF)}
+      ${kpi('Pendiente por facturar (10A)', fn(pend10U), C.canal ? 'No aplica con filtro de canal final' : 'Sin fecha de ingreso (aún no facturado)', 'border-l-4 border-l-amber-500', pend10F)}
     </div>
 
     <div class="bg-white border rounded-lg overflow-hidden shadow-sm">
+      <div class="px-4 py-2 bg-slate-50 border-b text-[11px] text-slate-600 flex flex-wrap justify-between gap-2">
+        <span>${esc(filtersLabel)}</span>
+        <span>Clic en un mes para ver sus embarques. Unidades y FOB por etapa.</span>
+      </div>
       <div class="overflow-x-auto">
         <table class="w-full text-sm border-collapse">
           <thead>
             <tr class="text-left text-xs text-slate-600 bg-slate-50 border-b">
-              <th class="px-4 py-3 font-semibold">Mes (${selYear})</th>
-              <th class="px-4 py-3 font-semibold">Embarques que Ingresan</th>
-              <th class="px-4 py-3 font-semibold text-right">Ingresado (P24)</th>
-              <th class="px-4 py-3 font-semibold text-right">FOB Ingresado</th>
-              <th class="px-4 py-3 font-semibold text-right">Faltante (10A)</th>
-              <th class="px-4 py-3 font-semibold text-right">FOB Faltante</th>
-              <th class="px-4 py-3 font-semibold text-right">Total Mes</th>
-              <th class="px-4 py-3 font-semibold w-36">Cumplimiento</th>
+              <th class="px-3 py-2.5 font-semibold">Mes (${selYear})</th>
+              <th class="px-3 py-2.5 font-semibold">Embarques</th>
+              ${cols.map(c => `<th class="px-3 py-2.5 font-semibold text-right whitespace-nowrap">${esc(c.key === 'TRANSITO' && C.base === 'factura' ? 'P24 En tránsito' : c.label)}${c.reg === 'DEPCO' ? '<div class="text-[9px] font-normal text-indigo-700">no ingresado</div>' : ''}</th>`).join('')}
+              <th class="px-3 py-2.5 font-semibold text-right">Total</th>
             </tr>
           </thead>
           <tbody>
             ${rowsSummary.map(m => {
-              const hasActivity = m.p24Units > 0 || m.o10aUnits > 0;
-              const isExpanded = S.corp.expandedMonth === m.idx;
-              const embBadges = m.embArr.length
-                ? m.embArr.map(e => {
-                    const isRealEmb = e.emb && e.emb.toUpperCase() !== 'FORWARDER' && e.emb.toUpperCase() !== 'SIN NOMBRE EMBARQUE';
-                    if (!isRealEmb) {
-                      return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-amber-50 text-amber-900 border border-amber-200 mr-1 mb-1" title="En tránsito Forwarder · FOB: ${fmoney(e.fob)}">
-                        <span>${esc(e.emb)}</span>
-                        <span class="text-[11px] font-bold text-amber-700">(${fn(e.units)})</span>
-                      </span>`;
-                    }
-                    return `<button type="button" onclick="event.stopPropagation(); openShipmentInCalendar('${esc(e.emb)}', '${esc(S.brand)}')" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-900 border border-emerald-300 hover:bg-emerald-600 hover:text-white hover:border-emerald-600 transition cursor-pointer mr-1 mb-1 group" title="Clic para abrir ${esc(e.emb)} en Calendario de Embarques · Temp: ${esc(e.season)}${e.fechaIngreso ? ' · Ingreso: ' + esc(e.fechaIngreso) : ''} · FOB: ${fmoney(e.fob)}">
-                      <span>${esc(e.emb)}</span>
-                      <span class="text-[11px] font-bold text-emerald-700 group-hover:text-emerald-100">(${fn(e.units)})</span>
-                      <i data-lucide="external-link" class="w-3 h-3 opacity-70 group-hover:opacity-100"></i>
-                    </button>`;
-                  }).join('')
-                : `<span class="text-xs text-slate-400 italic">${m.o10aUnits > 0 ? 'Pendiente de embarque' : '—'}</span>`;
-
-              const detailRow = (isExpanded && m.embArr.length) ? `
-                <tr class="bg-slate-50/90 border-t border-slate-200">
-                  <td colspan="8" class="px-6 py-3">
-                    <div class="text-xs font-bold text-slate-700 mb-2 flex items-center gap-1.5">
-                      <i data-lucide="ship" class="w-3.5 h-3.5 text-indigo-700"></i> Desglose detallado de embarques en ${esc(m.label)} ${selYear}:
-                    </div>
-                    <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                      ${m.embArr.map(e => `
-                        <div class="bg-white border rounded-md p-2.5 text-xs shadow-2xs">
-                          <div class="flex items-center justify-between font-bold text-slate-900 gap-2">
-                            <button type="button" onclick="event.stopPropagation(); openShipmentInCalendar('${esc(e.emb)}', '${esc(S.brand)}')" class="inline-flex items-center gap-1 text-indigo-800 hover:text-indigo-600 hover:underline text-left cursor-pointer" title="Abrir en Calendario de Embarques">
-                              <span>${esc(e.emb)}</span>
-                              <i data-lucide="external-link" class="w-3 h-3"></i>
-                            </button>
-                            <span class="text-emerald-700 num">${fn(e.units)} unid.</span>
-                          </div>
-                          <div class="text-slate-500 mt-1 flex flex-wrap justify-between gap-1">
-                            <span>Temp: <b>${esc(e.season)}</b></span>
-                            <span>Ingreso: <b>${esc(e.fechaIngreso || 'Sin fecha')}</b></span>
-                          </div>
-                          <div class="text-slate-600 mt-1 flex justify-between border-t pt-1">
-                            <span class="truncate max-w-[60%]" title="${esc([...e.facturas].join(', '))}">Fact: ${esc([...e.facturas].join(', ') || 'N/A')}</span>
-                            <span class="font-semibold text-slate-800 num">${fmoney(e.fob)}</span>
-                          </div>
-                        </div>
-                      `).join('')}
-                    </div>
-                  </td>
-                </tr>
-              ` : '';
-
+              const has = m.totU > 0;
+              const isExp = C.expandedMonth === m.idx && m.embArr.length;
+              const badges = m.embArr.slice(0, 8).map(e => {
+                const real = e.emb !== 'FORWARDER' && e.emb !== 'SIN EMBARQUE';
+                const base = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold border mr-1 mb-1';
+                return real
+                  ? `<button type="button" onclick="event.stopPropagation(); openShipmentInCalendar('${esc(e.emb)}', '${esc(brand)}')" class="${base} ${e.est ? 'bg-sky-50 text-sky-900 border-sky-300' : 'bg-emerald-50 text-emerald-900 border-emerald-300'} hover:bg-emerald-600 hover:text-white" title="Abrir en el Calendario">${esc(e.emb)} <span class="text-[11px]">(${fn(e.units)})</span>${e.est ? ' <span class="text-[9px]">est.</span>' : ''}</button>`
+                  : `<span class="${base} bg-amber-50 text-amber-900 border-amber-200">${esc(e.emb)} <span class="text-[11px]">(${fn(e.units)})</span></span>`;
+              }).join('') + (m.embArr.length > 8 ? `<span class="text-xs text-slate-500">+${m.embArr.length - 8} más</span>` : '');
+              const detail = isExp ? `
+                <tr class="bg-slate-50/90 border-t"><td colspan="${cols.length + 3}" class="px-5 py-3">
+                  <table class="w-full text-xs bg-white border rounded">
+                    <thead><tr class="text-left text-slate-500 bg-slate-50"><th class="px-2.5 py-1.5">Embarque</th><th class="px-2.5 py-1.5">Temp.</th><th class="px-2.5 py-1.5">Fecha(s)</th><th class="px-2.5 py-1.5">Etapas</th><th class="px-2.5 py-1.5">Facturas</th><th class="px-2.5 py-1.5 text-right">Unid.</th><th class="px-2.5 py-1.5 text-right">FOB</th></tr></thead>
+                    <tbody>${m.embArr.map(e => `<tr class="border-t">
+                      <td class="px-2.5 py-1.5 font-bold">${e.emb !== 'FORWARDER' && e.emb !== 'SIN EMBARQUE' ? `<button type="button" class="text-indigo-800 hover:underline" onclick="event.stopPropagation(); openShipmentInCalendar('${esc(e.emb)}', '${esc(brand)}')">${esc(e.emb)}</button>` : esc(e.emb)}</td>
+                      <td class="px-2.5 py-1.5">${esc([...e.seasons].join(', '))}</td>
+                      <td class="px-2.5 py-1.5 whitespace-nowrap">${esc([...e.fechas].sort().map(traceFmt).join(', ') || 'Sin fecha')}${e.est ? ' <span class="text-sky-700 font-semibold">(estimada)</span>' : ''}</td>
+                      <td class="px-2.5 py-1.5">${esc([...e.subs.entries()].map(([k, v]) => `${k}: ${fn(v)}`).join(' · '))}</td>
+                      <td class="px-2.5 py-1.5 truncate max-w-[220px]" title="${esc([...e.facturas].join(', '))}">${esc([...e.facturas].join(', ') || '—')}</td>
+                      <td class="px-2.5 py-1.5 text-right num font-bold">${fn(e.units)}</td>
+                      <td class="px-2.5 py-1.5 text-right num">${fmoney(e.fob)}</td>
+                    </tr>`).join('')}</tbody>
+                  </table>
+                </td></tr>` : '';
               return `
-                <tr class="border-t ${hasActivity ? 'hover:bg-slate-50' : 'opacity-50'} ${m.embArr.length ? 'cursor-pointer' : ''}" ${m.embArr.length ? `onclick="S.corp.expandedMonth = (S.corp.expandedMonth === ${m.idx} ? null : ${m.idx}); vCorp();"` : ''}>
-                  <td class="px-4 py-3 font-semibold text-slate-900 whitespace-nowrap">
-                    <div class="flex items-center gap-1.5">
-                      ${m.embArr.length ? `<i data-lucide="${isExpanded ? 'chevron-down' : 'chevron-right'}" class="w-4 h-4 text-slate-400"></i>` : '<span class="w-4"></span>'}
-                      <span>${esc(m.label)}</span>
-                    </div>
+                <tr class="border-t ${has ? 'hover:bg-slate-50' : 'opacity-50'} ${m.embArr.length ? 'cursor-pointer' : ''} ${m.idx === 0 ? 'bg-slate-50' : ''}" ${m.embArr.length ? `data-corp-month="${m.idx}"` : ''}>
+                  <td class="px-3 py-2.5 font-semibold text-slate-900 whitespace-nowrap">
+                    <div class="flex items-center gap-1.5">${m.embArr.length ? `<i data-lucide="${isExp ? 'chevron-down' : 'chevron-right'}" class="w-4 h-4 text-slate-400"></i>` : '<span class="w-4"></span>'}<span>${esc(m.label)}</span></div>
+                    ${m.idx === 0 ? `<div class="text-[10px] font-normal text-slate-500 pl-5">${C.base === 'factura' ? 'sin fecha de factura' : 'P30 sin embarque o sin fecha de ingreso/arribo'}</div>` : ''}
                   </td>
-                  <td class="px-4 py-2.5 max-w-md">${embBadges}</td>
-                  <td class="px-4 py-3 num font-bold text-emerald-800">${m.p24Units ? fn(m.p24Units) : '0'}</td>
-                  <td class="px-4 py-3 num text-slate-700">${m.p24Fob ? fmoney(m.p24Fob) : '$0.00'}</td>
-                  <td class="px-4 py-3 num font-bold ${m.o10aUnits > 0 ? 'text-amber-700' : 'text-slate-400'}">${m.o10aUnits ? fn(m.o10aUnits) : '0'}</td>
-                  <td class="px-4 py-3 num text-slate-600">${m.o10aFob ? fmoney(m.o10aFob) : '$0.00'}</td>
-                  <td class="px-4 py-3 num font-bold text-slate-900">${fn(m.p24Units + m.o10aUnits)}</td>
-                  <td class="px-4 py-3">
-                    <div class="flex items-center gap-2">
-                      <div class="flex-1 h-2 rounded-full bg-slate-200 overflow-hidden">
-                        <div class="h-full bg-emerald-600" style="width:${m.pct.toFixed(1)}%"></div>
-                      </div>
-                      <span class="text-xs font-semibold text-slate-700 w-11 text-right num">${m.pctStr}</span>
-                    </div>
-                  </td>
-                </tr>
-                ${detailRow}
-              `;
+                  <td class="px-3 py-2 max-w-md">${badges || '<span class="text-xs text-slate-400">—</span>'}</td>
+                  ${cols.map(c => `<td class="px-3 py-2 text-right">${cell(m.bySub[c.key], c.cls)}</td>`).join('')}
+                  <td class="px-3 py-2 text-right">${cell({ u: m.totU, f: m.totF }, 'text-slate-900')}</td>
+                </tr>${detail}`;
             }).join('')}
           </tbody>
           <tfoot>
             <tr class="font-bold text-slate-900 bg-slate-100 border-t-2 border-slate-300">
-              <td class="px-4 py-3">TOTAL ${selYear}</td>
-              <td class="px-4 py-3 text-xs text-slate-600">${fn(shipmentsDetail.length)} embarque(s) en el año</td>
-              <td class="px-4 py-3 num text-emerald-900 text-base">${fn(totalYearP24Units)}</td>
-              <td class="px-4 py-3 num text-emerald-950">${fmoney(totalYearP24Fob)}</td>
-              <td class="px-4 py-3 num text-amber-800 text-base">${fn(totalYear10AUnits)}</td>
-              <td class="px-4 py-3 num text-amber-950">${fmoney(totalYear10AFob)}</td>
-              <td class="px-4 py-3 num text-slate-950 text-base">${fn(totalYearP24Units + totalYear10AUnits)}</td>
-              <td class="px-4 py-3 num text-right text-xs">${execPct}%</td>
+              <td class="px-3 py-2.5">TOTAL ${selMonth ? MESES_ES[selMonth - 1] + ' ' : ''}${selYear}</td>
+              <td class="px-3 py-2.5 text-xs text-slate-600">${fn(new Set(inScope.map(l => l.emb)).size)} embarque(s)</td>
+              ${cols.map(c => `<td class="px-3 py-2.5 text-right">${cell(tot[c.key], c.cls)}</td>`).join('')}
+              <td class="px-3 py-2.5 text-right">${cell({ u: totU, f: totF }, 'text-slate-950')}</td>
             </tr>
           </tfoot>
         </table>
       </div>
-    </div>
-  `;
+    </div>`;
 
   icons();
-  $('selCorpYear').onchange = e => {
-    S.corp.year = e.target.value;
-    S.corp.expandedMonth = null;
-    vCorp();
-  };
-  $('btnCorpScopeSeason').onclick = () => {
-    S.corp.scope = 'season';
-    S.corp.expandedMonth = null;
-    vCorp();
-  };
-  $('btnCorpScopeBrand').onclick = () => {
-    S.corp.scope = 'brand';
-    S.corp.expandedMonth = null;
-    vCorp();
-  };
+  const go = () => { C.expandedMonth = null; vCorp(); };
+  $('btnCorpScopeSeason').onclick = () => { C.scope = 'season'; go(); };
+  $('btnCorpScopeBrand').onclick = () => { C.scope = 'brand'; go(); };
+  $('btnCorpBaseIng').onclick = () => { C.base = 'ingreso'; go(); };
+  $('btnCorpBaseFac').onclick = () => { C.base = 'factura'; go(); };
+  $('selCorpYear').onchange = e => { C.year = e.target.value; go(); };
+  $('selCorpMonth').onchange = e => { C.month = e.target.value; go(); };
+  $('selCorpEtapa').onchange = e => { C.etapa = e.target.value; go(); };
+  $('selCorpRegimen').onchange = e => { C.regimen = e.target.value; go(); };
+  $('selCorpCanal').onchange = e => { C.canal = e.target.value; go(); };
+  $('selCorpGrupo').onchange = e => { C.grupo = e.target.value; go(); };
+  $('selCorpDetalle').onchange = e => { C.detalle = e.target.value; go(); };
+  $('inpCorpQ').onchange = e => { C.q = e.target.value; go(); };
+  if ($('btnCorpReset')) $('btnCorpReset').onclick = () => { Object.assign(C, { month: '', etapa: '', regimen: '', canal: '', grupo: '', detalle: '', q: '' }); go(); };
+  view.querySelectorAll('[data-corp-month]').forEach(tr => {
+    tr.onclick = () => { const i = Number(tr.dataset.corpMonth); C.expandedMonth = C.expandedMonth === i ? null : i; vCorp(); };
+  });
 }
 
 function vMx() {
