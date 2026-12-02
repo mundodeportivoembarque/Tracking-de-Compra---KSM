@@ -404,6 +404,18 @@ function normalizarCanal(c) {
 }
 /* ============ LAS 37 COLUMNAS MAESTRAS Y COLUMNAS INICIALES (10A) ============ */
 const E10='10A-NOTIFICACION PRODUCTO DISPONIBLE', EP='P24-INSTRUCCIÓN- GENERACION  DE EMBARQUE', ED='DROP-CANCELADO MARCA', EDEPCO='DEPCO-DEPOSITO COMERCIAL';
+// P30: facturado por la marca y todavía en el Forwarder de Panamá (sin embarque). Se asigna solo:
+// toda línea facturada sin embarque (o con embarque "FORWARDER") queda en P30; al asignarle embarque pasa a P24.
+const EFW = 'P30-FACTURADO EN FORWARDER';
+function isForwarderEmb(emb) { const e = String(emb || '').trim().toUpperCase(); return !e || e === 'FORWARDER'; }
+// Ajusta la etapa P24 / P30 de una línea facturada. Devuelve true si cambió.
+function fixForwarderStage(r) {
+  const et = String(r['Etapa'] || '');
+  if (!(et.startsWith('P24') || et.startsWith('P30'))) return false;
+  const target = isForwarderEmb(r['EMBARQUE']) ? EFW : EP;
+  if (et !== target) { r['Etapa'] = target; return true; }
+  return false;
+}
 const MASTER_COLS = [
   'Seguimiento', 'Detalle compra', 'Temporada', 'Marca', 'Grupo', 'Categoría', 'Actividad', 'Línea', 
   'Purchase order no. (35 char)', 'Referencia compra', 'Canal Inicial', 'Canal Final',
@@ -460,7 +472,7 @@ const S = {
   dropTab: { viewMode: 'pivot', q: '', canal: '', factura: '', expandedSku: null },
   counts: {},
   f: { q: '', etapa: '', detalle: '', canal: '', canalFinal: '', embarque: '', quincena: '', precioCambio: '' },
-  dashF: { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: 'units', chartYear: '' },
+  dashF: { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', detalle: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: 'units', chartYear: '' },
   corp: { year: '', scope: 'season', expandedMonth: null },
   page: 1,
   size: 50
@@ -479,7 +491,8 @@ const normTalla = t => {
   if (!s) return '';
   return /^0+(\.0+)?$/.test(s) ? '0' : s.replace(/^0+(?=\d)/, '');
 };
-const st = r => String(r['Etapa'] || '').startsWith('P24') ? 'p' : String(r['Etapa'] || '').startsWith('DROP') ? 'd' : String(r['Etapa'] || '').startsWith('DEPCO') ? 'dep' : 'o';
+// 'p' = facturado (P24 con embarque o P30 en Forwarder): todos los procesos de facturación, OC final y reversión los tratan igual
+const st = r => { const e = String(r['Etapa'] || ''); return (e.startsWith('P24') || e.startsWith('P30')) ? 'p' : e.startsWith('DROP') ? 'd' : e.startsWith('DEPCO') ? 'dep' : 'o'; };
 const sbKey = () => S.brand + '|' + S.season;
 const busy = m => { $('busyMsg').textContent = m || ''; $('busy').classList.toggle('hidden', !m); };
 const tick = () => new Promise(r => setTimeout(r, 15));
@@ -794,6 +807,8 @@ async function reload() {
         dirty = true;
       }
     }
+    // P24 sin embarque (Forwarder) → P30; P30 que ya tiene embarque → P24
+    if (fixForwarderStage(r)) dirty = true;
     if (dirty && r.id != null) migrated.push(r);
   });
   if (migrated.length) {
@@ -2566,7 +2581,7 @@ async function loadOcPreliminar(file) {
       let rem = qty;
       for (let i = 0; i < pool.length && rem > 0; i++) {
         const baseRow = pool[i];
-        if (baseRow['Cantidad'] <= 0 || baseRow['Etapa'].startsWith('P24')) continue;
+        if (baseRow['Cantidad'] <= 0 || st(baseRow) === 'p') continue;
         const rowSeason = baseRow.season || S.season;
         if (baseRow['Cantidad'] <= rem) {
           const take = baseRow['Cantidad'];
@@ -8480,19 +8495,21 @@ function renderMain() {
    - Prioridad (solo facturado sin canal final real), contada desde la fecha de factura de la marca:
      < 60 días = En plazo · P1 60–89 · P2 90–119 · P3 120+. Temporada vencida sube un nivel (máx. P3). */
 const NON_FINAL_CHANNELS = new Set(['TRANS', 'DEPSI', 'DEPCO']);
+/* Modelo de 8 etapas (definido con Planificación):
+   10A Pendiente · P30 Forwarder · P24 En tránsito · DEPCO · TRANS · DEPSI · Nacionalizado con canal final · DROP.
+   Lo que arribó al CD sin Canal Final cuenta como Nacionalizado + alerta "falta cargar OC final" (en la realidad siempre tiene canal). */
 const SUBETAPAS = {
-  PENDIENTE: { label: 'Pendiente por facturar', short: 'Pendiente', dot: 'bg-slate-400' },
-  DROP: { label: 'DROP (no entregado)', short: 'DROP', dot: 'bg-rose-400' },
-  FORWARDER: { label: 'Forwarder · Panamá', short: 'Forwarder', dot: 'bg-amber-500' },
-  TRANSITO: { label: 'En tránsito (sin arribar al CD)', short: 'En tránsito', dot: 'bg-sky-500' },
+  PENDIENTE: { label: '10A · Pendiente por facturar', short: '10A Pendiente', dot: 'bg-slate-400' },
+  FORWARDER: { label: 'P30 · Forwarder (Panamá)', short: 'P30 Forwarder', dot: 'bg-amber-500' },
+  TRANSITO: { label: 'P24 · En tránsito (sin arribar al CD)', short: 'P24 En tránsito', dot: 'bg-sky-500' },
   DEPCO: { label: 'DEPCO · Depósito comercial', short: 'DEPCO', dot: 'bg-indigo-600' },
   TRANS: { label: 'TRANS · Bodega temporal', short: 'TRANS', dot: 'bg-orange-500' },
   DEPSI: { label: 'DEPSI · Depósito simple', short: 'DEPSI', dot: 'bg-violet-500' },
-  NAC_SIN_CANAL: { label: 'Arribado sin canal final', short: 'Sin canal final', dot: 'bg-red-600' },
-  NACIONALIZADO: { label: 'Nacionalizado con canal final', short: 'Nacionalizado', dot: 'bg-emerald-500' }
+  NACIONALIZADO: { label: 'Nacionalizado con canal final', short: 'Nacionalizado', dot: 'bg-emerald-500' },
+  DROP: { label: 'DROP (no entregado)', short: 'DROP', dot: 'bg-rose-400' }
 };
-// Subetapas donde aplica la prioridad (producto facturado que todavía no llegó a un canal final real)
-const PRIO_SUBETAPAS = ['FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NAC_SIN_CANAL'];
+// Subetapas donde aplica la prioridad (producto facturado que todavía no llegó a su canal final real)
+const PRIO_SUBETAPAS = ['FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI'];
 const PRIO_LEVELS = [
   { key: 3, label: 'P3', desc: '120+ días', cls: 'bg-red-600 text-white', soft: 'bg-red-50 text-red-900 border-red-200' },
   { key: 2, label: 'P2', desc: '90–119 días', cls: 'bg-orange-500 text-white', soft: 'bg-orange-50 text-orange-900 border-orange-200' },
@@ -8599,15 +8616,42 @@ function getRowSubEtapa(r, brand) {
   if (s === 'd') return 'DROP';
   if (s === 'dep') return 'DEPCO';
   const emb = String(r['EMBARQUE'] || '').trim();
-  if (!emb || emb.toUpperCase() === 'FORWARDER') return 'FORWARDER';
+  if (isForwarderEmb(emb) || String(r['Etapa'] || '').startsWith('P30')) return 'FORWARDER';
   const cf = normalizarCanal(r['Canal Final']);
   if (cf === 'DEPCO') return 'DEPCO';
   const ss = getShipmentStatus(brand || r.brand || S.brand, emb);
   if (ss && ss.estado === 'EN TRANSITO') return 'TRANSITO';
   if (cf === 'TRANS') return 'TRANS';
   if (cf === 'DEPSI') return 'DEPSI';
-  if (!cf) return 'NAC_SIN_CANAL';
-  return 'NACIONALIZADO';
+  return 'NACIONALIZADO'; // si no tiene Canal Final → isMissingFinalChannel() lo marca como alerta
+}
+// Arribó al CD (nacionalizado) pero sin Canal Final: falta cargar la OC final de Producto
+function isMissingFinalChannel(r, brand) {
+  return getRowSubEtapa(r, brand) === 'NACIONALIZADO' && !normalizarCanal(r['Canal Final']);
+}
+function missingFinalChannelSummary(rows, brand) {
+  const byEmb = new Map();
+  let units = 0, fob = 0, lines = 0;
+  for (const r of rows) {
+    if (!isMissingFinalChannel(r, brand)) continue;
+    const q = Number(r['Cantidad']) || 0;
+    lines++; units += q; fob += Number(r['Valor Neto']) || calcValorNeto(r);
+    const e = String(r['EMBARQUE'] || '').trim();
+    byEmb.set(e, (byEmb.get(e) || 0) + q);
+  }
+  return { lines, units, fob, byEmb };
+}
+// Aviso reutilizable (Dashboard y Cuadre): "falta cargar OC final" con los embarques afectados
+function missingOcFinalAlertHtml(sum) {
+  if (!sum || !sum.lines) return '';
+  const embs = [...sum.byEmb.entries()].sort((a, b) => b[1] - a[1]);
+  return `<div class="mb-4 p-3 rounded-lg bg-red-50 border border-red-300 text-xs text-red-950 flex flex-wrap items-center justify-between gap-2">
+    <div>⚠️ <b>Falta cargar la OC final de Producto:</b> ${fn(sum.units)} u. (${fmoney(sum.fob)}) de embarques que ya arribaron al CD no tienen <b>Canal Final</b> en el tracking.
+      <div class="mt-1 flex flex-wrap gap-1">${embs.slice(0, 12).map(([e, q]) => `<span class="px-1.5 py-0.5 rounded bg-white border border-red-200 font-semibold">${esc(e)}: ${fn(q)} u.</span>`).join('')}${embs.length > 12 ? `<span class="text-red-700">y ${fn(embs.length - 12)} más</span>` : ''}</div>
+      <div class="mt-1 text-[11px] text-red-800">Cuentan como Nacionalizado, pero el canal final y el fill rate a canal no se pueden confirmar hasta subir la OC.</div>
+    </div>
+    <button type="button" class="btn !bg-red-700 !text-white !border-red-700 !text-xs shrink-0" onclick="$('fOcFinal').click()">Cargar OC Final</button>
+  </div>`;
 }
 // Temporada: SS = enero–junio, FW = julio–diciembre del año 20YY
 function parseSeasonCode(season) {
@@ -9207,7 +9251,8 @@ function intercoTargetChannel(conceptoRaw) {
 
 /* ============ CUADRE DE SALDOS (reemplaza el cuadre manual en Excel) ============
    Identidad por temporada y SKU:
-     COMPRA REGISTRADA = Pendiente 10A + DROP + Forwarder + En tránsito + DEPCO + TRANS + DEPSI + Arribado sin canal + Nacionalizado
+     COMPRA REGISTRADA = 10A Pendiente + P30 Forwarder + P24 En tránsito + DEPCO + TRANS + DEPSI + Nacionalizado + DROP
+     (arribado sin canal final = Nacionalizado + alerta "falta cargar OC final")
    - "Compra registrada" sale del LIBRO DE COMPRA (S.purchaseLedger[Marca|Temporada]): se alimenta solo al cargar la compra
      inicial, anexos y compras extra (y resta al borrar compras extra). Temporadas antiguas (p. ej. FW26) se abren con una
      APERTURA que toma los saldos del día como punto de partida.
@@ -9215,7 +9260,7 @@ function intercoTargetChannel(conceptoRaw) {
    - Además compara lo FACTURADO POR LA MARCA (Detalle de Facturación) contra lo registrado en el tracking para las mismas
      facturas: la diferencia positiva es mercadería facturada sin saldo de compra (compra extra pendiente / sobre-envío).
    - CIERRE DE MES: guarda una foto por subetapa y por SKU para comparar contra el mes siguiente. */
-const CUADRE_STAGES = ['PENDIENTE', 'DROP', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NAC_SIN_CANAL', 'NACIONALIZADO'];
+const CUADRE_STAGES = ['PENDIENTE', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NACIONALIZADO', 'DROP'];
 
 function getLedger(key) {
   if (!S.purchaseLedger || typeof S.purchaseLedger !== 'object') S.purchaseLedger = {};
@@ -9341,7 +9386,7 @@ async function computeCuadre(brand, season) {
     tot.sinCompra += s.sinCompra;
     if (s.estado === 'REVISAR') { tot.diffSkus++; tot.diffUnits += Math.abs(s.diff || 0); }
   }
-  return { key, brand, season, led, list, tot };
+  return { key, brand, season, led, list, tot, missingOc: missingFinalChannelSummary(rows, brand) };
 }
 
 /* ---------- Pestaña CUADRE DE SALDOS ---------- */
@@ -9360,7 +9405,9 @@ async function vCuadre() {
   if (myToken !== vCuadreToken || S.tab !== 'cuadre' || S.brand !== brandAtStart || ct.season !== seasonAtStart) return;
   const t = C.tot;
   const pct = (a, b) => b > 0 ? (a / b * 100).toFixed(1) + '%' : '—';
-  const inmov = ['FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NAC_SIN_CANAL'];
+  const inmov = ['FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI'];
+  const nacConBodegasU = t.stages.NACIONALIZADO.u + t.stages.TRANS.u + t.stages.DEPSI.u;
+  const nacConBodegasF = t.stages.NACIONALIZADO.f + t.stages.TRANS.f + t.stages.DEPSI.f;
   const inmovU = inmov.reduce((a, k) => a + t.stages[k].u, 0);
   const inmovF = inmov.reduce((a, k) => a + t.stages[k].f, 0);
   const facturadoU = t.total - t.stages.PENDIENTE.u - t.stages.DROP.u;
@@ -9383,7 +9430,7 @@ async function vCuadre() {
             : statusOk ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">✓ CUADRADO</span>'
             : `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300">${fn(t.diffSkus)} SKU(s) por revisar</span>`}
         </div>
-        <p class="text-xs text-slate-500 mt-0.5">Compra registrada = Pendiente + DROP + Forwarder + En tránsito + DEPCO + TRANS + DEPSI + Sin canal final + Nacionalizado. ${C.led ? `Libro abierto el ${esc(fmtDateTimeEs(C.led.openedAt))} (${esc(C.led.origin === 'APERTURA' ? 'apertura con saldos del día' : 'carga de compra inicial')}).` : ''}</p>
+        <p class="text-xs text-slate-500 mt-0.5">Compra registrada = 10A Pendiente + P30 Forwarder + P24 En tránsito + DEPCO + TRANS + DEPSI + Nacionalizado + DROP. ${C.led ? `Libro abierto el ${esc(fmtDateTimeEs(C.led.openedAt))} (${esc(C.led.origin === 'APERTURA' ? 'apertura con saldos del día' : 'carga de compra inicial')}).` : ''}</p>
       </div>
       <div class="flex flex-wrap gap-2">
         <button type="button" id="cqLedger" class="btn !text-xs"><i data-lucide="book-open" class="w-4 h-4 text-indigo-700"></i> Libro de compra</button>
@@ -9398,18 +9445,21 @@ async function vCuadre() {
       <button type="button" id="cqOpen" class="btn btn-p !text-xs mt-2">Crear apertura con los saldos de hoy</button>
     </div>` : ''}
 
-    <div class="grid gap-3 grid-cols-2 xl:grid-cols-6 mb-3">
+    ${missingOcFinalAlertHtml(C.missingOc)}
+
+    <div class="grid gap-3 grid-cols-2 xl:grid-cols-7 mb-3">
       ${kpi('Compra registrada', fn(C.led ? t.compra : t.total), C.led ? 'según libro de compra' : 'unidades en tracking (sin libro)', 'border-l-4 border-l-slate-700', C.led ? t.compraF : t.totalF)}
       ${kpi('Facturado por la marca', fn(facturadoU), `${pct(facturadoU, base)} de la compra`, 'sky', t.totalF - t.stages.PENDIENTE.f - t.stages.DROP.f)}
-      ${kpi('Nacionalizado con canal final', fn(t.stages.NACIONALIZADO.u), `${pct(t.stages.NACIONALIZADO.u, base)} · fill rate`, 'emerald', t.stages.NACIONALIZADO.f)}
-      ${kpi('Facturado sin canal final', fn(inmovU), 'inventario inmovilizado (caja)', 'orange', inmovF)}
+      ${kpi('Fill rate a canal final', pct(t.stages.NACIONALIZADO.u, base), `${fn(t.stages.NACIONALIZADO.u)} u. en su canal real`, 'emerald', t.stages.NACIONALIZADO.f)}
+      ${kpi('Fill rate nacionalizado', pct(nacConBodegasU, base), `${fn(nacConBodegasU)} u. · incluye TRANS y DEPSI`, 'green', nacConBodegasF)}
+      ${kpi('Facturado sin canal final', fn(inmovU), 'P30 + P24 tránsito + DEPCO + TRANS + DEPSI', 'orange', inmovF)}
       ${kpi('Pendiente por facturar', fn(t.stages.PENDIENTE.u), `${pct(t.stages.PENDIENTE.u, base)} · compromiso de pago`, 'amber', t.stages.PENDIENTE.f)}
       ${kpi('Diferencias', fn(t.diffSkus), `${fn(t.sinCompra)} u. facturadas sin compra`, t.diffSkus || t.sinCompra ? 'red' : 'green')}
     </div>
 
     <div class="panel-card p-4 mb-4">
       <div class="flex h-4 rounded overflow-hidden bg-slate-100">${stageBar}</div>
-      <div class="grid grid-cols-3 md:grid-cols-5 xl:grid-cols-9 gap-2 mt-3 text-xs">
+      <div class="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2 mt-3 text-xs">
         ${CUADRE_STAGES.map(k => `<div class="p-2 rounded border bg-white"><div class="flex items-center gap-1.5 text-[10px] font-bold uppercase text-slate-500"><span class="w-2 h-2 rounded-full ${SUBETAPAS[k].dot}"></span>${esc(SUBETAPAS[k].short)}</div><div class="text-base font-bold mt-0.5">${fn(t.stages[k].u)}</div><div class="text-[10px] text-slate-500">${pct(t.stages[k].u, t.total)} · ${fmoney(t.stages[k].f)}</div></div>`).join('')}
       </div>
       <div class="mt-3 text-xs ${C.led ? (Math.abs(t.total - t.compra) < 0.001 ? 'text-emerald-700' : 'text-rose-700') : 'text-slate-500'} font-semibold">
@@ -9675,29 +9725,52 @@ function getDashInitialChannelGroup(r) {
   return 'OTROS / SIN CANAL';
 }
 
+/* Subetapas del Dashboard = las mismas 8 etapas del Cuadre de Saldos y Prioridades (getRowSubEtapa):
+   10a · fw (P30) · transito (P24) · depco · trans · depsi · nac · drop. Compra canal / extra es un filtro, no una etapa. */
+const DASH_SUB_FROM_SUBETAPA = { PENDIENTE: '10a', NACIONALIZADO: 'nac', TRANS: 'trans', DEPSI: 'depsi', TRANSITO: 'transito', FORWARDER: 'fw', DEPCO: 'depco', DROP: 'drop' };
+const DASH_ARRIVED_SUBS = new Set(['nac', 'trans', 'depsi']);                  // ya arribó al CD (nacionalizado)
+const DASH_BILLED_NO_FINAL = ['fw', 'transito', 'depco', 'trans', 'depsi'];     // facturado sin canal final real
 function getDashSubStage(r) {
-  const k = st(r);
-  const cFin = normalizarCanal(r['Canal Final']);
-  if (k === 'dep' || cFin === 'DEPCO') return 'depco';
-  if (k === 'o') {
-    const det = String(r['Detalle compra'] || '').toUpperCase();
-    return det === 'COMPRA EXTRA' ? '10a_extra' : '10a_canal';
-  }
-  if (k === 'p') {
-    const emb = String(r['EMBARQUE'] || '').trim().toUpperCase();
-    return (!emb || emb === 'FORWARDER') ? 'p24_fw' : 'p24_emb';
-  }
-  return 'drop';
+  return DASH_SUB_FROM_SUBETAPA[getRowSubEtapa(r, r.brand || S.brand)] || 'drop';
 }
-
+// Fecha real de arribo al CD: la de la línea, o la del Calendario si la línea aún no la tiene
+function getDashArrivalDate(r) {
+  if (r['Fecha de ingreso embarque']) return r['Fecha de ingreso embarque'];
+  const ss = getShipmentStatus(r.brand || S.brand, r['EMBARQUE']);
+  return (ss && ss.estado === 'ARRIBADO' && ss.fechaArribo) ? ss.fechaArribo : '';
+}
 function getDashRowEffectiveDate(r, sub) {
-  if (sub === 'p24_fw') {
-    return r['Fecha de factura'] || r['Fecha de ingreso embarque'] || r['Fecha de entrega'] || '';
+  if (sub === 'fw' || sub === 'transito') {
+    return r['Fecha de factura'] || r['Fecha de entrega'] || '';
   }
-  if (sub === 'p24_emb' || sub === 'depco') {
-    return r['Fecha de ingreso embarque'] || r['Fecha de factura'] || r['Fecha de entrega'] || '';
+  if (DASH_ARRIVED_SUBS.has(sub) || sub === 'depco') {
+    return getDashArrivalDate(r) || r['Fecha de factura'] || r['Fecha de entrega'] || '';
   }
-  return r['Fecha de ingreso embarque'] || r['Fecha de entrega'] || r['Fecha de venta'] || '';
+  return r['Fecha de entrega'] || r['Fecha de venta'] || '';
+}
+/* Subetapa que tenía la línea al CIERRE de un mes (foto histórica):
+   - facturada después del cierre → seguía pendiente (10A)
+   - facturada antes pero arribó después → estaba en Forwarder o En tránsito
+   - salió de TRANS/DEPSI por intercompany después del cierre → seguía en la bodega temporal */
+function getDashSubAtCutoff(r, sub, cutoffYear, cutoffMonth) {
+  const after = ds => { const ym = parseYearMonth(ds); return Boolean(ym) && (Number(ym.year) > cutoffYear || (Number(ym.year) === cutoffYear && ym.month > cutoffMonth)); };
+  const pendingSub = '10a';
+  if (sub === '10a' || sub === 'drop') return sub;
+  const fact = r['Fecha de factura'];
+  if (fact && after(fact)) return pendingSub;
+  if (!fact && after(getDashRowEffectiveDate(r, sub))) return pendingSub;
+  if (DASH_ARRIVED_SUBS.has(sub)) {
+    const arr = getDashArrivalDate(r);
+    if (arr && after(arr)) {
+      const emb = String(r['EMBARQUE'] || '').trim().toUpperCase();
+      return (!emb || emb === 'FORWARDER') ? 'fw' : 'transito';
+    }
+    if (sub === 'nac' && Array.isArray(r.movimientos)) {
+      const lastIc = [...r.movimientos].reverse().find(m => m && m.tipo === 'INTERCOMPANY');
+      if (lastIc && lastIc.fecha && after(lastIc.fecha)) return lastIc.de === 'DEPSI' ? 'depsi' : 'trans';
+    }
+  }
+  return sub;
 }
 
 function getBrandHistoricalBilling(brand = S.brand) {
@@ -10008,39 +10081,15 @@ function exportDashSummaryExcel() {
       s.label, s.desc, s.units, Math.round(s.fob * 100) / 100, s.pctUnitsStr, s.pctFobStr
     ])
   ];
-  const aoaCanalGroups = [
-    ['Agrupación Canal Inicial', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado (Unid.)', 'Nacionalizado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
-    ...canalGroupBreakdown.map(g => [
-      g.name, g.totU, Math.round(g.totF * 100) / 100,
-      g.p24EmbU, Math.round(g.p24EmbF * 100) / 100,
-      g.p24FwU, Math.round(g.p24FwF * 100) / 100,
-      g.depU, Math.round(g.depF * 100) / 100,
-      g.s10U, Math.round(g.s10F * 100) / 100,
-      g.dropU, Math.round(g.dropF * 100) / 100
-    ])
-  ];
-  const aoaGroups = [
-    ['Grupo', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado (Unid.)', 'Nacionalizado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
-    ...groupBreakdown.map(g => [
-      g.name, g.totU, Math.round(g.totF * 100) / 100,
-      g.p24EmbU, Math.round(g.p24EmbF * 100) / 100,
-      g.p24FwU, Math.round(g.p24FwF * 100) / 100,
-      g.depU, Math.round(g.depF * 100) / 100,
-      g.s10U, Math.round(g.s10F * 100) / 100,
-      g.dropU, Math.round(g.dropF * 100) / 100
-    ])
-  ];
-  const aoaCanals = [
-    ['Canal', 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado (Unid.)', 'Nacionalizado ($)', 'Forwarder (Unid.)', 'Forwarder ($)', 'DEPCO (Unid.)', 'DEPCO ($)', 'Saldo 10A (Unid.)', 'Saldo 10A ($)', 'DROP (Unid.)', 'DROP ($)'],
-    ...canalBreakdown.map(c => [
-      c.name, c.totU, Math.round(c.totF * 100) / 100,
-      c.p24EmbU, Math.round(c.p24EmbF * 100) / 100,
-      c.p24FwU, Math.round(c.p24FwF * 100) / 100,
-      c.depU, Math.round(c.depF * 100) / 100,
-      c.s10U, Math.round(c.s10F * 100) / 100,
-      c.dropU, Math.round(c.dropF * 100) / 100
-    ])
-  ];
+  const crossHeader = first => [first, 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado c/canal final (Unid.)', 'Nacionalizado ($)',
+    'Facturado sin canal final (Unid.)', 'Facturado sin canal final ($)', 'P30 Forwarder (Unid.)', 'P24 En tránsito (Unid.)', 'DEPCO (Unid.)', 'TRANS (Unid.)', 'DEPSI (Unid.)',
+    'Pendiente 10A (Unid.)', 'Pendiente 10A ($)', 'DROP (Unid.)', 'DROP ($)'];
+  const crossRow = g => [g.name, g.totU, Math.round(g.totF * 100) / 100, g.nacU, Math.round(g.nacF * 100) / 100,
+    g.factSinU, Math.round(g.factSinF * 100) / 100, g.fwU, g.transitoU, g.depU, g.transU, g.depsiU,
+    g.s10U, Math.round(g.s10F * 100) / 100, g.dropU, Math.round(g.dropF * 100) / 100];
+  const aoaCanalGroups = [crossHeader('Agrupación Canal Inicial'), ...canalGroupBreakdown.map(crossRow)];
+  const aoaGroups = [crossHeader('Grupo'), ...groupBreakdown.map(crossRow)];
+  const aoaCanals = [crossHeader('Canal'), ...canalBreakdown.map(crossRow)];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaStages), 'Saldos_Por_Etapa');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaCanalGroups), 'Por_Agrupacion_Canal');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoaGroups), 'Por_Grupo');
@@ -10156,6 +10205,10 @@ function buildDashMonthlyChartSvg(title, subtitle, badgeText, badgeCls, monthBuc
 async function vDash() {
   const df = S.dashF || (S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', year: '', month: '', cutoffMode: 'cumulative' });
   if (!df.cutoffMode) df.cutoffMode = 'cumulative';
+  // Filtros de etapa de la versión anterior (p24_emb, p24_fw…) ya no existen: se limpian
+  const VALID_DASH_ETAPAS = ['', 'fact_sin_canal', 'bodegas', '10a', 'fw', 'transito', 'depco', 'trans', 'depsi', 'nac', 'drop'];
+  if (!VALID_DASH_ETAPAS.includes(df.etapa || '')) df.etapa = '';
+  if (!['', 'COMPRA CANAL', 'COMPRA EXTRA'].includes(df.detalle || '')) df.detalle = '';
 
   // Detectar años disponibles en la temporada para el filtro de cierre de mes
   const yearsSet = new Set();
@@ -10192,6 +10245,10 @@ async function vDash() {
     if (df.canal) {
       if (getDashRowCanal(r, df.canalMode) !== df.canal) continue;
     }
+    if (df.detalle) {
+      const det = String(r['Detalle compra'] || 'COMPRA CANAL').toUpperCase();
+      if (det !== df.detalle) continue;
+    }
 
     let effSub = getDashSubStage(r);
     const ym = parseYearMonth(getDashRowEffectiveDate(r, effSub));
@@ -10202,20 +10259,15 @@ async function vDash() {
         // Modo "Solo del mes": filtrar estrictamente las filas cuya fecha cae en ese mes y año
         if (!ym || parseInt(ym.year, 10) !== targetYearNum || ym.month !== selMonthNum) continue;
       } else {
-        // Modo "Acumulado al cierre": foto al último día del mes elegido.
-        // Si un embarque/factura (P24 o DEPCO) ocurrió DESPUÉS del mes de cierre, a ese cierre seguía pendiente (10A).
-        if (ym) {
-          const rY = parseInt(ym.year, 10);
-          const isAfterCutoff = rY > targetYearNum || (rY === targetYearNum && ym.month > selMonthNum);
-          if (isAfterCutoff) {
-            if (effSub === 'p24_emb' || effSub === 'p24_fw' || effSub === 'depco') {
-              const det = String(r['Detalle compra'] || '').toUpperCase();
-              effSub = det === 'COMPRA EXTRA' ? '10a_extra' : '10a_canal';
-            } else {
-              // Compras 10A o DROPs programados para meses posteriores aún no entran en el acumulado al cierre
-              continue;
-            }
+        // Modo "Acumulado al cierre": foto al último día del mes elegido (en qué subetapa estaba cada línea a esa fecha)
+        if (effSub === '10a' || effSub === 'drop') {
+          if (ym) {
+            const rY = parseInt(ym.year, 10);
+            // Compras 10A o DROPs programados para meses posteriores aún no entran en el acumulado al cierre
+            if (rY > targetYearNum || (rY === targetYearNum && ym.month > selMonthNum)) continue;
           }
+        } else {
+          effSub = getDashSubAtCutoff(r, effSub, targetYearNum, selMonthNum);
         }
       }
     } else if (df.year) {
@@ -10223,28 +10275,22 @@ async function vDash() {
     }
 
     if (df.etapa) {
-      if (df.etapa === '10a_all' && effSub !== '10a_canal' && effSub !== '10a_extra') continue;
-      else if (df.etapa === 'p24_all' && effSub !== 'p24_emb' && effSub !== 'p24_fw') continue;
-      else if (!['10a_all', 'p24_all'].includes(df.etapa) && effSub !== df.etapa) continue;
+      if (df.etapa === 'fact_sin_canal') { if (!DASH_BILLED_NO_FINAL.includes(effSub)) continue; }
+      else if (df.etapa === 'bodegas') { if (effSub !== 'trans' && effSub !== 'depsi') continue; }
+      else if (effSub !== df.etapa) continue;
     }
 
     evaluatedRows.push({ r, effSub });
   }
 
-  let t = 0, nacUnits = 0, fwUnits = 0, dep = 0, o = 0, d = 0;
-  let fobT = 0, fobNac = 0, fobFw = 0, fobDep = 0, fobO = 0, fobD = 0;
+  let t = 0, fobT = 0;
   let canalUnits = 0, extraUnits = 0, canalFob = 0, extraFob = 0;
   let priceAlerts = 0, priceAlertUnits = 0;
 
-  // Acumuladores por sub-etapa de saldos
-  const subStats = {
-    '10a_canal': { units: 0, fob: 0 },
-    '10a_extra': { units: 0, fob: 0 },
-    'p24_fw':    { units: 0, fob: 0 },
-    'p24_emb':   { units: 0, fob: 0 },
-    'depco':     { units: 0, fob: 0 },
-    'drop':      { units: 0, fob: 0 }
-  };
+  // Acumuladores por subetapa (mismas del Cuadre de Saldos)
+  const DASH_SUB_KEYS = ['10a', 'fw', 'transito', 'depco', 'trans', 'depsi', 'nac', 'drop'];
+  const subStats = Object.fromEntries(DASH_SUB_KEYS.map(k => [k, { units: 0, fob: 0 }]));
+  const sumSubs = (keys, f) => keys.reduce((a, k) => a + subStats[k][f], 0);
 
   // Acumuladores cruzados por Grupo, por Agrupación de Canal Inicial y por Canal
   const grpMap = new Map();
@@ -10252,14 +10298,21 @@ async function vDash() {
   const canMap = new Map();
   const addCross = (map, key, sub, q, vn) => {
     if (!map.has(key)) {
-      map.set(key, { name: key, totU: 0, totF: 0, p24EmbU: 0, p24EmbF: 0, p24FwU: 0, p24FwF: 0, depU: 0, depF: 0, s10U: 0, s10F: 0, dropU: 0, dropF: 0 });
+      map.set(key, { name: key, totU: 0, totF: 0, nacU: 0, nacF: 0, factSinU: 0, factSinF: 0, s10U: 0, s10F: 0, dropU: 0, dropF: 0,
+        fwU: 0, transitoU: 0, depU: 0, transU: 0, depsiU: 0 });
     }
     const it = map.get(key);
     it.totU += q; it.totF += vn;
-    if (sub === 'p24_emb') { it.p24EmbU += q; it.p24EmbF += vn; }
-    else if (sub === 'p24_fw') { it.p24FwU += q; it.p24FwF += vn; }
-    else if (sub === 'depco') { it.depU += q; it.depF += vn; }
-    else if (sub === '10a_canal' || sub === '10a_extra') { it.s10U += q; it.s10F += vn; }
+    if (sub === 'nac') { it.nacU += q; it.nacF += vn; }
+    else if (DASH_BILLED_NO_FINAL.includes(sub)) {
+      it.factSinU += q; it.factSinF += vn;
+      if (sub === 'fw') it.fwU += q;
+      else if (sub === 'transito') it.transitoU += q;
+      else if (sub === 'depco') it.depU += q;
+      else if (sub === 'trans') it.transU += q;
+      else if (sub === 'depsi') it.depsiU += q;
+    }
+    else if (sub === '10a') { it.s10U += q; it.s10F += vn; }
     else if (sub === 'drop') { it.dropU += q; it.dropF += vn; }
   };
 
@@ -10268,12 +10321,6 @@ async function vDash() {
     const vn = Number(r['Valor Neto'] || calcValorNeto(r));
     t += q;
     fobT += vn;
-
-    if (effSub === 'p24_emb') { nacUnits += q; fobNac += vn; }
-    else if (effSub === 'p24_fw') { fwUnits += q; fobFw += vn; }
-    else if (effSub === 'depco') { dep += q; fobDep += vn; }
-    else if (effSub === 'drop') { d += q; fobD += vn; }
-    else { o += q; fobO += vn; }
 
     subStats[effSub].units += q;
     subStats[effSub].fob += vn;
@@ -10295,67 +10342,30 @@ async function vDash() {
     addCross(canMap, canName, effSub, q, vn);
   }
 
-  // Fill Rate real = únicamente Nacionalizado (con embarque asignado y distinto de DEPCO)
+  // Dos fill rates: a canal final real, y nacionalizado incluyendo bodegas temporales (TRANS + DEPSI)
+  const nacUnits = subStats.nac.units, fobNac = subStats.nac.fob;
+  const nacBodU = sumSubs(['nac', 'trans', 'depsi'], 'units'), nacBodF = sumSubs(['nac', 'trans', 'depsi'], 'fob');
+  const o = subStats['10a'].units, fobO = subStats['10a'].fob;
+  const d = subStats.drop.units, fobD = subStats.drop.fob;
+  const factSinU = sumSubs(DASH_BILLED_NO_FINAL, 'units'), factSinF = sumSubs(DASH_BILLED_NO_FINAL, 'fob');
   const fr = t ? (nacUnits / t * 100).toFixed(1) : '0.0';
   const frMoney = fobT ? (fobNac / fobT * 100).toFixed(1) : '0.0';
-  const hasActiveFilters = Boolean(df.grupo || df.canalGroup || df.canal || df.etapa || df.month || df.year);
+  const frBod = t ? (nacBodU / t * 100).toFixed(1) : '0.0';
+  const frBodMoney = fobT ? (nacBodF / fobT * 100).toFixed(1) : '0.0';
+  const hasActiveFilters = Boolean(df.grupo || df.canalGroup || df.canal || df.etapa || df.detalle || df.month || df.year);
+  const missingOc = missingFinalChannelSummary(S.rows, S.brand);
 
-  const stageTableItems = [
-    {
-      key: 'p24_emb',
-      dot: 'bg-emerald-600',
-      badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200',
-      label: 'P24 · Nacionalizado (Con Embarque)',
-      desc: 'Mercadería con embarque asignado e ingresada (distinto de DEPCO)',
-      units: subStats['p24_emb'].units,
-      fob: subStats['p24_emb'].fob
-    },
-    {
-      key: 'p24_fw',
-      dot: 'bg-orange-500',
-      badgeCls: 'bg-orange-50 text-orange-900 border-orange-200',
-      label: 'P24 · En Tránsito (FORWARDER)',
-      desc: 'Facturado por marca en Forwarder Panamá, pendiente de embarque',
-      units: subStats['p24_fw'].units,
-      fob: subStats['p24_fw'].fob
-    },
-    {
-      key: 'depco',
-      dot: 'bg-indigo-600',
-      badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200',
-      label: 'DEPCO · Depósito Comercial',
-      desc: 'Saldo almacenado en depósito comercial (pendiente de nacionalizar)',
-      units: subStats['depco'].units,
-      fob: subStats['depco'].fob
-    },
-    {
-      key: '10a_canal',
-      dot: 'bg-amber-500',
-      badgeCls: 'bg-amber-50 text-amber-900 border-amber-200',
-      label: '10A · Saldo Disponible (Compra Canal)',
-      desc: 'Pendiente por facturar desde la marca',
-      units: subStats['10a_canal'].units,
-      fob: subStats['10a_canal'].fob
-    },
-    {
-      key: '10a_extra',
-      dot: 'bg-teal-600',
-      badgeCls: 'bg-teal-50 text-teal-900 border-teal-200',
-      label: '10A · Saldo Disponible (Compra Extra)',
-      desc: 'Pedidos extra anexados pendientes por facturar',
-      units: subStats['10a_extra'].units,
-      fob: subStats['10a_extra'].fob
-    },
-    {
-      key: 'drop',
-      dot: 'bg-rose-600',
-      badgeCls: 'bg-rose-50 text-rose-900 border-rose-200',
-      label: 'DROP · Cancelado por Marca',
-      desc: 'Unidades caídas / no despachadas',
-      units: subStats['drop'].units,
-      fob: subStats['drop'].fob
-    }
-  ].map(item => ({
+  const DASH_STAGE_DEFS = [
+    { key: '10a', color: '#94a3b8', dot: 'bg-slate-400', badgeCls: 'bg-slate-50 text-slate-800 border-slate-200', label: '10A · Pendiente por facturar', desc: 'Comprado, la marca aún no factura (compra canal + compra extra)' },
+    { key: 'fw', color: '#f59e0b', dot: 'bg-amber-500', badgeCls: 'bg-amber-50 text-amber-900 border-amber-200', label: 'P30 · Forwarder', desc: 'Facturado por la marca, en bodega de Panamá sin embarque' },
+    { key: 'transito', color: '#0ea5e9', dot: 'bg-sky-500', badgeCls: 'bg-sky-50 text-sky-900 border-sky-200', label: 'P24 · En tránsito', desc: 'Con embarque asignado, aún no arriba al CD (según el Calendario)' },
+    { key: 'depco', color: '#4f46e5', dot: 'bg-indigo-600', badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200', label: 'DEPCO · Depósito comercial', desc: 'En depósito aduanero, pendiente de nacionalizar' },
+    { key: 'trans', color: '#f97316', dot: 'bg-orange-500', badgeCls: 'bg-orange-50 text-orange-900 border-orange-200', label: 'TRANS · Bodega temporal', desc: 'Nacionalizado en bodega temporal; sale con archivo intercompany' },
+    { key: 'depsi', color: '#8b5cf6', dot: 'bg-violet-500', badgeCls: 'bg-violet-50 text-violet-900 border-violet-200', label: 'DEPSI · Depósito simple', desc: 'Nacionalizado en depósito simple; sale con archivo intercompany' },
+    { key: 'nac', color: '#16a34a', dot: 'bg-emerald-600', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200', label: 'Nacionalizado · Canal final', desc: 'Arribó al CD (Calendario: YA ARRIBÓ) y está en su canal final' },
+    { key: 'drop', color: '#be123c', dot: 'bg-rose-700', badgeCls: 'bg-rose-50 text-rose-900 border-rose-200', label: 'DROP · No entregado por la marca', desc: 'Unidades que la marca no entregará' }
+  ];
+  const stageTableItems = DASH_STAGE_DEFS.map(def => ({ ...def, units: subStats[def.key].units, fob: subStats[def.key].fob })).map(item => ({
     ...item,
     pctUnits: t > 0 ? (item.units / t) * 100 : 0,
     pctFob: fobT > 0 ? (item.fob / fobT) * 100 : 0,
@@ -10363,8 +10373,7 @@ async function vDash() {
     pctFobStr: fobT > 0 ? ((item.fob / fobT) * 100).toFixed(1) + '%' : '0.0%'
   }));
 
-  const saldoActivoUnits = subStats['10a_canal'].units + subStats['10a_extra'].units + subStats['p24_fw'].units + subStats['depco'].units;
-  const saldoActivoFob = subStats['10a_canal'].fob + subStats['10a_extra'].fob + subStats['p24_fw'].fob + subStats['depco'].fob;
+  const saldoActivoUnits = factSinU, saldoActivoFob = factSinF;
 
   const groupOrder = ['KEY ACCOUNT', 'FRANQUICIA', 'WHOLESALE', 'PROVEEDOR', 'OTROS / SIN CANAL'];
   const canalGroupBreakdown = [...cGrpMap.values()].sort((a, b) => {
@@ -10386,7 +10395,8 @@ async function vDash() {
     df.grupo ? `Grupo: ${df.grupo}` : 'Todos los grupos',
     df.canalGroup ? `Agrup. Canal Inicial: ${df.canalGroup}` : 'Todas las agrupaciones',
     df.canal ? `Canal (${df.canalMode === 'initial' ? 'Inicial' : df.canalMode === 'final' ? 'Final' : 'Efectivo'}): ${df.canal}` : 'Todos los canales',
-    df.etapa ? `Etapa: ${df.etapa.toUpperCase()}` : 'Todas las etapas'
+    df.etapa ? `Etapa: ${(DASH_STAGE_DEFS.find(x => x.key === df.etapa) || {}).label || (df.etapa === 'fact_sin_canal' ? 'Facturado sin canal final' : df.etapa === 'bodegas' ? 'TRANS + DEPSI' : df.etapa)}` : 'Todas las etapas',
+    df.detalle ? `Detalle: ${df.detalle}` : 'Compra canal + extra'
   ].join(' · ');
 
   lastDashExportPayload = {
@@ -10441,14 +10451,9 @@ async function vDash() {
     if (df.canalGroup && getDashInitialChannelGroup(r) !== df.canalGroup) continue;
     if (df.canal && getDashRowCanal(r, df.canalMode) !== df.canal) continue;
 
-    const k = st(r);
-    if (k !== 'p') continue;
-
-    // 2. Gráfico Ingresos Reales: solo con embarque asignado (!= FORWARDER) y Canal Final definido (!= DEPCO)
-    const embUp = String(r['EMBARQUE'] || '').trim().toUpperCase();
-    const cFinUp = normalizarCanal(r['Canal Final']);
-    const isRealIngreso = Boolean(embUp) && embUp !== 'FORWARDER' && Boolean(cFinUp) && cFinUp !== 'DEPCO';
-    if (!isRealIngreso) continue;
+    // 2. Gráfico Ingresos Reales: solo mercadería que YA ARRIBÓ al CD (nacionalizada: con canal final, TRANS, DEPSI o sin canal).
+    //    Excluye Forwarder, En tránsito (según el Calendario) y DEPCO. Fecha = arribo real al CD.
+    if (!DASH_ARRIVED_SUBS.has(getDashSubStage(r))) continue;
 
     const val = chartMetric === 'fob'
       ? Number(r['Valor Neto'] || calcValorNeto(r))
@@ -10456,8 +10461,7 @@ async function vDash() {
     if (val <= 0) continue;
 
     const seg = classifyDashChartSegment(r, activeChartYear);
-    const ingDateRaw = r['Fecha de ingreso embarque'] || r['Fecha de factura'] || '';
-    const ymIng = parseYearMonth(ingDateRaw);
+    const ymIng = parseYearMonth(getDashArrivalDate(r));
     if (ymIng && ymIng.year === activeChartYear && ymIng.month >= 1 && ymIng.month <= 12) {
       realIngresosBuckets[ymIng.month - 1][seg] += val;
     }
@@ -10488,9 +10492,9 @@ async function vDash() {
   );
 
   const ingresosChartHtml = buildDashMonthlyChartSvg(
-    `2. Ingresos Reales Nacionalizados (${S.brand} · ${activeChartYear})`,
-    'Solo mercadería ingresada con Embarque asignado y Canal Final confirmado (≠ Forwarder / ≠ DEPCO) según Fecha de ingreso',
-    'INGRESOS REALES (CANAL FINAL)',
+    `2. Ingresos Reales al CD (${S.brand} · ${activeChartYear})`,
+    'Solo mercadería que ya arribó al CD según el Calendario (nacionalizada), por fecha real de arribo. Excluye Forwarder, En tránsito y DEPCO',
+    'INGRESOS REALES (ARRIBO CD)',
     'bg-emerald-100 text-emerald-900 border-emerald-300',
     realIngresosBuckets,
     sharedMaxChartVal,
@@ -10561,13 +10565,16 @@ async function vDash() {
           <!-- Filtro por Etapa -->
           <select id="dashFilterEtapa" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm bg-white text-slate-800 font-semibold shadow-2xs focus:border-slate-900 focus:outline-none">
             <option value="">Todas las Etapas</option>
-            <option value="p24_emb" ${df.etapa === 'p24_emb' ? 'selected' : ''}>P24 · Nacionalizado (Con Embarque)</option>
-            <option value="p24_fw" ${df.etapa === 'p24_fw' ? 'selected' : ''}>P24 · En Tránsito (FORWARDER)</option>
-            <option value="depco" ${df.etapa === 'depco' ? 'selected' : ''}>DEPCO · Depósito Comercial</option>
-            <option value="10a_all" ${df.etapa === '10a_all' ? 'selected' : ''}>10A · Todo el Saldo Pendiente</option>
-            <option value="10a_canal" ${df.etapa === '10a_canal' ? 'selected' : ''}>10A · Saldo Compra Canal</option>
-            <option value="10a_extra" ${df.etapa === '10a_extra' ? 'selected' : ''}>10A · Saldo Compra Extra</option>
-            <option value="drop" ${df.etapa === 'drop' ? 'selected' : ''}>DROP · Cancelado por Marca</option>
+            <option value="fact_sin_canal" ${df.etapa === 'fact_sin_canal' ? 'selected' : ''}>Facturado sin canal final (todo)</option>
+            <option value="bodegas" ${df.etapa === 'bodegas' ? 'selected' : ''}>Bodegas temporales (TRANS + DEPSI)</option>
+            ${DASH_STAGE_DEFS.map(s => `<option value="${s.key}" ${df.etapa === s.key ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}
+          </select>
+
+          <!-- Filtro por Detalle de compra (canal / extra) -->
+          <select id="dashFilterDetalle" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm bg-white text-slate-800 font-semibold shadow-2xs focus:border-slate-900 focus:outline-none" title="Detalle de compra">
+            <option value="">Compra canal + extra</option>
+            <option value="COMPRA CANAL" ${df.detalle === 'COMPRA CANAL' ? 'selected' : ''}>Solo COMPRA CANAL</option>
+            <option value="COMPRA EXTRA" ${df.detalle === 'COMPRA EXTRA' ? 'selected' : ''}>Solo COMPRA EXTRA</option>
           </select>
 
           ${hasActiveFilters ? `
@@ -10587,15 +10594,32 @@ async function vDash() {
       </div>` : ''}
     </div>
 
-    <!-- Tarjetas KPI Principales (7 Tarjetas: Nacionalizado separado de Forwarder y DEPCO) -->
-    <div class="grid gap-3 grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
+    <!-- Tarjetas KPI principales (mismas subetapas del Cuadre de Saldos y Prioridades) -->
+    ${missingOcFinalAlertHtml(missingOc)}
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
       ${kpi('Unidades compradas', fn(t), selMonthNum > 0 ? monthLabelStr : 'Total temporada', '', fobT)}
-      ${kpi('Nacionalizado', fn(nacUnits), 'Con embarque (≠ DEPCO)', 'border-l-4 border-l-green-600', fobNac)}
-      ${kpi('En Tránsito (FORWARDER)', fn(fwUnits), 'En Forwarder Panamá', 'border-l-4 border-l-orange-500', fobFw)}
-      ${kpi('Saldo en DEPCO', fn(dep), 'Depósito comercial', 'border-l-4 border-l-indigo-600', fobDep)}
-      ${kpi('Saldo pendiente (10A)', fn(o), 'Pendiente por facturar', 'border-l-4 border-l-amber-500', fobO)}
-      ${kpi('Unidades en DROP', fn(d), 'Cancelado por marca', 'border-l-4 border-l-red-600', fobD)}
-      ${kpi('Fill Rate Nacionalizado', fr + '%', 'FOB Nac.: ' + frMoney + '%')}
+      ${kpi('Nacionalizado con canal final', fn(nacUnits), 'Arribado al CD y en su canal final', 'border-l-4 border-l-green-600', fobNac)}
+      ${kpi('Fill rate a canal final', fr + '%', 'FOB: ' + frMoney + '% · solo canal final real', 'emerald')}
+      ${kpi('Fill rate nacionalizado', frBod + '%', 'FOB: ' + frBodMoney + '% · incluye TRANS + DEPSI', 'border-l-4 border-l-teal-600')}
+      ${kpi('Pendiente por facturar (10A)', fn(o), 'Compromiso de pago', 'border-l-4 border-l-amber-500', fobO)}
+      ${kpi('DROP', fn(d), 'No entregado por la marca', 'border-l-4 border-l-red-600', fobD)}
+    </div>
+    <div class="mt-3 panel-card p-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <div class="text-xs font-bold uppercase tracking-wide text-slate-600">Facturado sin canal final · inventario inmovilizado</div>
+        <div class="text-xs font-mono font-bold text-slate-900">${fn(factSinU)} u. · ${fmoney(factSinF)}${t ? ` · ${(factSinU / t * 100).toFixed(1)}% de la compra` : ''}</div>
+      </div>
+      <div class="grid gap-2 grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
+        ${['fw', 'transito', 'depco', 'trans', 'depsi'].map(k => {
+          const def = DASH_STAGE_DEFS.find(x => x.key === k);
+          const sel = df.etapa === k;
+          return `<button type="button" class="text-left p-2.5 rounded-lg border ${sel ? 'ring-2 ring-slate-900' : ''} bg-white hover:bg-slate-50" onclick="S.dashF.etapa = (S.dashF.etapa === '${k}' ? '' : '${k}'); vDash();" title="${esc(def.desc)}">
+            <div class="flex items-center gap-1.5 text-[10px] font-bold uppercase text-slate-500"><span class="w-2 h-2 rounded-full ${def.dot}"></span>${esc({ fw: 'P30 Forwarder', transito: 'P24 En tránsito', depco: 'DEPCO', trans: 'TRANS', depsi: 'DEPSI' }[k])}</div>
+            <div class="text-lg font-extrabold text-slate-900">${fn(subStats[k].units)}</div>
+            <div class="text-[11px] text-slate-500 font-mono">${fmoney(subStats[k].fob)}</div>
+          </button>`;
+        }).join('')}
+      </div>
     </div>
 
     <!-- Desglose de Cantidades y Dólares por Etapa y Saldos -->
@@ -10607,19 +10631,17 @@ async function vDash() {
         </div>
         <div class="flex flex-wrap items-center gap-2 text-xs">
           <span class="px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-950 font-semibold">
-            Saldo Activo No Nacionalizado (10A + FW + DEPCO): <b>${fn(saldoActivoUnits)} u.</b> · <span class="font-mono">${fmoney(saldoActivoFob)}</span>
+            Facturado sin canal final: <b>${fn(saldoActivoUnits)} u.</b> · <span class="font-mono">${fmoney(saldoActivoFob)}</span>
+          </span>
+          <span class="px-2.5 py-1 rounded-md bg-slate-50 border border-slate-200 text-slate-800 font-semibold">
+            Pendiente 10A: <b>${fn(o)} u.</b> · <span class="font-mono">${fmoney(fobO)}</span>
           </span>
         </div>
       </div>
 
       <!-- Barra Proporcional Multietapa -->
       <div class="flex h-3.5 rounded-full overflow-hidden bg-slate-100 p-0.5 border border-slate-200/70 gap-0.5 mb-4">
-        <div class="rounded-l-full transition-all" style="width:${t ? subStats['p24_emb'].units / t * 100 : 0}%;background:#16a34a" title="Nacionalizado: ${fn(subStats['p24_emb'].units)} u."></div>
-        <div class="transition-all" style="width:${t ? subStats['p24_fw'].units / t * 100 : 0}%;background:#f97316" title="En Tránsito (FORWARDER): ${fn(subStats['p24_fw'].units)} u."></div>
-        <div class="transition-all" style="width:${t ? subStats['depco'].units / t * 100 : 0}%;background:#4f46e5" title="DEPCO: ${fn(subStats['depco'].units)} u."></div>
-        <div class="transition-all" style="width:${t ? subStats['10a_canal'].units / t * 100 : 0}%;background:#f59e0b" title="10A Compra Canal: ${fn(subStats['10a_canal'].units)} u."></div>
-        <div class="transition-all" style="width:${t ? subStats['10a_extra'].units / t * 100 : 0}%;background:#0d9488" title="10A Compra Extra: ${fn(subStats['10a_extra'].units)} u."></div>
-        <div class="rounded-r-full transition-all" style="width:${t ? subStats['drop'].units / t * 100 : 0}%;background:#dc2626" title="DROP: ${fn(subStats['drop'].units)} u."></div>
+        ${DASH_STAGE_DEFS.map(s => `<div class="transition-all" style="width:${t ? subStats[s.key].units / t * 100 : 0}%;background:${s.color}" title="${esc(s.label)}: ${fn(subStats[s.key].units)} u."></div>`).join('')}
       </div>
 
       <div class="overflow-x-auto border rounded-lg">
@@ -10682,8 +10704,8 @@ async function vDash() {
               <tr class="bg-slate-50 text-slate-600 border-b">
                 <th class="px-2.5 py-2 text-left font-semibold">Agrupación</th>
                 <th class="px-2.5 py-2 text-right font-semibold">Total Unid.</th>
-                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800">Nac.</th>
-                <th class="px-2.5 py-2 text-right font-semibold text-orange-700">FW</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800" title="Nacionalizado con canal final">Nac.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-orange-700" title="Facturado sin canal final: Forwarder + En tránsito + DEPCO + TRANS + DEPSI + sin canal">Fact. s/canal</th>
                 <th class="px-2.5 py-2 text-right font-semibold text-amber-800">10A</th>
               </tr>
             </thead>
@@ -10692,8 +10714,8 @@ async function vDash() {
                 <tr class="border-t cursor-pointer ${df.canalGroup === cg.name ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" onclick="S.dashF.canalGroup = (S.dashF.canalGroup === '${esc(cg.name)}' ? '' : '${esc(cg.name)}'); S.dashF.canal = ''; vDash();">
                   <td class="px-2.5 py-2 font-bold text-slate-900">${esc(cg.name)}</td>
                   <td class="px-2.5 py-2 num font-bold">${fn(cg.totU)}</td>
-                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(cg.p24EmbU)}</td>
-                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(cg.p24FwU)}</td>
+                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(cg.nacU)}</td>
+                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(cg.factSinU)}</td>
                   <td class="px-2.5 py-2 num text-amber-800">${fn(cg.s10U)}</td>
                 </tr>
               `).join('') || '<tr><td colspan="5" class="p-6 text-center text-slate-400">Sin datos.</td></tr>'}
@@ -10716,8 +10738,8 @@ async function vDash() {
               <tr class="bg-slate-50 text-slate-600 border-b">
                 <th class="px-2.5 py-2 text-left font-semibold">Grupo</th>
                 <th class="px-2.5 py-2 text-right font-semibold">Total Unid.</th>
-                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800">Nac.</th>
-                <th class="px-2.5 py-2 text-right font-semibold text-orange-700">FW</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800" title="Nacionalizado con canal final">Nac.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-orange-700" title="Facturado sin canal final: Forwarder + En tránsito + DEPCO + TRANS + DEPSI + sin canal">Fact. s/canal</th>
                 <th class="px-2.5 py-2 text-right font-semibold text-amber-800">10A</th>
               </tr>
             </thead>
@@ -10726,8 +10748,8 @@ async function vDash() {
                 <tr class="border-t cursor-pointer ${df.grupo === g.name ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" onclick="S.dashF.grupo = (S.dashF.grupo === '${esc(g.name)}' ? '' : '${esc(g.name)}'); vDash();">
                   <td class="px-2.5 py-2 font-bold text-slate-900">${esc(g.name)}</td>
                   <td class="px-2.5 py-2 num font-bold">${fn(g.totU)}</td>
-                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(g.p24EmbU)}</td>
-                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(g.p24FwU)}</td>
+                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(g.nacU)}</td>
+                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(g.factSinU)}</td>
                   <td class="px-2.5 py-2 num text-amber-800">${fn(g.s10U)}</td>
                 </tr>
               `).join('') || '<tr><td colspan="5" class="p-6 text-center text-slate-400">Sin datos.</td></tr>'}
@@ -10750,8 +10772,8 @@ async function vDash() {
               <tr class="bg-slate-50 text-slate-600 border-b">
                 <th class="px-2.5 py-2 text-left font-semibold">Canal</th>
                 <th class="px-2.5 py-2 text-right font-semibold">Total Unid.</th>
-                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800">Nac.</th>
-                <th class="px-2.5 py-2 text-right font-semibold text-orange-700">FW</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-emerald-800" title="Nacionalizado con canal final">Nac.</th>
+                <th class="px-2.5 py-2 text-right font-semibold text-orange-700" title="Facturado sin canal final: Forwarder + En tránsito + DEPCO + TRANS + DEPSI + sin canal">Fact. s/canal</th>
                 <th class="px-2.5 py-2 text-right font-semibold text-amber-800">10A</th>
               </tr>
             </thead>
@@ -10760,8 +10782,8 @@ async function vDash() {
                 <tr class="border-t cursor-pointer ${df.canal === c.name ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" onclick="S.dashF.canal = (S.dashF.canal === '${esc(c.name)}' ? '' : '${esc(c.name)}'); vDash();">
                   <td class="px-2.5 py-2 font-bold text-slate-900">${esc(c.name)}</td>
                   <td class="px-2.5 py-2 num font-bold">${fn(c.totU)}</td>
-                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(c.p24EmbU)}</td>
-                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(c.p24FwU)}</td>
+                  <td class="px-2.5 py-2 num text-emerald-800 font-semibold">${fn(c.nacU)}</td>
+                  <td class="px-2.5 py-2 num text-orange-700 font-semibold">${fn(c.factSinU)}</td>
                   <td class="px-2.5 py-2 num text-amber-800">${fn(c.s10U)}</td>
                 </tr>
               `).join('') || '<tr><td colspan="5" class="p-6 text-center text-slate-400">Sin datos.</td></tr>'}
@@ -10811,7 +10833,7 @@ async function vDash() {
           <span class="font-mono font-extrabold text-sky-950 text-sm">${chartMetric === 'fob' ? fmoney(totalBilledYear) : fn(totalBilledYear) + ' u.'}</span>
         </div>
         <div class="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200 flex items-center justify-between">
-          <span class="font-semibold text-emerald-950">Total Ingreso Real con Canal Final (${activeChartYear}):</span>
+          <span class="font-semibold text-emerald-950">Total Ingreso Real al CD (${activeChartYear}):</span>
           <span class="font-mono font-extrabold text-emerald-950 text-sm">${chartMetric === 'fob' ? fmoney(totalIngYear) : fn(totalIngYear) + ' u.'}</span>
         </div>
         <div class="p-3 rounded-lg ${gapYear > 0 ? 'bg-amber-50 border-amber-300 text-amber-950' : 'bg-emerald-50 border-emerald-300 text-emerald-950'} border flex items-center justify-between">
@@ -10846,7 +10868,7 @@ async function vDash() {
               <td class="px-2.5 py-1.5 num font-mono font-extrabold bg-slate-50 text-sky-950">${chartMetric === 'fob' ? '$' + Math.round(totalBilledYear).toLocaleString('es') : fn(totalBilledYear)}</td>
             </tr>
             <tr class="border-t">
-              <td class="px-2.5 py-1.5 font-bold text-emerald-900 whitespace-nowrap">Ingreso Real (Canal Final)</td>
+              <td class="px-2.5 py-1.5 font-bold text-emerald-900 whitespace-nowrap">Ingreso Real (Arribo CD)</td>
               ${realIngresosBuckets.map(b => {
                 const v = b.saldos + b.ss + b.fw + b.extra;
                 return `<td class="px-2 py-1.5 num font-mono text-emerald-800 font-semibold">${v > 0 ? (chartMetric === 'fob' ? '$' + Math.round(v).toLocaleString('es') : fn(v)) : '—'}</td>`;
@@ -10889,6 +10911,7 @@ async function vDash() {
   $('dashFilterCanalMode').onchange = e => { S.dashF.canalMode = e.target.value; S.dashF.canal = ''; vDash(); };
   $('dashFilterCanal').onchange = e => { S.dashF.canal = e.target.value; vDash(); };
   $('dashFilterEtapa').onchange = e => { S.dashF.etapa = e.target.value; vDash(); };
+  if ($('dashFilterDetalle')) $('dashFilterDetalle').onchange = e => { S.dashF.detalle = e.target.value; vDash(); };
   if ($('dashChartYear')) {
     $('dashChartYear').onchange = e => { S.dashF.chartYear = e.target.value; vDash(); };
   }
@@ -10900,7 +10923,7 @@ async function vDash() {
   }
   if ($('btnResetDashFilters')) {
     $('btnResetDashFilters').onclick = () => {
-      S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: S.dashF.canalMode || 'effective', etapa: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: S.dashF.chartMetric || 'units', chartYear: '' };
+      S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: S.dashF.canalMode || 'effective', etapa: '', detalle: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: S.dashF.chartMetric || 'units', chartYear: '' };
       vDash();
     };
   }
@@ -11100,9 +11123,9 @@ async function vSkuTrace() {
     // Línea de tiempo / eventos del SKU
     let etapaLabel = '10A · Saldo Disponible';
     let etapaOrder = 1;
-    if (isFw) { etapaLabel = 'FORWARDER · Facturado en Tránsito'; etapaOrder = 2; }
+    if (isFw) { etapaLabel = 'P30 · Facturado en Forwarder'; etapaOrder = 2; }
     else if (stage === 'dep') { etapaLabel = 'DEPCO · En Depósito Aduanero'; etapaOrder = 3; }
-    else if (stage === 'p') { etapaLabel = 'P24 · Nacionalizado / Embarque'; etapaOrder = 4; }
+    else if (stage === 'p') { etapaLabel = 'P24 · Con embarque'; etapaOrder = 4; }
     else if (stage === 'd') { etapaLabel = 'DROP · Cancelado por Marca'; etapaOrder = 5; }
 
     eventsList.push({
@@ -11811,7 +11834,7 @@ function vMx() {
       <select id="fe" class="border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm bg-white text-slate-700 font-medium shadow-2xs focus:border-slate-900 focus:outline-none">
         <option value="">Todas las etapas</option>
         <option value="o">10A · Disponible</option>
-        <option value="p">P24 · Nacionalizado / Embarque</option>
+        <option value="p">P24 / P30 · Facturado</option>
         <option value="dep">DEPCO · Depósito Comercial</option>
         <option value="d">DROP · Cancelado</option>
       </select>
@@ -14003,6 +14026,18 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     syncShipmentStatusFromCalendar({ silent: true }).catch(() => {});
     // Respaldo diario automático (silencioso si hay carpeta conectada con permiso)
     maybeDailyBackup().catch(() => {});
+    // Etapa P30 (Forwarder) en todas las temporadas, no solo la activa
+    (async () => {
+      for (const b of Object.keys(S.seasons || {})) {
+        for (const s of (S.seasons[b] || [])) {
+          const key = `${b}|${s}`;
+          if (key === sbKey()) continue;
+          const rows = await dbSeason(key);
+          const changed = rows.filter(fixForwarderStage);
+          if (changed.length) await dbPut(changed);
+        }
+      }
+    })().catch(() => {});
   } catch(e) {
     document.body.innerHTML = '<p class="p-8">Error iniciando IndexedDB: ' + esc(e.message) + '</p>';
   }
