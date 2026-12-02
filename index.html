@@ -442,6 +442,7 @@ const S = {
   depcoLpnHistory: [],
   tiendasConsolHistory: [],
   templateHistory: {},
+  productAlerts: [],
   lastBillingPreview: null,
   billTab: { q: '', codigo: '', embarque: '', factura: '', temporada: '', canal: '', seasonScope: 'active', forwarderOnly: false, page: 1, size: 50 },
   depcoTab: { q: '', embarque: '', factura: '', canalFact: '', lpn: '', page: 1, size: 50 },
@@ -677,6 +678,7 @@ async function saveMeta() {
   t.objectStore('meta').put(S.depcoLpnHistory || [], 'depcoLpnHistory');
   t.objectStore('meta').put(S.tiendasConsolHistory || [], 'tiendasConsolHistory');
   t.objectStore('meta').put(S.templateHistory || {}, 'templateHistory');
+  t.objectStore('meta').put(S.productAlerts || [], 'productAlerts');
   await txDone(t);
 }
 async function refreshCounts() {
@@ -4173,8 +4175,10 @@ function exportBillingPreviewExcel(previewObj) {
   writeModernExcelFile(wb, `DETALLE_FACTURACION_MAESTRO_${previewObj.brand}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
-function viewBillingPreviewModal(previewObj) {
+// opts.onClose: si se abre desde otra ventana (p. ej. la confirmación de facturación), se llama al cerrar para volver a ella
+function viewBillingPreviewModal(previewObj, opts = {}) {
   if (!previewObj || !previewObj.rows || !previewObj.rows.length) {
+    if (typeof opts.onClose === 'function') return opts.onClose();
     return modal('Sin vista previa', 'No hay registros procesados para mostrar.');
   }
   const { brand, headers, rows, embIdx, codIdx, factIdx, ptIdx } = previewObj;
@@ -4195,7 +4199,7 @@ function viewBillingPreviewModal(previewObj) {
         <button type="button" id="btnExportBillPrevXlsx" class="btn !bg-emerald-700 !text-white !border-emerald-700">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>Descargar Excel Maestro
         </button>
-        <button type="button" id="btnCloseBillPrev" class="btn">Cerrar</button>
+        <button type="button" id="btnCloseBillPrev" class="btn ${typeof opts.onClose === 'function' ? 'btn-p' : ''}">${typeof opts.onClose === 'function' ? '← Volver a la confirmación' : 'Cerrar'}</button>
       </div>
     </div>
 
@@ -4279,7 +4283,11 @@ function viewBillingPreviewModal(previewObj) {
   $('billPrevBtnPrev').onclick = () => { if (prevPage > 1) { prevPage--; renderPrevRows(); } };
   $('billPrevBtnNext').onclick = () => { prevPage++; renderPrevRows(); };
   $('btnExportBillPrevXlsx').onclick = () => exportBillingPreviewExcel(previewObj);
-  $('btnCloseBillPrev').onclick = () => m.classList.add('hidden');
+  $('btnCloseBillPrev').onclick = ev => {
+    if (ev) ev.stopPropagation();
+    if (typeof opts.onClose === 'function') { opts.onClose(); return; }
+    m.classList.add('hidden');
+  };
 
   renderPrevRows();
 }
@@ -4300,6 +4308,393 @@ const INGRESOS_TIENDAS_HEADERS = [
   'Documento', 'Nº de embarque', 'Fecha estimada inicio', 'Fecha real inicio', 'Fecha estimada fin',
   'Fecha real fin', 'Factura', 'Fecha de factura', 'FOB MARCA', 'EMBARQUE', 'OBS'
 ];
+
+/* ============ ALERTAS PARA PRODUCTO: COMPRAS EXTRA SIN SALDO Y SKUs FUERA DE LA PLANTILLA ============
+   Objetivo: que ninguna información incompleta salga hacia Producto y que las compras extra se gestionen a tiempo
+   (mercadería facturada sin compra registrada = inventario y flujo de caja sin control de canal ni precio).
+   - Ventana detallada por SKU (tallas, POs, facturas, PTs, embarque, unidades y valor FOB) antes de continuar
+   - Excel para enviar a Producto (resumen por SKU + detalle por talla) y texto para copiar en correo/Teams
+   - Registro persistente S.productAlerts con estado PENDIENTE / GESTIONADO (y RESUELTO automático si el SKU ya está en plantilla) */
+const PRODUCT_ALERT_TYPES = {
+  COMPRA_EXTRA: { label: 'Compra extra sin saldo 10A', short: 'Compra extra', color: 'amber' },
+  SIN_PLANTILLA: { label: 'SKU fuera de Plantilla de Presentación', short: 'Sin plantilla', color: 'rose' }
+};
+
+function getProductAlerts() {
+  if (!Array.isArray(S.productAlerts)) S.productAlerts = [];
+  return S.productAlerts;
+}
+
+// Clasificación de negocio del faltante de saldo en la facturación
+function classifyMissingBalance(diag) {
+  const d = String(diag || '').toLowerCase();
+  if (d.includes('sin compra 10a')) return 'COMPRA EXTRA · SKU no comprado';
+  if (d.includes('talla no en')) return 'COMPRA EXTRA · Talla no comprada';
+  if (d.includes('forwarder')) return 'Saldo ya asignado en FORWARDER';
+  return 'SOBRE-FACTURACIÓN · Saldo 10A insuficiente';
+}
+
+// lines: [{ season, codigo, descripcion, talla, grid, qty, fob, invoice, invoiceDate, po, pt, embarque, canal, lpn, motivo }]
+function groupProductAlertLines(lines) {
+  const map = new Map();
+  for (const l of lines) {
+    const k = `${norm(l.season)}|${norm(l.codigo)}`;
+    if (!map.has(k)) {
+      map.set(k, {
+        season: l.season || '', codigo: l.codigo || '', descripcion: l.descripcion || '',
+        qty: 0, value: 0, tallas: new Map(), invoices: new Set(), pos: new Set(), pts: new Set(),
+        embarques: new Set(), canales: new Set(), motivos: new Set(), lpns: new Set()
+      });
+    }
+    const g = map.get(k);
+    if (!g.descripcion && l.descripcion) g.descripcion = l.descripcion;
+    const q = Number(l.qty) || 0;
+    g.qty += q;
+    g.value += (Number(l.fob) || 0) * q;
+    const tk = String(l.talla || l.grid || '(sin talla)');
+    g.tallas.set(tk, (g.tallas.get(tk) || 0) + q);
+    if (l.invoice) g.invoices.add(String(l.invoice));
+    if (l.po) g.pos.add(String(l.po));
+    if (l.pt) g.pts.add(String(l.pt));
+    if (l.embarque) g.embarques.add(String(l.embarque));
+    if (l.canal) g.canales.add(String(l.canal));
+    if (l.motivo) g.motivos.add(String(l.motivo));
+    if (l.lpn) g.lpns.add(String(l.lpn));
+  }
+  return [...map.values()].map(g => ({
+    season: g.season, codigo: g.codigo, descripcion: g.descripcion,
+    qty: Math.round(g.qty * 100) / 100, value: Math.round(g.value * 100) / 100,
+    tallas: [...g.tallas.entries()], invoices: [...g.invoices], pos: [...g.pos], pts: [...g.pts],
+    embarques: [...g.embarques], canales: [...g.canales], motivos: [...g.motivos], lpns: [...g.lpns]
+  })).sort((a, b) => b.value - a.value || b.qty - a.qty);
+}
+
+function exportProductAlertExcel(type, skus, lines, meta = {}) {
+  const t = PRODUCT_ALERT_TYPES[type] || { label: type };
+  const head = [
+    [`ALERTA PARA PRODUCTO · ${t.label.toUpperCase()}`],
+    [`Marca: ${meta.brand || S.brand} · Origen: ${meta.source || ''} · Archivo: ${meta.fileName || ''} · Generado: ${fmtDateTimeEs(new Date().toISOString())}`],
+    [meta.instruction || ''],
+    []
+  ];
+  const resumen = [
+    ...head,
+    ['Temporada', 'Código', 'Descripción', 'Curva de tallas (talla: unidades)', 'Unidades', 'Valor FOB ($)', 'Facturas', 'Purchase Orders', 'PTs / Delivery', 'Embarque', 'Canal', 'Motivo', ...(meta.withLpn ? ['LPN / Cartones'] : [])],
+    ...skus.map(s => [s.season, s.codigo, s.descripcion, s.tallas.map(([tt, q]) => `${tt}: ${q}`).join(' | '), s.qty, s.value,
+      s.invoices.join(', '), s.pos.join(', '), s.pts.join(', '), s.embarques.join(', '), s.canales.join(', '), s.motivos.join(' / '),
+      ...(meta.withLpn ? [s.lpns.slice(0, 30).join(', ') + (s.lpns.length > 30 ? ` (+${s.lpns.length - 30})` : '')] : [])]),
+    [],
+    ['TOTAL', '', `${skus.length} SKU(s)`, '', skus.reduce((a, s) => a + s.qty, 0), Math.round(skus.reduce((a, s) => a + s.value, 0) * 100) / 100]
+  ];
+  const detalle = [
+    ['Temporada', 'Código', 'Descripción', 'Talla SAP', 'Talla marca (Grid)', 'Unidades', 'FOB unitario', 'Valor FOB', 'Factura', 'Fecha factura', 'Purchase Order', 'PT / Delivery', 'Embarque', 'Canal', ...(meta.withLpn ? ['LPN'] : []), 'Motivo'],
+    ...lines.map(l => [l.season, l.codigo, l.descripcion, l.talla, l.grid, l.qty, Number(l.fob) || 0, Math.round((Number(l.fob) || 0) * (Number(l.qty) || 0) * 100) / 100,
+      l.invoice, l.invoiceDate, l.po, l.pt, l.embarque, l.canal, ...(meta.withLpn ? [l.lpn || ''] : []), l.motivo])
+  ];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), 'RESUMEN POR SKU');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalle), 'DETALLE POR TALLA');
+  const tag = type === 'COMPRA_EXTRA' ? 'COMPRAS_EXTRA_SIN_SALDO' : 'SKUS_SIN_PLANTILLA';
+  writeModernExcelFile(wb, `ALERTA_PRODUCTO_${tag}_${meta.brand || S.brand}_${isoToLocalDay(new Date().toISOString())}.xlsx`);
+}
+
+function buildProductAlertPlainText(type, skus, meta = {}) {
+  const t = PRODUCT_ALERT_TYPES[type];
+  const totU = skus.reduce((a, s) => a + s.qty, 0);
+  const totV = skus.reduce((a, s) => a + s.value, 0);
+  const lines = [
+    `ALERTA PARA PRODUCTO – ${t.label} (${meta.brand || S.brand})`,
+    `Archivo: ${meta.fileName || ''} · ${skus.length} SKU(s) · ${fn(totU)} unid. · ${fmoney(totV)} FOB`,
+    meta.instruction || '',
+    ''
+  ];
+  for (const s of skus) {
+    lines.push(`• ${s.codigo} ${s.descripcion ? '– ' + s.descripcion : ''} (${s.season || 's/temp'}) · ${fn(s.qty)} u. · ${fmoney(s.value)}`);
+    lines.push(`   Tallas: ${s.tallas.map(([tt, q]) => `${tt}:${q}`).join(', ')}`);
+    if (s.pos.length) lines.push(`   PO: ${s.pos.join(', ')}`);
+    if (s.invoices.length) lines.push(`   Facturas: ${s.invoices.join(', ')}`);
+    if (s.embarques.length) lines.push(`   Embarque: ${s.embarques.join(', ')}`);
+    if (s.motivos.length) lines.push(`   Motivo: ${s.motivos.join(' / ')}`);
+  }
+  return lines.join('\n');
+}
+
+/* Ventana de alerta detallada. Devuelve 'continue' o 'cancel'. */
+async function showProductAlertModal({ type, title, intro, lines, fileName = '', source = '', instruction = '', impactHtml = '', continueLabel = 'Continuar', cancelLabel = 'Cancelar carga', withLpn = false }) {
+  const skus = groupProductAlertLines(lines);
+  const totU = skus.reduce((a, s) => a + s.qty, 0);
+  const totV = skus.reduce((a, s) => a + s.value, 0);
+  const invCount = new Set(lines.map(l => l.invoice).filter(Boolean)).size;
+  const poCount = new Set(lines.map(l => l.po).filter(Boolean)).size;
+  const motivoCounts = new Map();
+  for (const s of skus) for (const mo of (s.motivos.length ? s.motivos : ['—'])) motivoCounts.set(mo, (motivoCounts.get(mo) || 0) + 1);
+  const isExtra = type === 'COMPRA_EXTRA';
+  const meta = { brand: S.brand, fileName, source, instruction, withLpn };
+
+  const m = $('modal');
+  const res = await new Promise(resolve => {
+    m.innerHTML = `<div class="bg-white rounded-lg shadow-xl w-full max-w-[96vw] xl:max-w-7xl max-h-[92vh] flex flex-col p-6">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 class="text-lg font-semibold ${isExtra ? 'text-amber-900' : 'text-rose-900'}">${isExtra ? '🛒' : '📋'} ${esc(title)}</h3>
+          <p class="text-xs text-slate-600 mt-1 max-w-4xl">${intro}</p>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" id="paXlsx" class="btn !bg-emerald-700 !text-white !border-emerald-700 !text-xs">Descargar Excel para Producto</button>
+          <button type="button" id="paCopy" class="btn !text-xs">Copiar resumen (correo / Teams)</button>
+        </div>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-2 mt-3 text-xs">
+        <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-slate-500 font-semibold uppercase text-[10px]">SKUs</div><div class="text-lg font-bold">${fn(skus.length)}</div></div>
+        <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-slate-500 font-semibold uppercase text-[10px]">Unidades</div><div class="text-lg font-bold">${fn(totU)}</div></div>
+        <div class="p-2.5 rounded-lg border ${isExtra ? 'bg-amber-50 border-amber-200' : 'bg-rose-50 border-rose-200'}"><div class="text-slate-500 font-semibold uppercase text-[10px]">Valor FOB en juego</div><div class="text-lg font-bold">${fmoney(totV)}</div></div>
+        <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-slate-500 font-semibold uppercase text-[10px]">Facturas</div><div class="text-lg font-bold">${fn(invCount)}</div></div>
+        <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-slate-500 font-semibold uppercase text-[10px]">Purchase Orders</div><div class="text-lg font-bold">${fn(poCount)}</div></div>
+      </div>
+      ${motivoCounts.size > 1 || isExtra ? `<div class="flex flex-wrap gap-1.5 mt-2 text-[11px]">${[...motivoCounts.entries()].map(([mo, c]) => `<span class="px-2 py-0.5 rounded-full border bg-white font-semibold">${esc(mo)}: ${fn(c)} SKU(s)</span>`).join('')}</div>` : ''}
+      ${impactHtml ? `<div class="mt-2 p-2.5 rounded-lg bg-slate-50 border text-[11px] text-slate-700">${impactHtml}</div>` : ''}
+      <div class="border rounded-lg overflow-auto flex-1 min-h-[180px] mt-3">
+        <table class="w-full text-xs">
+          <thead><tr class="text-left">
+            <th class="px-2.5 py-2">Temporada</th><th class="px-2.5 py-2">Código</th><th class="px-2.5 py-2">Descripción</th>
+            <th class="px-2.5 py-2">Curva de tallas (unid.)</th><th class="px-2.5 py-2 text-right">Unid.</th><th class="px-2.5 py-2 text-right">FOB $</th>
+            <th class="px-2.5 py-2">Facturas</th><th class="px-2.5 py-2">POs</th><th class="px-2.5 py-2">PTs / Embarque</th><th class="px-2.5 py-2">Canal</th><th class="px-2.5 py-2">Motivo</th>
+          </tr></thead>
+          <tbody>${skus.map(s => `<tr class="border-t align-top hover:bg-slate-50">
+            <td class="px-2.5 py-1.5">${esc(s.season || '—')}</td>
+            <td class="px-2.5 py-1.5 font-bold text-slate-900 whitespace-nowrap">${esc(s.codigo)}</td>
+            <td class="px-2.5 py-1.5 max-w-[14rem]">${esc(s.descripcion || '—')}</td>
+            <td class="px-2.5 py-1.5"><div class="flex flex-wrap gap-1 max-w-[18rem]">${s.tallas.map(([tt, q]) => `<span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 border">${esc(tt)}: <b>${fn(q)}</b></span>`).join('')}</div></td>
+            <td class="px-2.5 py-1.5 num font-bold">${fn(s.qty)}</td>
+            <td class="px-2.5 py-1.5 num">${fmoney(s.value)}</td>
+            <td class="px-2.5 py-1.5 font-mono text-[11px] max-w-[10rem] break-words">${esc(s.invoices.join(', ') || '—')}</td>
+            <td class="px-2.5 py-1.5 text-[11px] max-w-[12rem] break-words">${esc(s.pos.join(', ') || '—')}</td>
+            <td class="px-2.5 py-1.5 text-[11px] max-w-[12rem] break-words">${esc([s.pts.slice(0, 6).join(', ') + (s.pts.length > 6 ? ` (+${s.pts.length - 6})` : ''), s.embarques.join(', ')].filter(Boolean).join(' · ') || '—')}</td>
+            <td class="px-2.5 py-1.5 text-[11px]">${esc(s.canales.join(', ') || '—')}</td>
+            <td class="px-2.5 py-1.5 text-[11px] ${isExtra ? 'text-amber-800' : 'text-rose-800'} font-semibold">${esc(s.motivos.join(' / ') || '—')}</td>
+          </tr>`).join('')}</tbody>
+        </table>
+      </div>
+      ${instruction ? `<div class="mt-2 p-2.5 rounded-lg ${isExtra ? 'bg-amber-50 border border-amber-200 text-amber-950' : 'bg-rose-50 border border-rose-200 text-rose-950'} text-[11px]">${esc(instruction)}</div>` : ''}
+      <div class="flex flex-wrap justify-between items-center gap-2 mt-4">
+        <span id="paMsg" class="text-[11px] text-emerald-700 font-semibold"></span>
+        <div class="flex gap-2">
+          <button type="button" data-pa="cancel" class="btn">${esc(cancelLabel)}</button>
+          <button type="button" data-pa="continue" class="btn btn-p">${esc(continueLabel)}</button>
+        </div>
+      </div>
+    </div>`;
+    m.classList.remove('hidden');
+    m.onclick = null;
+    $('paXlsx').onclick = () => { exportProductAlertExcel(type, skus, lines, meta); $('paMsg').textContent = '✓ Excel descargado'; };
+    $('paCopy').onclick = async () => {
+      const txt = buildProductAlertPlainText(type, skus, meta);
+      try { await navigator.clipboard.writeText(txt); $('paMsg').textContent = '✓ Resumen copiado al portapapeles'; }
+      catch (e) { $('paMsg').textContent = 'No se pudo copiar automáticamente; usa el Excel.'; }
+    };
+    m.querySelectorAll('[data-pa]').forEach(b => { b.onclick = () => resolve(b.dataset.pa); });
+  });
+  m.classList.add('hidden');
+  return { action: res, skus };
+}
+
+// Guarda la alerta en el seguimiento (solo cuando el proceso se aplicó / generó)
+function logProductAlert(type, { source, fileName, skus, lines }) {
+  if (!skus || !skus.length) return null;
+  const rec = {
+    id: 'PALERT_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    type, brand: S.brand, date: new Date().toISOString(), source: source || '', fileName: fileName || '',
+    items: skus.map(s => ({ ...s, status: 'PENDIENTE', statusDate: '' })),
+    lines: lines.map(l => ({ ...l }))
+  };
+  getProductAlerts().unshift(rec);
+  return rec;
+}
+
+// tplCache: Map(marca -> catálogo) para no reconstruir el catálogo por cada SKU
+function isSkuInTemplate(brand, season, codigo, tplCache = new Map()) {
+  if (!tplCache.has(brand)) tplCache.set(brand, getBrandTplCatalogMap(brand));
+  const { tplBySeason, globalTplItems } = tplCache.get(brand);
+  const seasonTpl = tplBySeason[norm(season)] || globalTplItems;
+  const it = seasonTpl ? seasonTpl[norm(codigo)] : null;
+  return Boolean(it && Number(it.pvp) > 0);
+}
+function productAlertItemStatus(rec, item, tplCache) {
+  if (item.status === 'GESTIONADO') return 'GESTIONADO';
+  if (rec.type === 'SIN_PLANTILLA' && isSkuInTemplate(rec.brand, item.season, item.codigo, tplCache)) return 'RESUELTO';
+  return 'PENDIENTE';
+}
+function countPendingProductAlerts(brand = S.brand) {
+  let n = 0;
+  const tplCache = new Map();
+  for (const rec of getProductAlerts()) {
+    if (rec.brand !== brand) continue;
+    for (const it of (rec.items || [])) if (productAlertItemStatus(rec, it, tplCache) === 'PENDIENTE') n++;
+  }
+  return n;
+}
+
+/* Seguimiento de alertas enviadas a Producto (por fecha, tipo y estado) */
+function viewProductAlertsLog() {
+  const m = $('modal');
+  let page = 1;
+  const pageSize = 80;
+  const flat = () => {
+    const out = [];
+    const tplCache = new Map();
+    for (const rec of getProductAlerts()) {
+      if (rec.brand !== S.brand) continue;
+      (rec.items || []).forEach((it, idx) => out.push({ rec, it, idx, status: productAlertItemStatus(rec, it, tplCache), day: isoToLocalDay(rec.date) }));
+    }
+    return out;
+  };
+  m.innerHTML = `<div class="bg-white rounded-lg shadow-xl w-full max-w-[96vw] max-h-[92vh] flex flex-col p-6">
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+      <div>
+        <h3 class="text-lg font-semibold text-slate-900">Alertas para Producto · ${esc(S.brand)}</h3>
+        <p class="text-xs text-slate-500">Compras extra sin saldo 10A y SKUs fuera de la Plantilla de Presentación detectados al cargar facturación o armar la OC (LPN). Un SKU sin plantilla pasa a <b>RESUELTO</b> automáticamente cuando ya existe en la plantilla con PVP.</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button type="button" id="palXlsx" class="btn !bg-emerald-700 !text-white !border-emerald-700">Descargar Excel</button>
+        <button type="button" id="palClose" class="btn">Cerrar</button>
+      </div>
+    </div>
+    <div class="flex flex-wrap items-center gap-2 mb-3">
+      <input type="text" id="palSearch" class="border rounded px-3 py-1.5 text-sm w-60 bg-white" placeholder="Buscar código, factura, PO, embarque...">
+      <select id="palType" class="border rounded px-2.5 py-1.5 text-sm bg-white">
+        <option value="">Todos los tipos</option>
+        <option value="COMPRA_EXTRA">Compras extra sin saldo</option>
+        <option value="SIN_PLANTILLA">SKUs sin plantilla</option>
+      </select>
+      <select id="palStatus" class="border rounded px-2.5 py-1.5 text-sm bg-white">
+        <option value="PENDIENTE">Pendientes</option>
+        <option value="">Todos los estados</option>
+        <option value="GESTIONADO">Gestionados</option>
+        <option value="RESUELTO">Resueltos (ya en plantilla)</option>
+      </select>
+      <label class="text-xs text-slate-600 flex items-center gap-1">Desde <input type="date" id="palFrom" class="border rounded px-2 py-1 text-sm bg-white"></label>
+      <label class="text-xs text-slate-600 flex items-center gap-1">Hasta <input type="date" id="palTo" class="border rounded px-2 py-1 text-sm bg-white"></label>
+      <button type="button" id="palBulk" class="btn !text-xs">Marcar filtrados como gestionados</button>
+      <span id="palCount" class="text-xs text-slate-500 ml-auto font-medium"></span>
+    </div>
+    <div class="border rounded-lg overflow-auto flex-1 min-h-[200px]">
+      <table class="w-full text-xs">
+        <thead><tr class="text-left">
+          <th class="px-2.5 py-2">Fecha</th><th class="px-2.5 py-2">Tipo</th><th class="px-2.5 py-2">Origen / Archivo</th><th class="px-2.5 py-2">Temporada</th>
+          <th class="px-2.5 py-2">Código</th><th class="px-2.5 py-2">Descripción</th><th class="px-2.5 py-2">Tallas</th><th class="px-2.5 py-2 text-right">Unid.</th>
+          <th class="px-2.5 py-2 text-right">FOB $</th><th class="px-2.5 py-2">Facturas / POs</th><th class="px-2.5 py-2">Motivo</th><th class="px-2.5 py-2">Estado</th><th class="px-2.5 py-2"></th>
+        </tr></thead>
+        <tbody id="palBody"></tbody>
+      </table>
+    </div>
+    <div class="flex items-center justify-between text-xs mt-3 pt-2 border-t">
+      <span id="palPage" class="text-slate-600"></span>
+      <div class="flex gap-2">
+        <button type="button" id="palPrev" class="btn !py-1 !px-2.5 !text-xs">Anterior</button>
+        <button type="button" id="palNext" class="btn !py-1 !px-2.5 !text-xs">Siguiente</button>
+      </div>
+    </div>
+  </div>`;
+  m.classList.remove('hidden');
+  m.onclick = null;
+
+  const getFiltered = () => {
+    const q = $('palSearch').value.trim().toLowerCase();
+    const ty = $('palType').value, stF = $('palStatus').value, from = $('palFrom').value, to = $('palTo').value;
+    return flat().filter(x => {
+      if (ty && x.rec.type !== ty) return false;
+      if (stF && x.status !== stF) return false;
+      if (from && x.day < from) return false;
+      if (to && x.day > to) return false;
+      if (q) {
+        const hay = [x.it.codigo, x.it.descripcion, ...(x.it.invoices || []), ...(x.it.pos || []), ...(x.it.embarques || []), x.rec.fileName].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  };
+  const badge = s => s === 'PENDIENTE'
+    ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">PENDIENTE</span>'
+    : s === 'RESUELTO'
+      ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">RESUELTO</span>'
+      : '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700 border">GESTIONADO</span>';
+  const draw = () => {
+    const rows = getFiltered();
+    const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+    if (page > totalPages) page = totalPages;
+    $('palBody').innerHTML = rows.slice((page - 1) * pageSize, page * pageSize).map(x => `<tr class="border-t align-top hover:bg-slate-50">
+      <td class="px-2.5 py-1.5 whitespace-nowrap">${esc(fmtDateTimeEs(x.rec.date))}</td>
+      <td class="px-2.5 py-1.5 whitespace-nowrap font-semibold ${x.rec.type === 'COMPRA_EXTRA' ? 'text-amber-800' : 'text-rose-800'}">${esc((PRODUCT_ALERT_TYPES[x.rec.type] || {}).short || x.rec.type)}</td>
+      <td class="px-2.5 py-1.5 max-w-[12rem] truncate" title="${esc(x.rec.fileName)}">${esc(x.rec.source)}<div class="text-[10px] text-slate-500 truncate">${esc(x.rec.fileName)}</div></td>
+      <td class="px-2.5 py-1.5">${esc(x.it.season || '—')}</td>
+      <td class="px-2.5 py-1.5 font-bold text-slate-900 whitespace-nowrap">${esc(x.it.codigo)}</td>
+      <td class="px-2.5 py-1.5 max-w-[12rem] truncate" title="${esc(x.it.descripcion)}">${esc(x.it.descripcion || '—')}</td>
+      <td class="px-2.5 py-1.5 text-[10px] font-mono max-w-[12rem]">${esc((x.it.tallas || []).map(([tt, q]) => `${tt}:${q}`).join(' '))}</td>
+      <td class="px-2.5 py-1.5 num font-semibold">${fn(x.it.qty)}</td>
+      <td class="px-2.5 py-1.5 num">${fmoney(x.it.value)}</td>
+      <td class="px-2.5 py-1.5 text-[10px] max-w-[12rem] break-words">${esc((x.it.invoices || []).join(', '))}${(x.it.pos || []).length ? `<div class="text-slate-500">${esc(x.it.pos.join(', '))}</div>` : ''}</td>
+      <td class="px-2.5 py-1.5 text-[10px]">${esc((x.it.motivos || []).join(' / '))}</td>
+      <td class="px-2.5 py-1.5">${badge(x.status)}${x.it.statusDate ? `<div class="text-[10px] text-slate-500">${esc(fmtDateTimeEs(x.it.statusDate))}</div>` : ''}</td>
+      <td class="px-2.5 py-1.5">${x.status === 'RESUELTO' ? '' : `<button type="button" class="btn !py-0.5 !px-2 !text-[11px]" data-palt="${esc(x.rec.id)}|${x.idx}">${x.status === 'GESTIONADO' ? 'Reabrir' : 'Gestionado'}</button>`}</td>
+    </tr>`).join('') || `<tr><td colspan="13" class="p-8 text-center text-slate-400">No hay alertas con estos filtros.</td></tr>`;
+    const pendTot = flat().filter(x => x.status === 'PENDIENTE');
+    $('palCount').textContent = `${fn(rows.length)} SKU(s) · ${fn(rows.reduce((a, x) => a + (Number(x.it.qty) || 0), 0))} u. · ${fmoney(rows.reduce((a, x) => a + (Number(x.it.value) || 0), 0))} · Pendientes totales: ${fn(pendTot.length)}`;
+    $('palPage').textContent = `Página ${page} de ${totalPages}`;
+    $('palPrev').disabled = page <= 1;
+    $('palNext').disabled = page >= totalPages;
+    $('palBody').querySelectorAll('[data-palt]').forEach(b => {
+      b.onclick = async () => {
+        const [rid, idx] = b.dataset.palt.split('|');
+        const rec = getProductAlerts().find(r => r.id === rid);
+        if (!rec) return;
+        const it = rec.items[Number(idx)];
+        it.status = it.status === 'GESTIONADO' ? 'PENDIENTE' : 'GESTIONADO';
+        it.statusDate = it.status === 'GESTIONADO' ? new Date().toISOString() : '';
+        await saveMeta();
+        draw();
+      };
+    });
+  };
+  $('palBulk').onclick = async () => {
+    const rows = getFiltered().filter(x => x.status === 'PENDIENTE');
+    if (!rows.length) return;
+    const nowIso = new Date().toISOString();
+    rows.forEach(x => { x.it.status = 'GESTIONADO'; x.it.statusDate = nowIso; });
+    await saveMeta();
+    draw();
+  };
+  $('palXlsx').onclick = () => {
+    const rows = getFiltered();
+    if (!rows.length) return;
+    const aoa = [['Fecha', 'Tipo', 'Origen', 'Archivo', 'Temporada', 'Código', 'Descripción', 'Curva de tallas', 'Unidades', 'Valor FOB', 'Facturas', 'Purchase Orders', 'PTs', 'Embarque', 'Canal', 'Motivo', 'Estado', 'Fecha estado'],
+      ...rows.map(x => [fmtDateTimeEs(x.rec.date), (PRODUCT_ALERT_TYPES[x.rec.type] || {}).label || x.rec.type, x.rec.source, x.rec.fileName, x.it.season, x.it.codigo, x.it.descripcion,
+        (x.it.tallas || []).map(([tt, q]) => `${tt}: ${q}`).join(' | '), x.it.qty, x.it.value, (x.it.invoices || []).join(', '), (x.it.pos || []).join(', '),
+        (x.it.pts || []).join(', '), (x.it.embarques || []).join(', '), (x.it.canales || []).join(', '), (x.it.motivos || []).join(' / '), x.status, x.it.statusDate ? fmtDateTimeEs(x.it.statusDate) : ''])];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'ALERTAS PRODUCTO');
+    writeModernExcelFile(wb, `SEGUIMIENTO_ALERTAS_PRODUCTO_${S.brand}_${isoToLocalDay(new Date().toISOString())}.xlsx`);
+  };
+  ['palSearch', 'palFrom', 'palTo'].forEach(id => { $(id).oninput = () => { page = 1; draw(); }; });
+  ['palType', 'palStatus'].forEach(id => { $(id).onchange = () => { page = 1; draw(); }; });
+  $('palPrev').onclick = () => { if (page > 1) { page--; draw(); } };
+  $('palNext').onclick = () => { page++; draw(); };
+  $('palClose').onclick = () => { m.classList.add('hidden'); render(); };
+  draw();
+}
+
+// Revisa contra la Plantilla de Presentación: SKUs inexistentes o sin PVP (información incompleta para Producto)
+function findTemplateGaps(brand, items) {
+  // items: [{ season, codNorm, ...line }]
+  const { tplBySeason, globalTplItems } = getBrandTplCatalogMap(brand);
+  const out = [];
+  for (const it of items) {
+    const seasonTpl = tplBySeason[norm(it.season)] || globalTplItems;
+    const tplItem = seasonTpl ? seasonTpl[it.codNorm] : null;
+    if (!tplItem) out.push({ ...it, motivo: tplBySeason[norm(it.season)] ? 'No existe en la Plantilla de la temporada' : `Sin plantilla cargada para ${it.season || 'la temporada'}` });
+    else if (!(Number(tplItem.pvp) > 0)) out.push({ ...it, motivo: 'En plantilla pero sin PVP' });
+  }
+  return out;
+}
 
 let pendingDepcoBillFile = null;
 let pendingDepcoPtsFile = null;
@@ -4412,6 +4807,7 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '') {
     const outputRows = [];
     const canalSummary = {};
     let totalUnits = 0;
+    const lpnAlertLines = []; // para validar contra la Plantilla de Presentación antes de entregar la OC a Producto
 
     for (const o of raw) {
       const matRaw = String(getRowVal(o, ['Material', 'Item Description', 'Código', 'Codigo']) ?? '').trim();
@@ -4491,6 +4887,10 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '') {
         fobMarca, pvp, p4, pmy, gridVal, qty, tallaSap, idNoSpace, sapCode, eanCode,
         ptRaw, invDate, invNum, eanCode, idfNoSpace, canalFactura, rowEmb
       ]);
+      lpnAlertLines.push({
+        season: seasonDet, codNorm, codigo: matRaw, descripcion, talla: tallaSap, grid: gridVal, qty, fob: fobMarca,
+        invoice: invNum, invoiceDate: invDate, po: poRaw, pt: ptRaw, embarque: rowEmb, canal: canalFactura, lpn: lpnId
+      });
     }
 
     if (!outputRows.length) {
@@ -4498,11 +4898,40 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '') {
       return modal('Sin filas generadas', 'No se encontraron líneas válidas (o ningún PT coincidió con el archivo de PTs de COMEX seleccionado).');
     }
 
+    // Validar contra la Plantilla de Presentación ANTES de entregar la OC (LPN) a Producto
+    const lpnTplGaps = findTemplateGaps('Adidas', lpnAlertLines);
+    let lpnTplAlert = null;
+    if (lpnTplGaps.length) {
+      busy();
+      lpnTplAlert = await showProductAlertModal({
+        type: 'SIN_PLANTILLA',
+        title: 'OC (LPN) para Producto con SKUs fuera de la Plantilla de Presentación',
+        intro: `Estos códigos van en la OC (LPN) del embarque <b>${esc(embOverride || defaultEmb)}</b> pero <b>no existen en la Plantilla de Presentación</b> (o no tienen PVP). Si generas la OC así, Producto la recibirá <b>sin línea, grupo, categoría, actividad, descripción ni precios (PVP, P4, PMY)</b> en esas filas.`,
+        lines: lpnTplGaps,
+        fileName: billFile ? billFile.name : '',
+        source: 'DEPCO Paso 1 · OC (LPN)',
+        instruction: 'Recomendado: cancela, pide a Producto completar la Plantilla de Presentación con estos SKUs, cárgala en Maestros → Plantilla Presentación y vuelve a generar la OC (LPN). Si generas la OC igual, envía también este Excel para que Producto complete esas filas.',
+        impactHtml: '💰 Impacto: una OC incompleta retrasa la asignación de canales y precios finales, la nacionalización y el ingreso a tiendas (ventas y flujo de caja).',
+        continueLabel: 'Generar OC igualmente',
+        cancelLabel: 'Cancelar (no generar OC)',
+        withLpn: true
+      });
+      if (lpnTplAlert.action !== 'continue') {
+        return modal('OC (LPN) no generada', 'No se descargó la OC. Completa la Plantilla de Presentación con los SKUs faltantes y vuelve a generarla. Puedes revisar las alertas en <b>Maestros → Alertas para Producto</b> cuando la generes.');
+      }
+      busy('Generando OC (LPN)…');
+      await tick();
+    }
+
     const embLabel = embOverride || defaultEmb || 'EMBARQUE';
     const wbOut = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wbOut, XLSX.utils.aoa_to_sheet([LPN_OC_HEADERS, ...outputRows]), 'Hoja1');
     const outFileName = `OC (LPN) ${embLabel}.xlsx`;
     writeModernExcelFile(wbOut, outFileName);
+    if (lpnTplAlert) {
+      logProductAlert('SIN_PLANTILLA', { source: `DEPCO Paso 1 · OC (LPN) ${embLabel}`, fileName: billFile ? billFile.name : '', skus: lpnTplAlert.skus, lines: lpnTplGaps });
+      await saveMeta();
+    }
 
     busy();
     const canalBadges = Object.entries(canalSummary)
@@ -4514,6 +4943,7 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '') {
       'OC (LPN) Generada y Descargada',
       `<div class="space-y-2.5 text-slate-700">
          <p>Se generó el archivo <b>${esc(outFileName)}</b> listo para enviar a Producto con <b>${fn(outputRows.length)} líneas de cartón (LPN)</b> y <b>${fn(totalUnits)} unidades</b>.</p>
+         ${lpnTplAlert ? `<div class="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-xs">⚠️ La OC incluye <b>${fn(lpnTplAlert.skus.length)} SKU(s)</b> fuera de la Plantilla de Presentación (incompletos). Quedaron registrados en <b>Maestros → Alertas para Producto</b>; envía también el Excel de la alerta a Producto.</div>` : ''}
          <div class="p-3 rounded-lg bg-slate-50 border text-xs">
            <div class="font-bold text-slate-800 mb-1.5">Distribución por CANAL FACTURA (cruzado vs. 10A):</div>
            <div>${canalBadges}</div>
@@ -6306,7 +6736,14 @@ async function processBrandBilling(file, ptsFile = null) {
           sap: line.tallaSap,
           canal: line.canalInicial,
           qty: rem,
-          diag: diagReason
+          diag: diagReason,
+          // Datos completos para la alerta a Producto
+          descripcion: line.descripcion || '',
+          fob: line.netPrice || 0,
+          invoiceDate: line.invoiceDate || '',
+          po: line.poNumber || '',
+          embarque: line.embarque || '',
+          compraExtraFlag: line.compraExtra || ''
         });
         disaggregatedLines.push({
           ...line,
@@ -6454,6 +6891,53 @@ async function processBrandBilling(file, ptsFile = null) {
     S.lastBillingPreview = buildPreviewSnapshot();
     busy();
 
+    // ---- ALERTA 1: SKUs facturados que NO están en la Plantilla de Presentación (o sin PVP) ----
+    const billFileName = file ? file.name : '';
+    const tplGapLines = findTemplateGaps(S.brand, consolidatedLines.map(l => ({
+      season: l.temporada, codNorm: l.codNorm, codigo: l.material, descripcion: l.descripcion || '',
+      talla: l.tallaSap, grid: l.gridValue, qty: l.qty, fob: l.netPrice, invoice: l.invoiceNumber, invoiceDate: l.invoiceDate,
+      po: l.poNumber, pt: l.ptKey, embarque: l.embarque, canal: l.canalInicial
+    })));
+    let tplGapAlert = null;
+    if (tplGapLines.length) {
+      tplGapAlert = await showProductAlertModal({
+        type: 'SIN_PLANTILLA',
+        title: `SKUs facturados que no están completos en la Plantilla de Presentación · ${S.brand}`,
+        intro: `Estos códigos vienen en el Detalle de Facturación pero <b>no existen en la Plantilla de Presentación</b> (o no tienen PVP). Sin ellos, el Detalle Maestro y la OC para Producto salen <b>sin descripción, grupo, actividad, línea ni precios</b>. Pide a Producto que los agregue a la plantilla.`,
+        lines: tplGapLines,
+        fileName: billFileName,
+        source: 'Detalle de Facturación',
+        instruction: 'Acción para Producto: agregar estos SKUs a la Plantilla de Presentación con jerarquía (grupo, categoría, actividad, línea), FOB y precios (PVP, P4, PMY), y reenviarla para cargarla en Maestros → Plantilla Presentación.',
+        impactHtml: '💰 Impacto: sin PVP en plantilla no se puede validar margen ni detectar reetiquetados; sin jerarquía el producto no se asigna correctamente a canal ni aparece bien en los reportes de venta.',
+        continueLabel: 'Continuar con la facturación',
+        cancelLabel: 'Cancelar (primero actualizar plantilla)'
+      });
+      if (tplGapAlert.action !== 'continue') return;
+    }
+
+    // ---- ALERTA 2: Compras extra / unidades facturadas sin saldo en 10A ----
+    const extraLines = unmatched.map(u => ({
+      season: u.temp, codigo: u.cod, descripcion: u.descripcion, talla: u.sap, grid: u.grid, qty: u.qty, fob: u.fob,
+      invoice: u.inv, invoiceDate: u.invoiceDate, po: u.po, pt: u.pt, embarque: u.embarque, canal: u.canal,
+      motivo: classifyMissingBalance(u.diag), detalle: u.diag
+    }));
+    let extraAlert = null;
+    if (extraLines.length) {
+      extraAlert = await showProductAlertModal({
+        type: 'COMPRA_EXTRA',
+        title: `Facturación sin saldo en la compra (posibles compras extra) · ${S.brand}`,
+        intro: `La marca facturó <b>${fn(extraLines.reduce((a, l) => a + (Number(l.qty) || 0), 0))} unidades</b> que <b>no tienen saldo en la compra 10A</b>. Estas unidades no se pueden descontar ni asignar a un canal hasta que Producto registre la compra extra (o confirme el sobre-envío). Envía este detalle a Producto para que lo gestione.`,
+        lines: extraLines,
+        fileName: billFileName,
+        source: 'Detalle de Facturación',
+        instruction: 'Acción para Producto: confirmar si es COMPRA EXTRA (enviar el archivo de compra extra con canal, tallas y precios para cargarlo en Compras → Cargar compra extra) o si es SOBRE-ENVÍO de la marca para reclamar. Luego vuelve a cargar esta facturación para descontar el saldo.',
+        impactHtml: '💰 Impacto: mercadería ya facturada (flujo de caja comprometido) que no tiene canal ni precio asignado: riesgo de inventario sin destino y de llegar fuera de la ventana de venta.',
+        continueLabel: 'Continuar (aplicar lo que sí tiene saldo)',
+        cancelLabel: 'Cancelar carga'
+      });
+      if (extraAlert.action !== 'continue') return;
+    }
+
     const breakdown = Object.entries(perSeasonUnits)
       .map(([sName, u]) => `<span class="inline-block bg-slate-100 border px-2 py-0.5 rounded text-xs font-semibold mr-1.5">${esc(sName)}: ${fn(u)} unid.</span>`)
       .join('');
@@ -6526,6 +7010,9 @@ async function processBrandBilling(file, ptsFile = null) {
 
     const ch = await new Promise(resolve => {
       const m = $('modal');
+      // Valores escritos por el usuario: se conservan al ir a la Vista Previa y volver
+      const confirmInputs = { emb: defaultPtsEmb, fecha: '' };
+      const mountConfirm = () => {
       m.innerHTML = `<div class="bg-white rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6">
         <h3 class="text-lg font-semibold mb-3">Confirmar Detalle de Facturación ${esc(S.brand)} (10A → P24)</h3>
         <div class="text-sm space-y-3 text-slate-700">
@@ -6564,7 +7051,12 @@ async function processBrandBilling(file, ptsFile = null) {
         </div>
       </div>`;
       m.classList.remove('hidden');
+      m.onclick = null;
       icons();
+      $('inpBillEmb').value = confirmInputs.emb;
+      $('inpBillFechaIng').value = confirmInputs.fecha;
+      $('inpBillEmb').oninput = () => { confirmInputs.emb = $('inpBillEmb').value; };
+      $('inpBillFechaIng').oninput = () => { confirmInputs.fecha = $('inpBillFechaIng').value; };
 
       const btnEditPo = $('btnEditAllPOsFromConfirm');
       if (btnEditPo) {
@@ -6573,6 +7065,17 @@ async function processBrandBilling(file, ptsFile = null) {
           resolve('edit_po');
         };
       }
+      // Vista Previa: al cerrarla se vuelve a esta misma confirmación (antes se perdía y había que recargar el archivo)
+      $('btnPreviewBillingFromConfirm').onclick = ev => {
+        ev.stopPropagation();
+        confirmInputs.emb = $('inpBillEmb').value;
+        confirmInputs.fecha = $('inpBillFechaIng').value;
+        viewBillingPreviewModal(S.lastBillingPreview, { onClose: mountConfirm });
+      };
+      $('btnDownloadBillingFromConfirm').onclick = ev => {
+        ev.stopPropagation();
+        exportBillingPreviewExcel(S.lastBillingPreview);
+      };
       $('btnCancelBillConfirm').onclick = ev => {
         ev.stopPropagation();
         m.classList.add('hidden');
@@ -6580,9 +7083,13 @@ async function processBrandBilling(file, ptsFile = null) {
       };
       $('btnApplyBillConfirm').onclick = ev => {
         ev.stopPropagation();
+        confirmInputs.emb = $('inpBillEmb').value;
+        confirmInputs.fecha = $('inpBillFechaIng').value;
         m.classList.add('hidden');
         resolve('ok');
       };
+      };
+      mountConfirm();
     });
 
     if (ch === 'edit_po') {
@@ -6617,6 +7124,11 @@ async function processBrandBilling(file, ptsFile = null) {
         item.row['Fecha de ingreso embarque'] = '';
       }
     });
+
+    // Registrar en el seguimiento de Alertas para Producto
+    if (tplGapAlert) logProductAlert('SIN_PLANTILLA', { source: 'Detalle de Facturación', fileName: billFileName, skus: tplGapAlert.skus, lines: tplGapLines });
+    if (extraAlert) logProductAlert('COMPRA_EXTRA', { source: 'Detalle de Facturación', fileName: billFileName, skus: extraAlert.skus, lines: extraLines });
+    if (tplGapAlert || extraAlert) await saveMeta();
 
     busy('Guardando descuento de facturación en la base local…');
     await tick();
@@ -6697,6 +7209,7 @@ async function buildFullJsonBackupObject() {
     depcoLpnHistory: S.depcoLpnHistory || [],
     tiendasConsolHistory: S.tiendasConsolHistory || [],
     templateHistory: S.templateHistory || {},
+    productAlerts: S.productAlerts || [],
     seasonsData
   };
 }
@@ -6780,6 +7293,7 @@ async function importJsonBackup(file) {
       if (Array.isArray(data.depcoLpnHistory)) S.depcoLpnHistory = data.depcoLpnHistory;
       if (Array.isArray(data.tiendasConsolHistory)) S.tiendasConsolHistory = data.tiendasConsolHistory;
       if (data.templateHistory && typeof data.templateHistory === 'object') S.templateHistory = data.templateHistory;
+      if (Array.isArray(data.productAlerts)) S.productAlerts = data.productAlerts;
 
       for (const [key, entry] of Object.entries(data.seasonsData)) {
         const b = entry.brand || key.split('|')[0];
@@ -7133,6 +7647,7 @@ function renderMain() {
     ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-indigo-100 text-indigo-800 border border-indigo-300">${fn(depcoUnitsCount)}</span>`
     : '';
   const mastersTotal = (tplCount > 0 ? 1 : 0) + (sizeCount > 0 ? 1 : 0) + (sapBrandCount > 0 ? 1 : 0);
+  const pendingProdAlerts = countPendingProductAlerts(S.brand);
 
   const tabs = [
     ['dash', 'Dashboard', 'layout-dashboard', ''],
@@ -7215,6 +7730,7 @@ function renderMain() {
               <svg class="w-4 h-4 text-violet-700 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>
               <span>Maestros</span>
               ${mastersTotal > 0 ? `<span class="px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-violet-200 text-violet-900">${mastersTotal}/3</span>` : ''}
+              ${pendingProdAlerts > 0 ? `<span class="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white" title="Alertas para Producto pendientes">${fn(pendingProdAlerts)} alertas</span>` : ''}
               <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-violet-500"></i>
             </button>
             <div id="ddMaestros" class="dd-menu hidden !min-w-[305px]">
@@ -7247,6 +7763,18 @@ function renderMain() {
                     <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-100 text-sky-900">${fn(sapBrandCount)} tallas</span>
                   </div>
                   <div class="text-[11px] text-slate-500">Cruza ID (Material + Talla SAP) → MAR SAP y EAN</div>
+                </div>
+              </button>
+              <div class="dd-sep"></div>
+              <div class="dd-lbl">Seguimiento con Producto</div>
+              <button type="button" class="dd-item" onclick="$('ddMaestros').classList.add('hidden'); viewProductAlertsLog()">
+                <i data-lucide="bell-ring" class="w-4 h-4 text-rose-700 shrink-0 mt-0.5"></i>
+                <div class="flex-1">
+                  <div class="font-semibold text-slate-900 flex items-center justify-between">
+                    <span>Alertas para Producto</span>
+                    <span class="text-[10px] font-bold px-1.5 py-0.5 rounded ${pendingProdAlerts > 0 ? 'bg-rose-100 text-rose-900' : 'bg-slate-100 text-slate-600'}">${fn(pendingProdAlerts)} pendientes</span>
+                  </div>
+                  <div class="text-[11px] text-slate-500">Compras extra sin saldo y SKUs fuera de plantilla · Excel</div>
                 </div>
               </button>
             </div>
@@ -11688,6 +12216,8 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     if (Array.isArray(savedTiendasHist)) S.tiendasConsolHistory = savedTiendasHist;
     const savedTplHist = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('templateHistory'));
     if (savedTplHist && typeof savedTplHist === 'object') S.templateHistory = savedTplHist;
+    const savedProdAlerts = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('productAlerts'));
+    if (Array.isArray(savedProdAlerts)) S.productAlerts = savedProdAlerts;
     const act =await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('active'));
     if (act && act.brand && act.season) {
       S.brand = act.brand;
