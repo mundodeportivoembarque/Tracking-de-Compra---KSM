@@ -471,6 +471,7 @@ const S = {
   skuTrace: { selectedSku: '', q: '', scope: 'season' },
   dropTab: { viewMode: 'pivot', q: '', canal: '', factura: '', expandedSku: null },
   counts: {},
+  seasonTotals: {},
   f: { q: '', etapa: '', detalle: '', canal: '', canalFinal: '', embarque: '', quincena: '', precioCambio: '' },
   dashF: { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', detalle: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: 'units', chartYear: '' },
   corp: { year: '', scope: 'season', expandedMonth: null },
@@ -714,9 +715,48 @@ async function saveMeta() {
 async function refreshCounts() {
   for (const b in S.seasons) {
     for (const s of S.seasons[b]) {
-      S.counts[b + '|' + s] = await rq((await dbTx('rows', 'readonly')).objectStore('rows').index('sb').count(b + '|' + s));
+      const k = b + '|' + s;
+      S.counts[k] = await rq((await dbTx('rows', 'readonly')).objectStore('rows').index('sb').count(k));
+      // Compra total (unidades y FOB) de la temporada para el menú lateral.
+      // La temporada activa se suma en vivo desde S.rows (seasonPurchaseTotal); las demás se
+      // recalculan desde la base solo si cambió su número de líneas.
+      // La activa se puede editar: se descarta su caché para releerla al salir de ella
+      if (S.brand === b && S.season === s) { delete S.seasonTotals[k]; continue; }
+      const cached = S.seasonTotals[k];
+      if (cached && cached.lines === S.counts[k]) continue;
+      S.seasonTotals[k] = await sumSeasonFromDb(k, S.counts[k]);
     }
   }
+}
+async function sumSeasonFromDb(k, lines) {
+  const idx = (await dbTx('rows', 'readonly')).objectStore('rows').index('sb');
+  return new Promise((resolve) => {
+    let units = 0, fob = 0;
+    const req = idx.openCursor(IDBKeyRange.only(k));
+    req.onsuccess = () => {
+      const c = req.result;
+      if (!c) return resolve({ lines, units, fob });
+      const r = c.value;
+      units += Number(r['Cantidad'] || 0);
+      fob += Number(r['Valor Neto'] || calcValorNeto(r));
+      c.continue();
+    };
+    req.onerror = () => resolve({ lines, units, fob });
+  });
+}
+// Compra total de una temporada: Σ Cantidad y Σ Valor Neto de todas sus líneas
+// (mismo criterio que el "Total" del Dashboard sin filtros, incluye DROPs).
+function seasonPurchaseTotal(b, s) {
+  const k = b + '|' + s;
+  if (S.brand === b && S.season === s && Array.isArray(S.rows)) {
+    let units = 0, fob = 0;
+    for (const r of S.rows) {
+      units += Number(r['Cantidad'] || 0);
+      fob += Number(r['Valor Neto'] || calcValorNeto(r));
+    }
+    return { lines: S.rows.length, units, fob };
+  }
+  return S.seasonTotals[k] || { lines: S.counts[k] || 0, units: 0, fob: 0 };
 }
 async function reload() {
   const rawRows = S.season ? await dbSeason(sbKey()) : [];
@@ -8177,14 +8217,15 @@ function renderSide() {
       <div class="space-y-0.5">
         ${S.seasons[b].map(s => {
           const on = S.brand === b && S.season === s;
-          const cnt = S.counts[b + '|' + s] || 0;
+          const tot = seasonPurchaseTotal(b, s);
+          const tip = `Compra total ${b} ${s}: ${fn(tot.units)} unidades · FOB ${fmoney(tot.fob)} · ${fn(tot.lines)} líneas`;
           return `<div class="group flex items-center rounded-lg transition ${on ? 'bg-[#d92d20] text-white shadow-sm' : 'text-slate-300 hover:bg-white/[0.07] hover:text-white'}">
-            <button class="flex-1 flex justify-between items-center px-2.5 py-1.5 text-[13px] font-medium" onclick="pick('${b}','${s}')">
+            <button class="flex-1 flex justify-between items-center px-2.5 py-1.5 text-[13px] font-medium" title="${esc(tip)}" onclick="pick('${b}','${s}')">
               <span class="flex items-center gap-2">
                 <i data-lucide="${on ? 'folder-open' : 'folder'}" class="w-3.5 h-3.5 ${on ? 'text-white' : 'text-slate-400'}"></i>
                 <span class="${on ? 'font-bold' : ''}">${esc(s)}</span>
               </span>
-              <span class="text-[11px] font-mono px-1.5 py-0.2 rounded ${on ? 'bg-black/20 text-white font-semibold' : 'text-slate-400'}">${fn(cnt)}</span>
+              <span class="text-[11px] font-mono px-1.5 py-0.2 rounded ${on ? 'bg-black/20 text-white font-semibold' : 'text-slate-400'}">${fn(tot.units)} u</span>
             </button>
           </div>`;
         }).join('')}
