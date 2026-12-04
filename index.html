@@ -122,6 +122,7 @@
 <input type="file" id="fDepcoBill" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fDepcoPts" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fDepcoConsol" accept=".xlsx,.xls,.csv" class="hidden">
+<input type="file" id="fDepcoInstr" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fTiendasDistFinal" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fInterco" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fHistBilling" accept=".xlsx,.xls,.csv" class="hidden">
@@ -540,6 +541,8 @@ const MASTER_COLS = [
   'Etapa', 'Régimen', 'LPN ID', 'Documento', 'EMBARQUE', 'Fecha estimada inicio',
   'Fecha real inicio', 'Fecha estimada fin', 'Fecha real fin', 'Factura', 'Delivery', 'Fecha de factura', 'Fecha de ingreso embarque', 'OBS'
 ];
+// Excel de la Matriz de seguimiento: mismas columnas sin "Seguimiento"
+const MATRIZ_EXPORT_COLS = MASTER_COLS.filter(c => c !== 'Seguimiento');
 // Columnas limpias de compra inicial (sin campos finales de Producto ni facturación) para armar OC inicial (E1)
 const INITIAL_10A_COLS = [
   'Seguimiento', 'Detalle compra', 'Temporada', 'Marca', 'Grupo', 'Categoría', 'Actividad', 'Línea',
@@ -571,6 +574,7 @@ const S = {
   templateHistory: {},
   productAlerts: [],
   depcoConsolidatedBatches: [],
+  depcoInstrucciones: [],
   shipmentStatus: {},
   intercoDocs: [],
   purchaseLedger: {},
@@ -822,6 +826,7 @@ async function saveMeta() {
   t.objectStore('meta').put(S.priceAlertState || null, 'priceAlertState');
   t.objectStore('meta').put(S.depcoOcBuilt || {}, 'depcoOcBuilt');
   t.objectStore('meta').put(S.depcoConsolidatedBatches || [], 'depcoConsolidatedBatches');
+  t.objectStore('meta').put(S.depcoInstrucciones || [], 'depcoInstrucciones');
   t.objectStore('meta').put(S.shipmentStatus || {}, 'shipmentStatus');
   t.objectStore('meta').put(S.intercoDocs || [], 'intercoDocs');
   t.objectStore('meta').put(S.purchaseLedger || {}, 'purchaseLedger');
@@ -5477,7 +5482,7 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '') {
         fileName: billFile ? billFile.name : '',
         source: 'DEPCO Paso 1 · OC (LPN)',
         instruction: 'Recomendado: cancela, pide a Producto completar la Plantilla de Presentación con estos SKUs, cárgala en Maestros → Plantilla Presentación y vuelve a generar la OC (LPN). Si generas la OC igual, envía también este Excel para que Producto complete esas filas.',
-        impactHtml: '💰 Impacto: una OC incompleta retrasa la asignación de canales y precios finales, la nacionalización y el ingreso a tiendas (ventas y flujo de caja).',
+        impactHtml: '💰 Impacto: una OC incompleta retrasa la asignación de canales y precios finales, la salida del depósito y el ingreso a tiendas (ventas y flujo de caja).',
         continueLabel: 'Generar OC igualmente',
         cancelLabel: 'Cancelar (no generar OC)',
         withLpn: true
@@ -5770,14 +5775,14 @@ async function processDepcoConsolidatedOc(file) {
          ${sizeCheck.noteHtml || ''}
          <div class="grid grid-cols-2 gap-2.5 text-xs">
            <div class="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950">
-             <div class="font-bold uppercase text-[11px] text-emerald-800">IMPORTAR → E3-C (Nacionaliza)</div>
+             <div class="font-bold uppercase text-[11px] text-emerald-800">IMPORTAR → sale hacia su canal final</div>
              <div class="text-lg font-bold mt-0.5">${fn(importUnits)} unid.</div>
              <div class="mt-1">${canalBadges || 'Sin unidades'}</div>
            </div>
            <div class="p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-950">
              <div class="font-bold uppercase text-[11px] text-indigo-800">NO IMPORTAR → Saldo DEPCO</div>
              <div class="text-lg font-bold mt-0.5">${fn(depcoUnits)} unid.</div>
-             <div class="text-[11px] text-indigo-700 mt-1">Quedan en inventario <b>DEPCO</b> para nacionalizaciones futuras.</div>
+             <div class="text-[11px] text-indigo-700 mt-1">Quedan en inventario <b>DEPCO</b> hasta su Instrucción DEPCO.</div>
            </div>
          </div>
          ${tiendasItems.length > 0 ? `
@@ -6055,7 +6060,7 @@ async function processDepcoConsolidatedOc(file) {
       'OC Consolidada DEPCO Procesada',
       `<div class="space-y-2.5 text-slate-700">
          <div class="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs space-y-1">
-           <div>✓ <b>Importado a facturado:</b> ${fn(importUnits)} unidades nacionalizadas con sus canales y precios finales.</div>
+           <div>✓ <b>Importado a facturado:</b> ${fn(importUnits)} unidades con sus canales y precios finales.</div>
            <div>✓ <b>Inventario DEPCO:</b> ${fn(depcoUnits)} unidades registradas en régimen <b>DEPCO</b> (disponibles en la pestaña <b>Inventario DEPCO</b>).</div>
          </div>
          ${tiendasBuild.rows.length > 0 ? `
@@ -6299,14 +6304,14 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
       }
     }
   }
-  if (!targets.length) return modal('Sin selección', 'Selecciona al menos una línea o cartón (LPN) pendiente en DEPCO para nacionalizar.');
+  if (!targets.length) return modal('Sin selección', 'Selecciona al menos una línea o cartón (LPN) pendiente en DEPCO para entregar al canal.');
 
   const totalUnits = targets.reduce((a, x) => a + Number(x.it.qty || 0), 0);
   const channels = ['TIENDAS', 'MARATHON', 'OUTLET', 'TAF', 'WEB', 'EXPLORER', 'TELESHOP', 'MAYORISTA', 'TRANS'];
   const ch = await modal(
-    'Nacionalizar Parcial desde E4 → E3/E5/E6',
+    'Entregar al canal desde E4 → E5/E6',
     `<div class="space-y-3 text-slate-700">
-       <p>Vas a nacionalizar <b>${fn(targets.length)} líneas de cartón (LPN)</b> (<b>${fn(totalUnits)} unidades</b>) que estaban almacenadas en <b>DEPCO</b>.</p>
+       <p>Vas a entregar al canal <b>${fn(targets.length)} líneas de cartón (LPN)</b> (<b>${fn(totalUnits)} unidades</b>) que estaban almacenadas en <b>DEPCO</b>.</p>
        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
          <div>
            <label class="block text-xs font-semibold text-slate-700 mb-1">Canal Final de Destino</label>
@@ -6325,7 +6330,7 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
          <span>Si el destino es <b>TIENDAS</b>, generar y descargar archivo <b>INGRESOS TIENDAS CONSOLIDADO</b> automáticamente</span>
        </label>
      </div>`,
-    [['Cancelar', 'c'], ['Nacionalizar a facturado', 'ok', 1]]
+    [['Cancelar', 'c'], ['Entregar al canal', 'ok', 1]]
   );
   if (ch !== 'ok') return;
 
@@ -6334,7 +6339,7 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
   const genTiendas = $('chkDepcoGenTiendas') ? $('chkDepcoGenTiendas').checked : true;
 
   await autoBackupBefore('NACIONALIZAR DESDE DEPCO');
-  busy('Nacionalizando parcial desde E4 a facturado…');
+  busy('Entregando al canal desde E4…');
   await tick();
 
   const allAdidasRows = await getAllBrandRows('Adidas');
@@ -6433,11 +6438,217 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
 
 
   modal(
-    'Nacionalización DEPCO Completada',
+    'Entrega al canal desde DEPCO completada',
     `Se pasaron <b>${fn(totalUnits)} unidades</b> desde <b>DEPCO</b> a <b>facturado (E2–E6)</b>.${tiendasExportedCount > 0 ? `<br><br>📥 Se descargó automáticamente el archivo <b>INGRESOS TIENDAS CONSOLIDADO</b> por <b>${fn(tiendasExportedCount)} unidades</b>.` : ''}`
   );
 }
 
+
+/* ============ FASE B · INSTRUCCIÓN DEPCO (consolidado, ≈1 por mes) ============
+   Mismo formato que la OC (LPN) - CONSOLIDADO / OC Final DEPCO: LPN ID, Item Description, Item Size, LPN Detail Size Value,
+   TALLA SAP, Invoices, CANAL FACTURA, CANAL FINAL, INSTRUCCIÓN, precios finales, EMBARQUE (= embarque en el que llegó y se quedó en DEPCO) y CM.
+   Pasa de E4 (depósito comercial) a Entregado al canal las líneas IMPORTAR: E5-TR / E5-DP / E6-<canal>-<concepto>.
+   - Cruce: Código + Talla + Embarque de origen (+ LPN si coincide), solo contra saldo en E4/E3-D.
+   - NO IMPORTAR / canal final DEPCO: se quedan en E4.
+   - Sin saldo en DEPCO para esa línea: se reporta y NO se aplica (evita doble aplicación). */
+function getDepcoInstructions() {
+  if (!Array.isArray(S.depcoInstrucciones)) S.depcoInstrucciones = [];
+  return S.depcoInstrucciones;
+}
+async function processDepcoInstruction(file) {
+  try {
+    busy('Leyendo Instrucción DEPCO…');
+    await tick();
+    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
+    let targetSheet = wb.SheetNames[0];
+    for (const sName of wb.SheetNames) {
+      const head = (XLSX.utils.sheet_to_json(wb.Sheets[sName], { header: 1, range: 0 })[0] || []).map(norm);
+      if (head.includes('lpnid') || head.includes('instruccion')) { targetSheet = sName; break; }
+    }
+    const raw = XLSX.utils.sheet_to_json(wb.Sheets[targetSheet], { defval: '', raw: true });
+    if (!raw.length) throw new Error('La Instrucción DEPCO no tiene filas.');
+    const parseNum = v => Number(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+    const sizeLookup = buildTallaSapLookup();
+    // Precios finales: el formato repite PVP / P4 / PMY (inicial y final); se toma la última columna de cada uno
+    const allKeys = Object.keys(raw[0] || {});
+    const lastKeyOf = base => {
+      const ks = allKeys.filter(k => { const n = norm(k); return n === base || n === base + '1' || n === base + 'final'; });
+      return ks.length >= 2 ? ks[ks.length - 1] : (ks.find(k => norm(k).endsWith('final')) || null);
+    };
+    const kPvpF = lastKeyOf('pvp'), kP4F = lastKeyOf('p4'), kPmyF = lastKeyOf('pmy');
+    const items = [];
+    for (const o of raw) {
+      const codigo = String(getRowVal(o, ['Item Description', 'Código', 'Codigo', 'Material']) ?? '').trim();
+      const qty = parseNum(getRowVal(o, ['LPN Detail Size Value', 'Cantidad', 'QTY']));
+      if (!codigo || qty <= 0) continue;
+      const itemSize = String(getRowVal(o, ['Item Size', 'Grid Value', 'Talla marca']) ?? '').trim();
+      const explicitSap = String(getRowVal(o, ['TALLA SAP', 'Talla SAP', 'Talla']) ?? '').trim();
+      const grupo = String(getRowVal(o, ['GRUPO', 'Grupo']) ?? '').trim();
+      const tallaSap = resolveTallaSapFromGrid(itemSize, explicitSap, sizeLookup, [], { brand: 'Adidas', material: codigo, grupo });
+      const instrRaw = String(getRowVal(o, ['INSTRUCCIÓN', 'INSTRUCCION', 'Instrucción']) ?? '').trim().toUpperCase();
+      const canalRaw = normalizarCanal(getRowVal(o, ['CANAL FINAL', 'Canal Final']));
+      const noImp = instrRaw.includes('NO IMPORTAR') || canalRaw === 'DEPCO' || !canalRaw;
+      // Tienda específica en CANAL FINAL (ej. CONDADO) → canal TIENDAS con esa tienda como Referencia compra
+      const isStore = !noImp && canalRaw !== 'TIENDAS' && resolverCanalInicial(canalRaw, 'Adidas') === 'TIENDAS';
+      const refExplicit = String(getRowVal(o, ['Referencia compra', 'REFERENCIA COMPRA', 'TIENDA', 'CENTRO']) ?? '').trim().toUpperCase();
+      items.push({
+        lpnId: normalizePtId(getRowVal(o, ['LPN ID', 'Carton Nr.', 'LPN'])),
+        codigo, codNorm: norm(codigo), itemSize, tallaSap, qty,
+        instruccion: noImp ? 'NO IMPORTAR' : 'IMPORTAR',
+        canalFinal: noImp ? 'DEPCO' : (isStore ? 'TIENDAS' : canalRaw),
+        refTienda: !noImp ? ((refExplicit && refExplicit !== 'TIENDAS') ? refExplicit : (isStore ? canalRaw : '')) : '',
+        canalFactura: normalizarCanal(getRowVal(o, ['CANAL FACTURA'])),
+        embarque: String(getRowVal(o, ['EMBARQUE', 'Embarque']) ?? '').trim(),
+        invoices: String(getRowVal(o, ['Invoices', 'Factura']) ?? '').trim(),
+        fobMarca: parseNum(getRowVal(o, ['FOB MARCA', 'FOB'])),
+        pvpFinal: kPvpF ? parseNum(o[kPvpF]) : 0,
+        p4Final: kP4F ? parseNum(o[kP4F]) : 0,
+        pmyFinal: kPmyF ? parseNum(o[kPmyF]) : 0,
+        obs: String(getRowVal(o, ['OBS']) ?? '').trim(),
+        cm: String(getRowVal(o, ['CM']) ?? '').trim()
+      });
+    }
+    if (!items.length) throw new Error('No se encontraron líneas válidas (Item Description + LPN Detail Size Value).');
+
+    // Saldo disponible en depósito comercial (E4 y E3-D) para cruzar
+    const allRows = await getAllBrandRows('Adidas');
+    const depRows = allRows.filter(r => st(r) === 'dep' && Number(r['Cantidad'] || 0) > 0);
+    const poolBy = new Map();
+    for (const r of depRows) {
+      const k = norm(r['Código']);
+      if (!poolBy.has(k)) poolBy.set(k, []);
+      poolBy.get(k).push(r);
+    }
+    const avail = new Map(depRows.map(r => [r, Number(r['Cantidad'] || 0)]));
+    const plan = []; // { it, take: [{ row, q }] , faltante }
+    const toRelease = items.filter(x => x.instruccion === 'IMPORTAR');
+    const stayUnits = items.filter(x => x.instruccion !== 'IMPORTAR').reduce((a, x) => a + x.qty, 0);
+    for (const it of toRelease) {
+      const tal = normTalla(it.tallaSap), grid = normTalla(it.itemSize), emb = embKeyLoose(it.embarque);
+      const cands = (poolBy.get(it.codNorm) || []).filter(r => {
+        const rt = normTalla(r['Talla']), rg = normTalla(r['Talla marca']);
+        if (!(rt === tal || (grid && rg === grid) || rt === grid)) return false;
+        return !emb || embKeyLoose(r['EMBARQUE']) === emb;
+      }).sort((a, b) => (String(b['LPN ID'] || '').includes(it.lpnId) ? 1 : 0) - (String(a['LPN ID'] || '').includes(it.lpnId) ? 1 : 0));
+      let rem = it.qty; const take = [];
+      for (const r of cands) {
+        if (rem <= 0) break;
+        const a = avail.get(r) || 0;
+        if (a <= 0) continue;
+        const q = Math.min(a, rem);
+        avail.set(r, a - q); take.push({ row: r, q }); rem -= q;
+      }
+      plan.push({ it, take, faltante: rem });
+    }
+    const relUnits = plan.reduce((a, p) => a + (p.it.qty - p.faltante), 0);
+    const faltan = plan.filter(p => p.faltante > 0);
+    const byCanal = {};
+    plan.forEach(p => { const u = p.it.qty - p.faltante; if (u > 0) { const c = p.it.canalFinal; byCanal[c] = (byCanal[c] || 0) + u; } });
+    const embs = [...new Set(items.map(x => x.embarque).filter(Boolean))];
+    const embNoDep = embs.filter(e => !depRows.some(r => embKeyLoose(r['EMBARQUE']) === embKeyLoose(e)));
+
+    // Correlativo mensual del consolidado
+    const now = new Date();
+    const defMes = MESES_ES[now.getMonth()].toUpperCase(), defAnio = now.getFullYear();
+    const nextNum = getDepcoInstructions().filter(h => h.mes === defMes && Number(h.anio) === defAnio).length + 1;
+    busy();
+    const ch = await modal(
+      'Confirmar Instrucción DEPCO (consolidado)',
+      `<div class="space-y-3 text-slate-700 text-sm">
+        <p>Archivo <b>${esc(file.name)}</b>: <b>${fn(items.length)}</b> líneas de cartón (${fn(new Set(items.map(x => x.lpnId).filter(Boolean)).size)} LPN) de ${fn(embs.length)} embarque(s) de origen: ${esc(embs.join(', ') || '—')}.</p>
+        <div class="grid grid-cols-3 gap-2">
+          <div><label class="block text-[11px] font-semibold mb-0.5">N° consolidado</label><input id="diNum" type="number" min="1" class="border rounded px-2 py-1 text-sm w-full" value="${nextNum}"></div>
+          <div><label class="block text-[11px] font-semibold mb-0.5">Mes</label><select id="diMes" class="border rounded px-2 py-1 text-sm w-full bg-white">${MESES_ES.map(m => `<option ${m.toUpperCase() === defMes ? 'selected' : ''}>${m.toUpperCase()}</option>`).join('')}</select></div>
+          <div><label class="block text-[11px] font-semibold mb-0.5">Año</label><input id="diAnio" type="number" class="border rounded px-2 py-1 text-sm w-full" value="${defAnio}"></div>
+        </div>
+        <div><label class="block text-[11px] font-semibold mb-0.5">Fecha de ingreso al CD (define el mes en Ingresos por mes)</label><input id="diFecha" type="date" class="border rounded px-2 py-1 text-sm" value="${todayIsoLocal()}"></div>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <div class="p-3 rounded-lg bg-emerald-50 border border-emerald-200"><div class="font-bold uppercase text-[11px] text-emerald-800">Sale de E4 hacia su canal final</div><div class="text-lg font-bold">${fn(relUnits)} u.</div>
+            <div class="mt-1 flex flex-wrap gap-1">${Object.entries(byCanal).sort((a, b) => b[1] - a[1]).map(([c, u]) => `<span class="px-1.5 py-0.5 rounded bg-white border">${esc(c)}: ${fn(u)}</span>`).join('') || '—'}</div></div>
+          <div class="p-3 rounded-lg bg-indigo-50 border border-indigo-200"><div class="font-bold uppercase text-[11px] text-indigo-800">NO IMPORTAR · sigue en E4</div><div class="text-lg font-bold">${fn(stayUnits)} u.</div></div>
+        </div>
+        ${embNoDep.length ? `<div class="p-2 rounded bg-amber-50 border border-amber-300 text-xs text-amber-950">⚠️ Sin saldo en depósito comercial para el/los embarque(s): <b>${esc(embNoDep.join(', '))}</b>. Revisa que el nombre del EMBARQUE sea el mismo con el que la mercadería quedó en DEPCO.</div>` : ''}
+        ${faltan.length ? `<div class="p-2 rounded bg-rose-50 border border-rose-200 text-xs text-rose-950">
+          <b>${fn(faltan.reduce((a, p) => a + p.faltante, 0))} u.</b> en ${fn(faltan.length)} línea(s) no tienen saldo en E4 (ya entregadas al canal o no registradas): no se aplicarán.
+          <div class="max-h-28 overflow-auto mt-1 font-mono text-[10px]">${faltan.slice(0, 40).map(p => `${esc(p.it.codigo)} T${esc(p.it.tallaSap || p.it.itemSize)} · ${esc(p.it.embarque)} · LPN ${esc(p.it.lpnId)} · faltan ${fn(p.faltante)}`).join('<br>')}</div></div>` : ''}
+        ${byCanal.TIENDAS ? `<label class="flex items-center gap-2 text-xs"><input type="checkbox" id="diTiendas" checked> Generar <b>INGRESOS TIENDAS CONSOLIDADO</b> para las ${fn(byCanal.TIENDAS)} u. de TIENDAS</label>` : ''}
+      </div>`,
+      [['Cancelar', 'c'], ['Aplicar instrucción', 'ok', 1]]
+    );
+    if (ch !== 'ok') return;
+    if (!relUnits) return modal('Nada que entregar al canal', 'Ninguna línea IMPORTAR de la instrucción tiene saldo en depósito comercial (E4).');
+    const numero = Number($('diNum').value) || nextNum, mes = $('diMes').value, anio = Number($('diAnio').value) || defAnio;
+    const fechaIng = $('diFecha').value || todayIsoLocal();
+    const genTiendas = $('diTiendas') ? $('diTiendas').checked : false;
+    const ref = `INSTRUCCIÓN DEPCO N° ${numero} ${mes} ${anio}`;
+    if (getDepcoInstructions().some(h => h.ref === ref)) {
+      const ow = await modal('Instrucción repetida', `Ya se cargó la <b>${esc(ref)}</b>. Solo se aplicará lo que aún tenga saldo en E4. ¿Continuar?`, [['Cancelar', 'c'], ['Continuar', 'ok', 1]]);
+      if (ow !== 'ok') return;
+    }
+
+    await autoBackupBefore('INSTRUCCIÓN DEPCO');
+    busy('Aplicando Instrucción DEPCO…');
+    await tick();
+    const changed = new Set(), added = [];
+    const apply = (row, it) => {
+      row['Etapa'] = EP; // se recalcula al grabar: E5-TR / E5-DP / E6-<canal>-<concepto>
+      row['Régimen'] = 'CONSUMO';
+      row['Canal Final'] = it.canalFinal;
+      if (it.refTienda) row['Referencia compra'] = it.refTienda;
+      else if (it.canalFinal !== 'TIENDAS') row['Referencia compra'] = row['Referencia compra'] || it.canalFinal;
+      if (it.lpnId) row['LPN ID'] = it.lpnId;
+      if (it.pvpFinal > 0) row['PVP Final'] = it.pvpFinal;
+      if (it.p4Final > 0) row['P4 Final'] = it.p4Final;
+      if (it.pmyFinal > 0) row['PMY Final'] = it.pmyFinal;
+      row['Fecha de ingreso embarque'] = fechaIng;
+      row['Documento'] = ref;
+      row['OBS'] = `${ref}${it.obs ? ' · ' + it.obs : ''}`;
+      row['Valor Neto'] = calcValorNeto(row);
+    };
+    for (const p of plan) {
+      for (const { row, q } of p.take) {
+        const cur = Number(row['Cantidad'] || 0);
+        if (q >= cur) { apply(row, p.it); changed.add(row); }
+        else {
+          const split = { ...row }; delete split.id;
+          split['Cantidad'] = q; apply(split, p.it); added.push(split);
+          row['Cantidad'] = cur - q; row['Valor Neto'] = calcValorNeto(row); changed.add(row);
+        }
+      }
+    }
+    // Marcar los cartones del inventario DEPCO como liberados
+    const relKey = new Set(plan.filter(p => p.take.length).map(p => `${p.it.lpnId}|${p.it.codNorm}|${normTalla(p.it.tallaSap)}`));
+    for (const b of (S.depcoLpnHistory || [])) for (const it of (b.items || [])) {
+      if (relKey.has(`${it.lpnId}|${norm(it.codigo)}|${normTalla(it.tallaSap)}`)) { it.statusDepco = 'NACIONALIZADO'; it.instruccionRef = ref; it.nacionalizadoFecha = fechaIng; }
+    }
+    // Ingresos Tiendas (opcional)
+    let tiendasU = 0;
+    if (genTiendas) {
+      const tItems = plan.filter(p => p.it.canalFinal === 'TIENDAS' && p.take.length).map(p => ({ ...p.it, qty: p.it.qty - p.faltante, canalFinal: 'TIENDAS', refTiendaFinal: p.it.refTienda }));
+      if (tItems.length) {
+        const { tplBySeason, globalTplItems } = getBrandTplCatalogMap('Adidas');
+        const res = buildIngresosTiendasConsolidatedRows(tItems, allRows, embs[0] || ref, sizeLookup, tplBySeason, globalTplItems);
+        tiendasU = tItems.reduce((a, x) => a + x.qty, 0);
+        S.tiendasConsolHistory = S.tiendasConsolHistory || [];
+        S.tiendasConsolHistory.unshift({ id: 'TCON_' + Date.now(), seq: numero, month: mes, embarque: ref, createdAt: new Date().toLocaleString('es-EC', { dateStyle: 'short', timeStyle: 'short' }), totalUnits: tiendasU, cruceUnits: res.cruceUnits, rows: res.rows });
+        exportIngresosTiendasExcel(res.rows, numero, mes);
+      }
+    }
+    getDepcoInstructions().unshift({
+      id: 'DINS_' + Date.now(), ref, numero, mes, anio, fechaIngreso: fechaIng, fileName: file.name, uploadedAt: new Date().toISOString(),
+      embarques: embs, lines: items.length, releasedUnits: relUnits, stayUnits, missingUnits: faltan.reduce((a, p) => a + p.faltante, 0), byCanal
+    });
+    if (changed.size) await dbPut([...changed]);
+    if (added.length) await dbAdd(added);
+    await saveMeta();
+    await reload();
+    busy();
+    modal('Instrucción DEPCO aplicada', `<b>${esc(ref)}</b>: ${fn(relUnits)} u. pasaron de E4 (depósito comercial) a Entregado al canal, con ingreso al CD el ${esc(fechaIng)}.${stayUnits ? `<br>${fn(stayUnits)} u. NO IMPORTAR siguen en E4.` : ''}${tiendasU ? `<br>📥 Se descargó INGRESOS TIENDAS CONSOLIDADO (${fn(tiendasU)} u.).` : ''}`);
+  } catch (e) {
+    busy();
+    modal('Error al procesar la Instrucción DEPCO', esc(e.message || e));
+  }
+}
 
 /* ============ CARGA DE DISTRIBUCIÓN FINAL DE TIENDAS (ACTUALIZA REFERENCIA COMPRA POR CENTRO/TIENDA EN facturado) ============ */
 async function loadTiendasFinalDistribution(file) {
@@ -8045,6 +8256,7 @@ async function buildFullJsonBackupObject() {
     priceAlertState: S.priceAlertState || null,
     depcoOcBuilt: S.depcoOcBuilt || {},
     depcoConsolidatedBatches: S.depcoConsolidatedBatches || [],
+    depcoInstrucciones: S.depcoInstrucciones || [],
     shipmentStatus: S.shipmentStatus || {},
     intercoDocs: S.intercoDocs || [],
     purchaseLedger: S.purchaseLedger || {},
@@ -8393,6 +8605,7 @@ async function importJsonBackup(file) {
       if (data.priceAlertState && typeof data.priceAlertState === 'object') S.priceAlertState = data.priceAlertState;
       if (data.depcoOcBuilt && typeof data.depcoOcBuilt === 'object') S.depcoOcBuilt = data.depcoOcBuilt;
       if (Array.isArray(data.depcoConsolidatedBatches)) S.depcoConsolidatedBatches = data.depcoConsolidatedBatches;
+      if (Array.isArray(data.depcoInstrucciones)) S.depcoInstrucciones = data.depcoInstrucciones;
       if (data.shipmentStatus && typeof data.shipmentStatus === 'object') S.shipmentStatus = data.shipmentStatus;
       if (Array.isArray(data.intercoDocs)) S.intercoDocs = data.intercoDocs;
       if (data.purchaseLedger && typeof data.purchaseLedger === 'object') S.purchaseLedger = data.purchaseLedger;
@@ -8605,7 +8818,7 @@ document.addEventListener('click', async e => {
   const b10A = e.target.closest('#btnExp10A');
   if (bFull) {
     $('modal').classList.add('hidden');
-    exportExcelWithCols(S.rows, MASTER_COLS, 'Sheet1', `SITUACION_SEGUIMIENTOS_${S.brand}_${S.season}.xlsx`);
+    exportExcelWithCols(S.rows, MATRIZ_EXPORT_COLS, 'Sheet1', `SITUACION_SEGUIMIENTOS_${S.brand}_${S.season}.xlsx`);
   }
   if (b10A) {
     $('modal').classList.add('hidden');
@@ -8765,16 +8978,25 @@ function renderMain() {
   const tabs = [
     // Orden aprobado (proceso general de compra): Dashboard → Compra → Facturación → DEPCO → Ingresos → Prioridades → Alertas → DROPs → Cuadre → Trazabilidad
     ['dash', 'Dashboard', 'layout-dashboard', ''],
-    ['mx', 'Compra · Matriz de seguimiento', 'table', ''],
-    ['billing', 'Detalle Facturación', 'receipt', billBadge],
-    ['depco', 'Inventario DEPCO', 'warehouse', depcoBadge],
-    ['corp', 'Ingresos por Mes', 'calendar-range', ''],
-    ['prio', 'Alertas', 'alarm-clock',`<span id="prioTabBadge">${(S.prioCache && S.prioCache[S.brand] && S.prioCache[S.brand].p3Skus > 0) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-red-600 text-white" title="SKUs en alerta Roja (todas las temporadas)">${fn(S.prioCache[S.brand].p3Skus)} rojo</span>` : ''}</span>`],
-    ['prices', 'Alertas', 'bell-ring', alertBadge],
-    ['drop', 'DROPs', 'ban', (() => { const p = pendingDropAssignments(); return p.length > 0 ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-300" title="DROPs pendientes de asignar canal">${fn(p.length)}</span>` : ''; })()],
-    ['cuadre', 'Cuadre de Saldos', 'scale', ''],
+    ['mx', 'Compra (Matriz)', 'table', ''],
+    ['billing', 'Detalle de facturación', 'receipt', billBadge],
+    ['depco', 'Depósito comercial (DEPCO)', 'warehouse', depcoBadge],
+    ['corp', 'Ingresos por mes', 'calendar-range', ''],
+    ['prio', 'Producto detenido', 'alarm-clock',`<span id="prioTabBadge">${(S.prioCache && S.prioCache[S.brand] && S.prioCache[S.brand].p3Skus > 0) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-red-600 text-white" title="SKUs en alerta Roja (todas las temporadas)">${fn(S.prioCache[S.brand].p3Skus)} rojo</span>` : ''}</span>`],
+    ['prices', 'Para Producto', 'bell-ring', alertBadge],
+    ['drop', 'E7 Cancelado (Drops)', 'ban', (() => { const p = pendingDropAssignments(); return p.length > 0 ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-300" title="DROPs pendientes de asignar canal">${fn(p.length)}</span>` : ''; })()],
+    ['cuadre', 'Cuadre por etapa', 'scale', ''],
     ['sku', 'Trazabilidad SKU', 'route', '']
   ];
+  // Navegación agrupada: 4 pestañas principales con sub-pestañas (las vistas no cambian)
+  const tabById = Object.fromEntries(tabs.map(t => [t[0], t]));
+  const redCount = (S.prioCache && S.prioCache[S.brand] && S.prioCache[S.brand].p3Skus) || 0;
+  const navGroups = NAV_GROUPS.map(g => ({ ...g,
+    badge: g.key === 'alertas' && (redCount || openAlertsCount)
+      ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-red-600 text-white" title="SKUs en alerta Roja · alertas para Producto abiertas">${fn(redCount + openAlertsCount)}</span>` : '' }));
+  const activeGroup = navGroups.find(g => g.tabs.includes(S.tab)) || navGroups[0];
+  if (!S.navLast) S.navLast = {};
+  S.navLast[activeGroup.key] = S.tab;
   const brandAccentBadge = S.brand === 'Adidas'
     ? 'bg-slate-900 text-white'
     : 'bg-[#d92d20] text-white';
@@ -8989,12 +9211,31 @@ function renderMain() {
 
       <!-- Pestañas de Navegación -->
       <div class="nav-strip overflow-x-auto">
-        ${tabs.map(t => `<button class="tab whitespace-nowrap ${S.tab === t[0] ? 'on' : ''}" onclick="S.tab='${t[0]}';S.page=1;render()"><i data-lucide="${t[2]}" class="w-4 h-4 shrink-0 ${S.tab === t[0] ? 'text-[#d92d20]' : 'text-slate-400'}"></i><span>${t[1]}</span>${t[3]}</button>`).join('')}
+        ${navGroups.map(g => { const on = g === activeGroup; return `<button class="tab whitespace-nowrap ${on ? 'on' : ''}" onclick="goNavGroup('${g.key}')"><i data-lucide="${g.icon}" class="w-4 h-4 shrink-0 ${on ? 'text-[#d92d20]' : 'text-slate-400'}"></i><span>${g.label}</span>${g.badge || ''}</button>`; }).join('')}
       </div>
+      ${activeGroup && activeGroup.tabs.length > 1 ? `<div class="flex flex-wrap items-center gap-1.5 py-2 border-t border-slate-100">
+        ${activeGroup.tabs.map(k => { const t = tabById[k]; const on = S.tab === k; return `<button type="button" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs border ${on ? 'bg-slate-900 text-white border-slate-900 font-semibold' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'}" onclick="S.tab='${k}';S.page=1;render()"><i data-lucide="${t[2]}" class="w-3.5 h-3.5 ${on ? 'text-white' : 'text-slate-400'}"></i>${t[1]}${t[3]}</button>`; }).join('')}
+      </div>` : ''}
     </header>
     <section class="flex-1 min-h-0 overflow-y-auto p-6" id="view"></section>
   `;
   ({ dash: vDash, sku: vSkuTrace, corp: vCorp, mx: vMx, depco: vDepco, billing: vBilling, prices: vAlerts, prio: vPrio, cuadre: vCuadre, drop: vDrop })[S.tab]();
+}
+/* ============ NAVEGACIÓN AGRUPADA (4 pestañas principales) ============
+   Resumen · Seguimiento (compra inicial / facturación / DEPCO / trazabilidad SKU / drops E7) · Alertas · Cuadre de saldos (+ ingresos por mes) */
+const NAV_GROUPS = [
+  { key: 'resumen', label: 'Resumen', icon: 'layout-dashboard', tabs: ['dash'] },
+  { key: 'seguimiento', label: 'Seguimiento', icon: 'table', tabs: ['mx', 'billing', 'depco', 'sku', 'drop'] },
+  { key: 'alertas', label: 'Alertas', icon: 'bell-ring', tabs: ['prio', 'prices'] },
+  { key: 'cuadre', label: 'Cuadre de saldos', icon: 'scale', tabs: ['cuadre', 'corp'] }
+];
+function goNavGroup(key) {
+  const g = NAV_GROUPS.find(x => x.key === key);
+  if (!g) return;
+  const last = S.navLast && S.navLast[key];
+  S.tab = g.tabs.includes(last) ? last : g.tabs[0];
+  S.page = 1;
+  render();
 }
 /* ============ SUBETAPAS DE LO FACTURADO + PRIORIDADES POR ANTIGÜEDAD ============
    Ciclo: PENDIENTE (E1) · DROP · FORWARDER · EN TRÁNSITO · DEPCO · TRANS · DEPSI · NACIONALIZADO (con / sin canal final)
@@ -9107,7 +9348,7 @@ async function syncShipmentStatusFromCalendar({ silent = false } = {}) {
     if (changed || rowsUpdated) await reload();
     if (!silent) {
       busy();
-      modal('Calendario de Embarques sincronizado', `Se leyeron <b>${fn(total)} embarques</b> del Calendario. <b>${fn(changed)}</b> estado(s) nuevos o actualizados${rowsUpdated ? ` y <b>${fn(rowsUpdated)} líneas</b> tomaron la fecha real de arribo al CD` : ''}.<br><span class="text-xs text-slate-500">YA ARRIBÓ = Nacionalizado · sin arribo = En tránsito.</span>`);
+      modal('Calendario de Embarques sincronizado', `Se leyeron <b>${fn(total)} embarques</b> del Calendario. <b>${fn(changed)}</b> estado(s) nuevos o actualizados${rowsUpdated ? ` y <b>${fn(rowsUpdated)} líneas</b> tomaron la fecha real de arribo al CD` : ''}.<br><span class="text-xs text-slate-500">YA ARRIBÓ = ingresó al CD · sin arribo = En tránsito (E3).</span>`);
     }
     return S.calendarSync;
   } catch (e) {
@@ -9168,7 +9409,7 @@ function missingOcFinalAlertHtml(sum) {
   return `<div class="mb-4 p-3 rounded-lg bg-red-50 border border-red-300 text-xs text-red-950 flex flex-wrap items-center justify-between gap-2">
     <div>⚠️ <b>Falta cargar la OC final de Producto:</b> ${fn(sum.units)} u. (${fmoney(sum.fob)}) de embarques que ya arribaron al CD no tienen <b>Canal Final</b> en el tracking.
       <div class="mt-1 flex flex-wrap gap-1">${embs.slice(0, 12).map(([e, q]) => `<span class="px-1.5 py-0.5 rounded bg-white border border-red-200 font-semibold">${esc(e)}: ${fn(q)} u.</span>`).join('')}${embs.length > 12 ? `<span class="text-red-700">y ${fn(embs.length - 12)} más</span>` : ''}</div>
-      <div class="mt-1 text-[11px] text-red-800">Cuentan como Nacionalizado, pero el canal final y el fill rate a canal no se pueden confirmar hasta subir la OC.</div>
+      <div class="mt-1 text-[11px] text-red-800">Cuentan como ingresado al CD, pero el canal final y el fill rate a canal no se pueden confirmar hasta subir la OC.</div>
     </div>
     <button type="button" class="btn !bg-red-700 !text-white !border-red-700 !text-xs shrink-0" onclick="$('fOcFinal').click()">Cargar OC Final</button>
   </div>`;
@@ -9244,7 +9485,7 @@ function alertCauseOf(sub, pend) {
     return { key: 'INCOMPLETO', label: `Código incompleto: faltan ${fn(pend.units)} u. por facturar (${det})` };
   }
   if (sub === 'FORWARDER') return { key: 'SIN_EMBARQUE', label: 'Código facturado completo; sin embarque asignado en el forwarder' };
-  if (sub === 'DEPCO') return { key: 'SIN_INSTRUCCION', label: 'En depósito comercial; sin instrucción de nacionalización' };
+  if (sub === 'DEPCO') return { key: 'SIN_INSTRUCCION', label: 'En depósito comercial; sin Instrucción DEPCO' };
   return { key: 'SIN_INTERCO', label: 'En bodega temporal; falta intercompany al canal final' };
 }
 
@@ -9537,7 +9778,7 @@ async function openShipmentStatusModal() {
             <td class="px-2.5 py-1.5"><select data-sh-est="${i}" class="border rounded px-2 py-1 bg-white">
               <option value="" ${!ss.estado ? 'selected' : ''}>Sin estado</option>
               <option value="EN TRANSITO" ${ss.estado === 'EN TRANSITO' ? 'selected' : ''}>EN TRÁNSITO</option>
-              <option value="ARRIBADO" ${ss.estado === 'ARRIBADO' ? 'selected' : ''}>ARRIBADO (nacionalizado)</option>
+              <option value="ARRIBADO" ${ss.estado === 'ARRIBADO' ? 'selected' : ''}>ARRIBADO (ingresó al CD)</option>
             </select></td>
             <td class="px-2.5 py-1.5"><input type="date" data-sh-date="${i}" class="border rounded px-2 py-1 bg-white" value="${esc(ss.fechaArribo || '')}"></td>
             <td class="px-2.5 py-1.5 text-[10px] text-slate-500">${ss.updatedAt ? esc(fmtDateTimeEs(ss.updatedAt)) + ' · ' + esc(ss.source || '') : '—'}</td>
@@ -10832,7 +11073,7 @@ function exportDashSummaryExcel() {
       s.label, s.desc, s.units, Math.round(s.fob * 100) / 100, s.pctUnitsStr, s.pctFobStr
     ])
   ];
-  const crossHeader = first => [first, 'Total Comprado (Unid.)', 'Total Comprado ($)', 'Nacionalizado en Canal Final (Unid.)', 'Nacionalizado en Canal Final ($)',
+  const crossHeader = first => [first, 'Total Comprado (Unid.)', 'Total Comprado ($)', 'E6 Entregado al canal (Unid.)', 'E6 Entregado al canal ($)',
     'Facturado sin canal final (Unid.)', 'Facturado sin canal final ($)', 'E2 Forwarder (Unid.)', 'E3 En tránsito (Unid.)', 'DEPCO (Unid.)', 'TRANS (Unid.)', 'DEPSI (Unid.)',
     'Pendiente E1 (Unid.)', 'Pendiente E1 ($)', 'DROP (Unid.)', 'DROP ($)'];
   const crossRow = g => [g.name, g.totU, Math.round(g.totF * 100) / 100, g.nacU, Math.round(g.nacF * 100) / 100,
@@ -11146,10 +11387,10 @@ async function vDash() {
     { key: '10a', color: '#94a3b8', dot: 'bg-slate-400', badgeCls: 'bg-slate-50 text-slate-800 border-slate-200', label: 'E1 · Pendiente por facturar', desc: 'Comprado, la marca aún no factura (compra canal + compra extra)' },
     { key: 'fw', color: '#f59e0b', dot: 'bg-amber-500', badgeCls: 'bg-amber-50 text-amber-900 border-amber-200', label: 'E2 · Facturado, en forwarder', desc: 'Facturado por la marca, en bodega de Panamá sin embarque' },
     { key: 'transito', color: '#0ea5e9', dot: 'bg-sky-500', badgeCls: 'bg-sky-50 text-sky-900 border-sky-200', label: 'E3 · En tránsito', desc: 'Con embarque asignado, aún no arriba (Calendario). E3-C a consumo · E3-D a depósito comercial' },
-    { key: 'depco', color: '#4f46e5', dot: 'bg-indigo-600', badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200', label: 'E4 · En depósito comercial', desc: 'Arribó al depósito aduanero, pendiente de instrucción de nacionalización' },
-    { key: 'trans', color: '#f97316', dot: 'bg-orange-500', badgeCls: 'bg-orange-50 text-orange-900 border-orange-200', label: 'E5-TR · Trans', desc: 'Nacionalizado en bodega temporal; sale con archivo intercompany' },
-    { key: 'depsi', color: '#8b5cf6', dot: 'bg-violet-500', badgeCls: 'bg-violet-50 text-violet-900 border-violet-200', label: 'E5-DP · Depsi', desc: 'Nacionalizado en depósito simple; sale con archivo intercompany' },
-    { key: 'nac', color: '#16a34a', dot: 'bg-emerald-600', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200', label: 'E6 · Entregado al canal', desc: 'Arribó al CD (Calendario: YA ARRIBÓ), está nacionalizado y asignado a su canal final real (tienda, Key Account o mayorista), listo para la venta. Incluye lo que salió de TRANS/DEPSI con intercompany.' },
+    { key: 'depco', color: '#4f46e5', dot: 'bg-indigo-600', badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200', label: 'E4 · En depósito comercial', desc: 'Arribó al depósito aduanero, pendiente de Instrucción DEPCO' },
+    { key: 'trans', color: '#f97316', dot: 'bg-orange-500', badgeCls: 'bg-orange-50 text-orange-900 border-orange-200', label: 'E5-TR · Trans', desc: 'Ingresó al CD en bodega temporal; sale con archivo intercompany' },
+    { key: 'depsi', color: '#8b5cf6', dot: 'bg-violet-500', badgeCls: 'bg-violet-50 text-violet-900 border-violet-200', label: 'E5-DP · Depsi', desc: 'Ingresó al CD en depósito simple; sale con archivo intercompany' },
+    { key: 'nac', color: '#16a34a', dot: 'bg-emerald-600', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200', label: 'E6 · Entregado al canal', desc: 'Arribó al CD (Calendario: YA ARRIBÓ) y está asignado a su canal final real (tienda, Key Account o mayorista), listo para la venta. Incluye lo que salió de TRANS/DEPSI con intercompany.' },
     { key: 'drop', color: '#be123c', dot: 'bg-rose-700', badgeCls: 'bg-rose-50 text-rose-900 border-rose-200', label: 'E7 · Cancelado por la marca', desc: 'Unidades que la marca no entregará' }
   ];
   const stageTableItems = DASH_STAGE_DEFS.map(def => ({ ...def, units: subStats[def.key].units, fob: subStats[def.key].fob })).map(item => ({
@@ -11255,7 +11496,7 @@ async function vDash() {
       ps.u[sub] += q; ps.totU += q; ps.totF += Number(r['Valor Neto'] || calcValorNeto(r));
     }
 
-    // 2. Gráfico Ingresos Reales: solo mercadería que YA ARRIBÓ al CD (nacionalizada: con canal final, TRANS, DEPSI o sin canal).
+    // 2. Gráfico Ingresos Reales: solo mercadería que YA ARRIBÓ al CD (ingresada: con canal final, TRANS, DEPSI o sin canal).
     //    Excluye Forwarder, En tránsito (según el Calendario) y DEPCO. Fecha = arribo real al CD.
     if (!DASH_ARRIVED_SUBS.has(sub)) continue;
 
@@ -11299,7 +11540,7 @@ async function vDash() {
 
   const ingresosChartHtml = buildDashMonthlyChartSvg(
     `2. Ingresos Reales al CD (${S.brand} · ${activeChartYear})`,
-    'Solo mercadería que ya arribó al CD según el Calendario (nacionalizada), por fecha real de arribo. Excluye Forwarder, En tránsito y DEPCO',
+    'Solo mercadería que ya arribó al CD según el Calendario (ingresada), por fecha real de arribo. Excluye Forwarder, En tránsito y DEPCO',
     'INGRESOS REALES (ARRIBO CD)',
     'bg-emerald-100 text-emerald-900 border-emerald-300',
     realIngresosBuckets,
@@ -11446,9 +11687,9 @@ async function vDash() {
     <!-- KPIs principales -->
     <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
       ${kpi('Unidades compradas', fn(t), selMonthNum > 0 ? monthLabelStr : 'Total temporada', '', fobT)}
-      ${kpi('Nacionalizado en Canal Final', fn(nacUnits), 'Arribado al CD y en su canal final real', 'border-l-4 border-l-green-600', fobNac)}
+      ${kpi('E6 Entregado al canal', fn(nacUnits), 'Arribado al CD y en su canal final real', 'border-l-4 border-l-green-600', fobNac)}
       ${kpi('Fill rate a canal final', fr + '%', 'FOB: ' + frMoney + '% · solo canal final real', 'emerald')}
-      ${kpi('Fill rate nacionalizado', frBod + '%', 'FOB: ' + frBodMoney + '% · incluye TRANS + DEPSI', 'border-l-4 border-l-teal-600')}
+      ${kpi('Fill rate ingresado al CD', frBod + '%', 'FOB: ' + frBodMoney + '% · incluye TRANS + DEPSI', 'border-l-4 border-l-teal-600')}
       ${kpi('Pendiente por facturar (E1)', fn(o), 'Compromiso de pago', 'border-l-4 border-l-amber-500', fobO)}
       ${kpi('DROP', fn(d), 'No entregado por la marca', 'border-l-4 border-l-red-600', fobD)}
     </div>
@@ -11701,7 +11942,7 @@ const TRACE_STEPS = [
   { key: 'factura', label: 'Facturado por la marca', short: 'Factura' },
   { key: 'instruccion', label: 'Instrucción de embarque', short: 'Instrucción' },
   { key: 'depco', label: 'Arribo a DEPCO', short: 'DEPCO' },
-  { key: 'arribo', label: 'Arribo al CD (nacionalizado)', short: 'Arribo CD' },
+  { key: 'arribo', label: 'Arribo al CD (ingreso)', short: 'Arribo CD' },
   { key: 'bodega', label: 'Ingreso a bodega TRANS/DEPSI', short: 'Bodega' },
   { key: 'canal', label: 'Ingreso a canal final', short: 'Ingreso canal' }
 ];
@@ -12138,7 +12379,7 @@ function renderTraceSku(view, header, bindCommon, sourceRows, ctx, T) {
 
     <div class="grid gap-3 grid-cols-2 md:grid-cols-4 mb-4">
       ${kpi('Comprado total', fn(uTot), 'Todas las etapas', 'border-l-4 border-l-slate-700', fTot)}
-      ${kpi('Nacionalizado en Canal Final', fn(bySub.NACIONALIZADO.u), `${pct(bySub.NACIONALIZADO.u)}% listo para la venta`, 'border-l-4 border-l-green-600', bySub.NACIONALIZADO.f)}
+      ${kpi('E6 Entregado al canal', fn(bySub.NACIONALIZADO.u), `${pct(bySub.NACIONALIZADO.u)}% listo para la venta`, 'border-l-4 border-l-green-600', bySub.NACIONALIZADO.f)}
       ${kpi('Días factura → canal final', avgFactCanal === null ? '—' : fn(avgFactCanal) + ' d', doneU ? `Promedio de ${fn(doneU)} u. que ya llegaron a su canal` : 'Aún no llega nada a canal final', 'border-l-4 border-l-indigo-600')}
       ${kpi('Facturado sin canal final', fn(stuckU), avgStuck === null ? 'Nada inmovilizado' : `Promedio ${fn(avgStuck)} días desde la factura`, 'border-l-4 border-l-orange-500', stuckF)}
     </div>
@@ -12662,7 +12903,7 @@ async function vCorp() {
         <select id="selCorpMonth" class="${sel}"><option value="">Todos los meses</option>${MESES_ES.map((mn, i) => `<option value="${i + 1}" ${selMonth === i + 1 ? 'selected' : ''}>${mn}</option>`).join('')}</select>
         <select id="selCorpRegimen" class="${sel}">
           <option value="">Consumo + DEPCO</option>
-          <option value="CONSUMO" ${C.regimen === 'CONSUMO' ? 'selected' : ''}>Solo consumo (nacionalizado / por nacionalizar)</option>
+          <option value="CONSUMO" ${C.regimen === 'CONSUMO' ? 'selected' : ''}>Solo consumo (E2 · E3-C · E5 · E6)</option>
           <option value="DEPCO" ${C.regimen === 'DEPCO' ? 'selected' : ''}>Solo DEPCO (en depósito)</option>
         </select>
         <select id="selCorpCanal" class="${sel}"><option value="">Todos los canales finales</option>${[...canalesSet].sort().map(c => `<option value="${esc(c)}" ${C.canal === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
@@ -12683,7 +12924,7 @@ async function vCorp() {
 
     <div class="grid gap-3 grid-cols-2 xl:grid-cols-4 mb-2">
       ${kpi('Ingresado al CD', isMoney ? fmoney(ingF) : fn(ingU), 'E6 + E5-TR + E5-DP', 'border-l-4 border-l-emerald-600', isMoney ? undefined : ingF)}
-      ${kpi('E4 En depósito comercial', isMoney ? fmoney(tot.DEPCO.f) : fn(tot.DEPCO.u), 'Arribó al depósito, aún no nacionalizado', 'border-l-4 border-l-indigo-600', isMoney ? undefined : tot.DEPCO.f)}
+      ${kpi('E4 En depósito comercial', isMoney ? fmoney(tot.DEPCO.f) : fn(tot.DEPCO.u), 'Arribó al depósito, sin Instrucción DEPCO', 'border-l-4 border-l-indigo-600', isMoney ? undefined : tot.DEPCO.f)}
       ${kpi('E3 En tránsito', isMoney ? fmoney(tot.TRANSITO.f) : fn(tot.TRANSITO.u), 'Aún no arriba: entra a su mes al marcarse arribado', 'border-l-4 border-l-sky-500', isMoney ? undefined : tot.TRANSITO.f)}
       ${kpi('Aún no ingresa', isMoney ? fmoney(noDate.totF) : fn(noDate.totU), noDate.totU ? [...noDateReasons.entries()].map(([k, v]) => `${k}: ${fn(v)}`).join(' · ') : 'Todas las líneas tienen fecha', 'border-l-4 border-l-slate-500', isMoney ? undefined : noDate.totF)}
     </div>
@@ -12842,7 +13083,7 @@ function mxFilteredRows() {
 function exportMxFiltered() {
   const rows = mxFilteredRows();
   if (!rows.length) return modal('Sin filas', 'No hay filas con los filtros actuales para exportar.');
-  exportExcelWithCols(rows, MASTER_COLS, 'Sheet1', `MATRIZ_FILTRADA_${S.brand}_${S.season}_${isoToLocalDay(new Date().toISOString())}.xlsx`);
+  exportExcelWithCols(rows, MATRIZ_EXPORT_COLS, 'Sheet1', `MATRIZ_FILTRADA_${S.brand}_${S.season}_${isoToLocalDay(new Date().toISOString())}.xlsx`);
 }
 function vMx() {
   const f = S.f;
@@ -13092,7 +13333,7 @@ async function vDepco() {
   // ---- Flujo DEPCO en 3 pasos, calculado con los datos ----
   //  1. Embarques DEPCO facturados sin OC (LPN) armada
   //  2. OC (LPN) armada y enviada a Producto, sin respuesta (OC LPN - CONSOLIDADO) cargada
-  //  3. Respuesta cargada (lista para OC Final DEPCO / nacionalizar)
+  //  3. Respuesta cargada (lista para OC Final DEPCO / Instrucción DEPCO)
   const brandRows = await getAllBrandRows(S.brand);
   if (S.tab !== 'depco') return;
   const depRows = brandRows.filter(r => st(r) === 'dep');
@@ -13148,7 +13389,7 @@ async function vDepco() {
     <div class="flex flex-wrap items-center justify-between gap-3 mb-3 bg-white p-4 rounded-lg border">
       <div>
         <h2 class="text-base font-bold text-slate-900">Inventario DEPCO · ${esc(S.brand)}</h2>
-        <p class="text-xs text-slate-500 mt-0.5">Mercadería en Depósito Aduanero: armado de OC (LPN), respuesta de Producto, OC Final DEPCO y nacionalizaciones parciales.</p>
+        <p class="text-xs text-slate-500 mt-0.5">Mercadería en Depósito Aduanero: armado de OC (LPN), respuesta de Producto, OC Final DEPCO e Instrucción DEPCO (entrega al canal).</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <button type="button" onclick="openDepcoLpnStep1Modal()" class="btn !bg-indigo-50 !text-indigo-950 !border-indigo-300 hover:!bg-indigo-100 !text-xs">
@@ -13160,19 +13401,27 @@ async function vDepco() {
         <button type="button" id="btnDepcoFinalOcTab" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 !text-xs" title="Une la OC (LPN) - CONSOLIDADO con la distribución final de Tiendas (solo IMPORTAR)">
           <i data-lucide="file-down" class="w-4 h-4"></i> 3. Descargar OC Final DEPCO (LPN + Tiendas)${getDepcoConsolidatedBatches().length ? ` <span class="ml-1 px-1.5 rounded-full bg-white/20 text-[10px] font-bold">${fn(getDepcoConsolidatedBatches().length)}</span>` : ''}
         </button>
+        <button type="button" onclick="$('fDepcoInstr').click()" class="btn !bg-violet-700 !text-white !border-violet-700 hover:!bg-violet-800 !text-xs" title="Consolidado mensual: pasa de E4 a Entregado al canal las líneas IMPORTAR">
+          <i data-lucide="file-up" class="w-4 h-4"></i> 4. Subir Instrucción DEPCO (consolidado)
+        </button>
       </div>
     </div>
+    ${getDepcoInstructions().length ? `<div class="bg-white border rounded-lg mb-3 overflow-hidden">
+      <div class="px-3 py-2 bg-violet-50 border-b text-xs font-bold uppercase tracking-wide text-violet-900">Instrucciones DEPCO cargadas · ${fn(getDepcoInstructions().length)}</div>
+      <div class="overflow-auto max-h-52"><table class="w-full text-xs"><thead><tr class="text-left text-slate-500"><th class="px-2.5 py-1.5">Instrucción</th><th class="px-2.5 py-1.5">Ingreso CD</th><th class="px-2.5 py-1.5">Embarques de origen</th><th class="px-2.5 py-1.5 text-right">Entregado al canal (u.)</th><th class="px-2.5 py-1.5">Por canal final</th><th class="px-2.5 py-1.5 text-right">Sigue en E4</th><th class="px-2.5 py-1.5 text-right">Sin saldo</th><th class="px-2.5 py-1.5">Archivo</th></tr></thead>
+      <tbody>${getDepcoInstructions().map(h => `<tr class="border-t"><td class="px-2.5 py-1.5 font-bold whitespace-nowrap">${esc(h.ref)}</td><td class="px-2.5 py-1.5">${esc(h.fechaIngreso)}</td><td class="px-2.5 py-1.5">${esc((h.embarques || []).join(', '))}</td><td class="px-2.5 py-1.5 num font-bold text-emerald-800">${fn(h.releasedUnits)}</td><td class="px-2.5 py-1.5 text-[11px]">${esc(Object.entries(h.byCanal || {}).map(([c, u]) => `${c} ${fn(u)}`).join(' · '))}</td><td class="px-2.5 py-1.5 num">${fn(h.stayUnits)}</td><td class="px-2.5 py-1.5 num ${h.missingUnits ? 'text-rose-700 font-bold' : ''}">${fn(h.missingUnits)}</td><td class="px-2.5 py-1.5 max-w-[12rem] truncate" title="${esc(h.fileName)}">${esc(h.fileName)}</td></tr>`).join('')}</tbody></table></div>
+    </div>` : ''}
 
     <div class="flex flex-wrap gap-2 mb-3">
       ${stepCard(1, 'Facturado sin OC (LPN)', 'Embarques DEPCO facturados que aún no tienen OC (LPN) armada', 'bg-rose-50 border-rose-200 text-rose-950')}
       ${stepCard(2, 'OC (LPN) sin respuesta', 'OC armada y enviada a Producto; falta cargar el CONSOLIDADO', 'bg-amber-50 border-amber-200 text-amber-950')}
-      ${stepCard(3, 'Respuesta cargada', 'Lista para OC Final DEPCO y nacionalizar', 'bg-emerald-50 border-emerald-200 text-emerald-950')}
+      ${stepCard(3, 'Respuesta cargada', 'Lista para OC Final DEPCO e Instrucción DEPCO', 'bg-emerald-50 border-emerald-200 text-emerald-950')}
     </div>
 
     <div class="grid gap-3 grid-cols-2 xl:grid-cols-4 mb-4">
       ${kpi('Saldo en DEPCO', fn(depUnits), `${fn(embList.filter(e => e.units > 0).length)} embarque(s) · ${fn(uniqueLpns)} cartones LPN`, 'border-l-4 border-l-indigo-600', depFob)}
       ${kpi('% a importar', totU ? (impU / totU * 100).toFixed(1) + '%' : '—', totU ? `${fn(impU)} de ${fn(totU)} u. de las respuestas cargadas` : 'Sin respuestas cargadas', 'border-l-4 border-l-sky-600')}
-      ${kpi('Nacionalizado desde DEPCO', fn(nacFromDepco), 'Unidades liberadas parcialmente del depósito', 'border-l-4 border-l-emerald-600')}
+      ${kpi('Entregado al canal desde DEPCO', fn(nacFromDepco), 'Unidades que salieron del depósito a su canal final', 'border-l-4 border-l-emerald-600')}
       ${kpi('Antigüedad', oldest ? fn(oldest.days) + ' días' : '—', oldest ? `${esc(oldest.name)} · arribo DEPCO ${esc(oldest.arr)}` : 'Sin fecha de arribo DEPCO del Calendario', 'border-l-4 border-l-red-600')}
     </div>
 
@@ -13210,7 +13459,7 @@ async function vDepco() {
         </div>
         <h3 class="text-base font-bold text-slate-900">Sin cartones (LPN) registrados</h3>
         <p class="text-xs text-slate-500 mt-1.5 leading-relaxed">
-          Cuando subas una <b>OC (LPN) - CONSOLIDADO</b> devuelta por Producto, todas las líneas marcadas como <code>NO IMPORTAR</code> / <code>DEPCO</code> aparecerán aquí con su <code>LPN ID</code> para que puedas controlarlas y nacionalizarlas parcialmente cuando lo necesites.
+          Cuando subas una <b>OC (LPN) - CONSOLIDADO</b> devuelta por Producto, todas las líneas marcadas como <code>NO IMPORTAR</code> / <code>DEPCO</code> aparecerán aquí con su <code>LPN ID</code> para que puedas controlarlas y entregarlas al canal con la Instrucción DEPCO.
         </p>
       </div>
     ` : `
@@ -13222,7 +13471,7 @@ async function vDepco() {
         <select id="dpEstado" class="border rounded px-2.5 py-1.5 text-sm bg-white font-medium">
           <option value="">Todos los estados</option>
           <option value="EN DEPCO" ${dt.estado === 'EN DEPCO' ? 'selected' : ''}>En DEPCO</option>
-          <option value="NACIONALIZADO" ${dt.estado === 'NACIONALIZADO' ? 'selected' : ''}>Nacionalizado</option>
+          <option value="NACIONALIZADO" ${dt.estado === 'NACIONALIZADO' ? 'selected' : ''}>Entregado al canal</option>
         </select>
         <select id="dpEmb" class="border rounded px-2.5 py-1.5 text-sm bg-white font-medium">
           <option value="">Todos los embarques (${embarquesList.length})</option>
@@ -13237,7 +13486,7 @@ async function vDepco() {
           ${canalesList.map(c => `<option value="${esc(c)}" ${dt.canalFact === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
         </select>
         <button type="button" id="btnDepcoNacSelected" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 ml-auto !text-xs disabled:opacity-50" disabled>
-          <i data-lucide="check-circle-2" class="w-4 h-4"></i> Nacionalizar Seleccionados (<span id="dpSelCount">0</span>)
+          <i data-lucide="check-circle-2" class="w-4 h-4"></i> Entregar al canal (<span id="dpSelCount">0</span>)
         </button>
       </div>
       <div id="dpTableWrap"></div>
@@ -13340,7 +13589,7 @@ async function vDepco() {
                 </td>
                 <td class="px-2.5 py-1.5 whitespace-nowrap">
                   ${isNac
-                    ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-[10px]">NACIONALIZADO</span>`
+                    ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-[10px]">ENTREGADO AL CANAL</span>`
                     : `<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-300 font-bold text-[10px]">EN DEPCO</span>`}
                 </td>
                 <td class="px-2.5 py-1.5 font-mono font-semibold whitespace-nowrap">${esc(it.lpnId)}</td>
@@ -15271,6 +15520,7 @@ $('fDepcoPts').onchange = e => {
   }
 };
 $('fDepcoConsol').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) processDepcoConsolidatedOc(f); };
+$('fDepcoInstr').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) processDepcoInstruction(f); };
 $('fTiendasDistFinal').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) loadTiendasFinalDistribution(f); };
 $('fInterco').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) loadIntercompanyFile(f); };
 $('fJsonImport').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importJsonBackup(f); };
@@ -15319,6 +15569,8 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     if (savedDepcoOcBuilt && typeof savedDepcoOcBuilt === 'object') S.depcoOcBuilt = savedDepcoOcBuilt;
     const savedDepcoConsol = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('depcoConsolidatedBatches'));
     if (Array.isArray(savedDepcoConsol)) S.depcoConsolidatedBatches = savedDepcoConsol;
+    const savedDepcoInstr = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('depcoInstrucciones'));
+    if (Array.isArray(savedDepcoInstr)) S.depcoInstrucciones = savedDepcoInstr;
     const savedShipStatus = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('shipmentStatus'));
     if (savedShipStatus && typeof savedShipStatus === 'object') S.shipmentStatus = savedShipStatus;
     const savedInterco = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('intercoDocs'));
