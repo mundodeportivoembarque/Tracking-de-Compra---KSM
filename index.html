@@ -634,7 +634,7 @@ function writeModernExcelFile(wb, fileName) {
       let maxLen = 10;
       const maxScanRow = Math.min(range.e.r, range.s.r + 250);
       for (let R = range.s.r; R <= maxScanRow; ++R) {
-        const cell = ws[XLSX.utils.encode_cell({ c: C, r: R })];
+        const cell = Array.isArray(ws) ? (ws[R] || [])[C] : ws[XLSX.utils.encode_cell({ c: C, r: R })];
         if (!cell || cell.v == null) continue;
         const txt = String(cell.w || cell.v);
         if (txt.length > maxLen) maxLen = txt.length;
@@ -8683,21 +8683,44 @@ async function importJsonBackup(file) {
   }
 }
 /* ============ 6. EXPORTACIONES EXCEL (COMPLETO 37 COLS + DISPONIBLES E1 LIMPIO) ============ */
-function exportExcelWithCols(rowsToExport, cols, sheetName, fileName) {
-  busy('Generando archivo Excel…');
-  setTimeout(() => {
+// Compras grandes (ej. 250.000 filas): el Excel se divide en varias hojas del MISMO archivo,
+// se arma hoja por hoja (dejando respirar al navegador) y sin escribir celdas vacías para ahorrar memoria.
+const EXCEL_SHEET_MAX_ROWS = 50000;
+async function exportExcelWithCols(rowsToExport, cols, sheetName, fileName) {
+  try {
+    busy('Generando archivo Excel…');
+    await tick();
     const effectiveCols = S.brand === 'Adidas'
       ? cols
       : cols.filter(c => c !== 'Purchase order no. (35 char)');
-    const aoa = [effectiveCols];
-    rowsToExport.forEach(r => {
-      aoa.push(effectiveCols.map(c => r[c] ?? ''));
-    });
+    const total = rowsToExport.length;
+    const nSheets = Math.max(1, Math.ceil(total / EXCEL_SHEET_MAX_ROWS));
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), sheetName);
+    for (let s = 0; s < nSheets; s++) {
+      if (nSheets > 1) busy(`Generando hoja ${s + 1} de ${nSheets} (${fn(total)} filas en total)…`);
+      await tick();
+      const from = s * EXCEL_SHEET_MAX_ROWS, to = Math.min(total, from + EXCEL_SHEET_MAX_ROWS);
+      const aoa = new Array(to - from + 1);
+      aoa[0] = effectiveCols;
+      for (let i = from; i < to; i++) {
+        const r = rowsToExport[i];
+        aoa[i - from + 1] = effectiveCols.map(c => { const v = r[c]; return (v === undefined || v === '') ? null : v; });
+      }
+      const ws = XLSX.utils.aoa_to_sheet(aoa, { dense: true });
+      const base = sheetName === 'Sheet1' ? 'Matriz' : String(sheetName).slice(0, 24);
+      const name = nSheets > 1 ? `${base} (${s + 1})` : sheetName;
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    }
+    busy(nSheets > 1 ? `Comprimiendo ${nSheets} hojas y descargando…` : 'Descargando Excel…');
+    await tick();
     writeModernExcelFile(wb, fileName);
+    if (nSheets > 1) { busy(); modal('Excel descargado', `El archivo tiene <b>${fn(total)} filas</b> repartidas en <b>${nSheets} hojas</b> de hasta ${fn(EXCEL_SHEET_MAX_ROWS)} filas cada una (mismas columnas en todas).`); }
+  } catch (e) {
+    console.error(e);
+    modal('No se pudo generar el Excel', `El archivo es demasiado grande para el navegador o hubo un error: <b>${esc(e.message || e)}</b>.<br>Prueba filtrando la Matriz (por grupo o canal) y descarga por partes.`);
+  } finally {
     busy();
-  }, 50);
+  }
 }
 
 async function openShipmentOcExportModal() {
