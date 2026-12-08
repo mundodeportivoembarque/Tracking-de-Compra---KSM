@@ -2161,6 +2161,15 @@ async function loadBuyInitial(file) {
     await saveMeta();
     await reload();
     busy();
+    // Si el Detalle de facturación ya tiene facturas/embarques de esta temporada, ofrecer descontarlas de inmediato
+    const histLines = billingHistoryLinesForSeason(S.brand, S.season);
+    if (histLines.length) {
+      await modal('Compra Inicial Cargada', `Se cargaron con éxito <b>${fn(rows.length)} filas</b> como <b>COMPRA CANAL</b> en <b>${S.brand} ${S.season}</b>.<br>Valor Neto total: <b>${fmoney(totalFob)}</b>.<br><br>
+        <div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 text-xs">⚠️ El <b>Detalle de facturación</b> ya tiene <b>${fn(histLines.length)} líneas</b> de ${esc(S.season)} con sus embarques. A continuación puedes descontarlas de la compra para que la Matriz quede al día.</div>`,
+        [['Continuar', 'ok', 1]]);
+      await reapplyBillingHistoryForSeason();
+      return;
+    }
     modal('Compra Inicial Cargada', `Se cargaron con éxito <b>${fn(rows.length)} filas</b> como <b>COMPRA CANAL</b> en <b>${S.brand} ${S.season}</b>.<br>Valor Neto total: <b>${fmoney(totalFob)}</b>.`);
   } catch(e) {
     busy();
@@ -6971,7 +6980,85 @@ async function promptReviewPOChannelsModal(poSummaryList, filterMode = 'uncertai
   });
 }
 
-async function processBrandBilling(file, ptsFile = null) {
+/* ============ REAPLICAR HISTORIAL DE FACTURACIÓN A UNA TEMPORADA ============
+   Caso: se vuelve a subir la Compra Inicial (reemplaza la temporada y todo queda en E1), pero el
+   Detalle de facturación guardado ya tiene facturas y embarques de esa temporada. Se arma un archivo
+   en memoria con esas líneas (con el embarque actual de cada una) y se procesa con la misma lógica
+   de facturación, sin grabar un lote nuevo en el historial. */
+function billingHistoryLinesForSeason(brand, season) {
+  const hist = getBrandBillingHistory(brand);
+  const seasonN = norm(season);
+  const seenOtherBatches = new Set();
+  const out = [];
+  for (const batch of hist) { // más reciente primero: si una factura se cargó dos veces, vale la última
+    if (!batch || !Array.isArray(batch.rows) || !Array.isArray(batch.headers)) continue;
+    const h = batch.headers;
+    const tIdx = h.indexOf('TEMPORADA');
+    const poIdx = h.findIndex(x => ['Purchase order no.', 'Purchase No', 'Purchase order no. (35 char)'].includes(x));
+    const eIdx = typeof batch.embIdx === 'number' ? batch.embIdx : h.indexOf('EMBARQUE');
+    const keysThisBatch = new Set();
+    for (const r of batch.rows) {
+      if (!r || !Array.isArray(r.cells)) continue;
+      const temp = String((tIdx >= 0 ? r.cells[tIdx] : '') || extractSeasonFromPO(poIdx >= 0 ? r.cells[poIdx] : '', '') || '').trim();
+      if (norm(temp) !== seasonN) continue;
+      const key = r.cells.map((c, i) => i === eIdx ? '' : String(c ?? '')).join('|');
+      if (seenOtherBatches.has(key)) continue;
+      keysThisBatch.add(key);
+      const obj = {};
+      h.forEach((name, i) => { obj[name] = r.cells[i] ?? ''; });
+      const emb = String(r.embarque || (eIdx >= 0 ? r.cells[eIdx] : '') || '').trim();
+      obj['EMBARQUE'] = (emb && emb.toUpperCase() !== 'FORWARDER') ? emb : '';
+      out.push(obj);
+    }
+    keysThisBatch.forEach(k => seenOtherBatches.add(k));
+  }
+  return out;
+}
+
+async function reapplyBillingHistoryForSeason(opts = {}) {
+  const season = S.season, brand = S.brand;
+  const lines = billingHistoryLinesForSeason(brand, season);
+  if (!lines.length) {
+    if (!opts.silentIfEmpty) modal('Sin facturación guardada', `El Detalle de facturación de <b>${esc(brand)}</b> no tiene líneas de la temporada <b>${esc(season)}</b>.`);
+    return;
+  }
+  // Protección: solo sobre una temporada sin facturado (recién cargada), para no descontar dos veces
+  const billed = S.rows.filter(r => ['p', 'dep'].includes(st(r)) && Number(r['Cantidad'] || 0) > 0);
+  if (billed.length) {
+    return modal('La temporada ya tiene facturado',
+      `<b>${esc(brand)} ${esc(season)}</b> ya tiene <b>${fn(billed.reduce((a, r) => a + Number(r['Cantidad'] || 0), 0))} u.</b> en facturado (E2–E6 / DEPCO).<br><br>
+       Reaplicar el historial solo se permite en una temporada recién cargada (todo en E1), para no descontar dos veces las mismas facturas.`);
+  }
+  const qtyKey = Object.keys(lines[0]).find(k => ['deliveryquantity', 'finaldeliveryqtytotal'].includes(norm(k)));
+  const units = qtyKey ? lines.reduce((a, l) => a + (Number(l[qtyKey]) || 0), 0) : 0;
+  const embs = [...new Set(lines.map(l => l['EMBARQUE']).filter(Boolean))];
+  const fwd = lines.filter(l => !l['EMBARQUE']).length;
+  if (!opts.skipAsk) {
+    const c = await modal(
+      `Reaplicar facturación guardada · ${esc(brand)} ${esc(season)}`,
+      `<div class="space-y-2 text-sm text-slate-700">
+        <p>El Detalle de facturación tiene <b>${fn(lines.length)} líneas</b>${units ? ` (<b>${fn(units)} u.</b>)` : ''} de <b>${esc(season)}</b> que no están descontadas en la compra.</p>
+        <p>Embarques: <b>${esc(embs.slice(0, 15).join(', ') || '—')}</b>${embs.length > 15 ? '…' : ''}${fwd ? ` · ${fn(fwd)} línea(s) en FORWARDER` : ''}.</p>
+        <p>Se descontarán de E1 y pasarán a su etapa (E2 forwarder, E3 en tránsito, E4 DEPCO o E6 entregado según el Calendario), igual que al cargar la facturación.</p>
+      </div>`,
+      [['Ahora no', 'c'], ['Revisar y reaplicar', 'ok', 1]]
+    );
+    if (c !== 'ok') return;
+  }
+  busy('Armando facturación desde el historial…');
+  await tick();
+  const ws = XLSX.utils.json_to_sheet(lines);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+  const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const file = new File([buf], `HISTORIAL_FACTURACION_${brand}_${season}.xlsx`);
+  busy();
+  await processBrandBilling(file, null, { reapply: true });
+}
+
+async function processBrandBilling(file, ptsFile = null, opts = {}) {
+  // opts.reapply: se está volviendo a aplicar el historial ya guardado (no se graba un lote nuevo ni se duplican alertas)
+  const reapply = Boolean(opts.reapply);
   const isReebok = String(S.brand).toUpperCase().includes('REEBOK');
   try {
     busy(`Procesando Detalle de Facturación ${S.brand}, PTs COMEX, Tallas SAP y Plantilla…`);
@@ -7134,7 +7221,8 @@ async function processBrandBilling(file, ptsFile = null) {
         }
       }
 
-      const uncertainPOs = [...poStatsMap.values()].filter(p => !p.confident);
+      // Al reaplicar, el canal inicial ya viene resuelto en la columna CANAL INICIAL del historial
+      const uncertainPOs = reapply ? [] : [...poStatsMap.values()].filter(p => !p.confident);
       if (uncertainPOs.length > 0) {
         busy();
         const overrideRes = await promptReviewPOChannelsModal(uncertainPOs, 'uncertain');
@@ -7941,7 +8029,7 @@ async function processBrandBilling(file, ptsFile = null) {
       po: l.poNumber, pt: l.ptKey, embarque: l.embarque, canal: l.canalInicial
     })));
     let tplGapAlert = null;
-    if (tplGapLines.length) {
+    if (tplGapLines.length && !reapply) {
       tplGapAlert = await showProductAlertModal({
         type: 'SIN_PLANTILLA',
         title: `SKUs facturados que no están completos en la Plantilla de Presentación · ${S.brand}`,
@@ -7984,7 +8072,15 @@ async function processBrandBilling(file, ptsFile = null) {
       .map(([sName, u]) => `<span class="inline-block bg-slate-100 border px-2 py-0.5 rounded text-xs font-semibold mr-1.5">${esc(sName)}: ${fn(u)} unid.</span>`)
       .join('');
 
-    const ptsSummaryHtml = ptsMap.size > 0
+    const histEmbs = reapply ? [...new Set(disaggregatedLines.filter(l => !l.isForwarder).map(l => l.embarque).filter(Boolean))] : [];
+    const ptsSummaryHtml = reapply
+      ? `<div class="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs space-y-1">
+           <div class="font-bold text-sky-900">Embarques tomados del historial de facturación:</div>
+           <div>🚢 <b>Con embarque:</b> ${fn(unitsInEmb)} unid. ${histEmbs.length ? `(${esc(histEmbs.slice(0, 12).join(', '))}${histEmbs.length > 12 ? '…' : ''})` : ''}</div>
+           <div>📦 <b>En FORWARDER:</b> ${fn(unitsForwarder)} unid.</div>
+           <div class="text-sky-800">Deja vacío el campo "Embarque" de abajo para conservar el embarque de cada factura.</div>
+         </div>`
+      : ptsMap.size > 0
       ? `<div class="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs space-y-1">
            <div class="font-bold text-sky-900">Cruce de PTs COMEX (${fn(ptsMap.size)} PTs en listado):</div>
            <div>🚢 <b>En Embarque (${esc(ptsEmbarques.join(', '))}):</b> ${fn(unitsInEmb)} unid. (${fn(ptsInEmb.size)} PTs cruzados)</div>
@@ -8056,7 +8152,7 @@ async function processBrandBilling(file, ptsFile = null) {
       const confirmInputs = { emb: defaultPtsEmb, fecha: '' };
       const mountConfirm = () => {
       m.innerHTML = `<div class="bg-white rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6">
-        <h3 class="text-lg font-semibold mb-3">Confirmar Detalle de Facturación ${esc(S.brand)} (E1 → E2/E3)</h3>
+        <h3 class="text-lg font-semibold mb-3">${reapply ? `Reaplicar facturación guardada a ${esc(S.brand)} ${esc(S.season)} (E1 → E2/E3)` : `Confirmar Detalle de Facturación ${esc(S.brand)} (E1 → E2/E3)`}</h3>
         <div class="text-sm space-y-3 text-slate-700">
           <p>Se procesaron <b>${fn(fileInvoices.size)} factura(s)</b> (${fn(disaggregatedLines.length)} filas desagregadas por canal · <b>${fn(totalFileUnits)} unid.</b> entregadas).</p>
           <div class="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs space-y-1.5">
@@ -8141,7 +8237,7 @@ async function processBrandBilling(file, ptsFile = null) {
         Object.assign(S.poCanalOverrides, edited);
         await saveMeta();
       }
-      await processBrandBilling(file, ptsFile);
+      await processBrandBilling(file, ptsFile, opts);
       return;
     }
     if (ch !== 'ok') return;
@@ -8155,7 +8251,8 @@ async function processBrandBilling(file, ptsFile = null) {
       if (!l.isForwarder && userEmb) l.embarque = userEmb;
     });
     S.lastBillingPreview = buildPreviewSnapshot();
-    await saveBillingSnapshotToHistory(S.lastBillingPreview, file ? file.name : '');
+    // Al reaplicar el historial no se graba un lote nuevo (las facturas ya están guardadas en el Detalle de facturación)
+    if (!reapply) await saveBillingSnapshotToHistory(S.lastBillingPreview, file ? file.name : '');
 
     appliedP24Rows.forEach(item => {
       if (!item.isForwarder) {
@@ -8169,10 +8266,10 @@ async function processBrandBilling(file, ptsFile = null) {
 
     // Registrar en el seguimiento de Alertas para Producto
     if (tplGapAlert) logProductAlert('SIN_PLANTILLA', { source: 'Detalle de Facturación', fileName: billFileName, skus: tplGapAlert.skus, lines: tplGapLines });
-    if (extraAlert) logProductAlert('COMPRA_EXTRA', { source: 'Detalle de Facturación', fileName: billFileName, skus: extraAlert.skus, lines: extraLines });
-    if (tplGapAlert || extraAlert) await saveMeta();
+    if (extraAlert && !reapply) logProductAlert('COMPRA_EXTRA', { source: 'Detalle de Facturación', fileName: billFileName, skus: extraAlert.skus, lines: extraLines });
+    if (tplGapAlert || (extraAlert && !reapply)) await saveMeta();
 
-    await autoBackupBefore('FACTURACION');
+    await autoBackupBefore(reapply ? 'REAPLICAR FACTURACION' : 'FACTURACION');
     busy('Guardando descuento de facturación en la base local…');
     await tick();
     if (changed.size) await dbPut([...changed]);
@@ -14063,6 +14160,7 @@ function vBilling() {
       <button type="button" onclick="openBillingWithPtsModal()" class="btn btn-p !text-xs"><i data-lucide="plus" class="w-3.5 h-3.5"></i> Cargar facturación</button>
       <button type="button" onclick="$('fPtsAssign').dataset.mode=''; $('fPtsAssign').click()" class="btn !bg-teal-50 !text-teal-900 !border-teal-300 hover:!bg-teal-100 !text-xs"><i data-lucide="ship" class="w-3.5 h-3.5"></i> PTs COMEX</button>
       <button type="button" onclick="promptSapCatalogManager()" class="btn !bg-sky-50 !text-sky-950 !border-sky-300 hover:!bg-sky-100 !text-xs"><i data-lucide="barcode" class="w-3.5 h-3.5 text-sky-700"></i> Actualizar MAR SAP y EAN</button>
+      ${hist.length ? `<button type="button" onclick="reapplyBillingHistoryForSeason()" class="btn !bg-amber-50 !text-amber-950 !border-amber-300 hover:!bg-amber-100 !text-xs" title="Vuelve a descontar de la compra (E1) las facturas y embarques guardados aquí para la temporada activa. Úsalo después de volver a subir la compra inicial."><i data-lucide="rotate-ccw" class="w-3.5 h-3.5 text-amber-700"></i> Reaplicar facturación a ${esc(S.season)}</button>` : ''}
       <span class="ml-auto"></span>
       <button type="button" id="btExportBtn" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 !text-xs">
         <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Descargar Excel filtrado
