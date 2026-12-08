@@ -2610,7 +2610,7 @@ async function promptOcType() {
          </button>
          <button id="btnChooseInterco" class="w-full text-left p-3 mt-2 border-2 border-orange-200 bg-orange-50/40 rounded-lg hover:border-orange-600 hover:bg-orange-50 transition">
            <div class="font-semibold text-orange-950 flex items-center justify-between gap-2">
-             <span class="flex items-center gap-2"><i data-lucide="arrow-right-left" class="w-4 h-4 text-orange-700"></i> Cargar Intercompany (salida de TRANS / DEPSI → canal final)</span>
+             <span class="flex items-center gap-2"><i data-lucide="arrow-right-left" class="w-4 h-4 text-orange-700"></i> Cargar Intercompany (TRANS / DEPSI / Mayorista → canal final)</span>
              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-200 text-orange-900">TRANS · DEPSI</span>
            </div>
            <div class="text-xs text-slate-600 mt-1">Archivo intercompany (filas H + P): mueve las unidades de la bodega temporal al canal del <b>CONCEPTO</b>, descontando primero lo <b>facturado hace más tiempo</b>, y guarda el movimiento en el historial del SKU.</div>
@@ -7008,7 +7008,7 @@ function registerFileArrivals(brand, arrivals, dryRun = false) {
     const key = shipmentKey(brand, a.emb);
     const prev = S.shipmentStatus[key];
     if (prev && prev.source === 'Calendario') { fromCalendar.push(a.emb); continue; }
-    if (!dryRun) S.shipmentStatus[key] = { embarque: a.emb, estado: 'ARRIBADO', fechaArribo: a.fecha, source: 'Detalle de facturación', updatedAt: nowIso };
+    if (!dryRun) S.shipmentStatus[key] = { embarque: a.emb, estado: 'ARRIBADO', fechaArribo: a.fecha, ...(a.depco ? { fechaArriboDepco: a.fecha } : {}), source: 'Detalle de facturación', updatedAt: nowIso };
     registered.push(a);
   }
   // Solo los embarques registrados aquí ponen fecha a sus líneas (los del Calendario siguen al Calendario)
@@ -7027,11 +7027,96 @@ async function updateRowsIngresoFromArrivals(brand, arrivals) {
   await syncAllStageCodes(); // el nuevo estado (ARRIBADO) cambia la etapa de las líneas de esos embarques
   return toPut.length;
 }
+/* ============ TIPO DE ORIGEN (CONSUMO / DEPCO) EN EL DETALLE DE FACTURACIÓN ============
+   Las líneas DEPCO quedan en depósito comercial: E3-D mientras el embarque viaja y E4 al arribar, con Canal Final DEPCO
+   y Régimen DEPCO, hasta que una Instrucción DEPCO (consolidado) las entrega a su canal final. */
+function billingTipoOrigen(o) {
+  const t = String(getRowVal(o, ['TIPO DE ORIGEN', 'TIPO ORIGEN', 'TIPO DE ORIGEN ']) ?? '').trim().toUpperCase();
+  if (!t) return '';
+  return (t.includes('DEPCO') || t.includes('DEPOSITO') || t.includes('DEPÓSITO')) ? 'DEPCO' : 'CONSUMO';
+}
+// Pasa a DEPCO lo facturado (familia 'p') de las facturas + códigos marcados DEPCO en el archivo. Idempotente:
+// lo que ya está en DEPCO o ya salió de DEPCO (instrucción / consolidado) cuenta como aplicado.
+async function applyTipoOrigenDepco(brand, need, dryRun = false) {
+  const res = { converted: 0, already: 0, conCanal: 0, sinFila: 0, rows: 0 };
+  if (!need || !need.size) return res;
+  const rows = await getAllBrandRows(brand);
+  const left = new Map(need);
+  const keyOf = r => `${norm(r['Factura'])}|${norm(r['Código'])}`;
+  const wasDepco = r => st(r) === 'dep' || /DEPCO/.test(String(r['Régimen'] || '').toUpperCase()) || /^INSTRUCCI/.test(String(r['Documento'] || '').toUpperCase());
+  for (const r of rows) {
+    const k = keyOf(r), q = Number(r['Cantidad']) || 0;
+    if (q <= 0 || !left.has(k) || !wasDepco(r)) continue;
+    const take = Math.min(q, left.get(k));
+    left.set(k, left.get(k) - take); res.already += take;
+  }
+  const changed = [], added = [];
+  for (const r of rows) {
+    const k = keyOf(r), q = Number(r['Cantidad']) || 0;
+    if (q <= 0 || st(r) !== 'p' || wasDepco(r) || !(left.get(k) > 0)) continue;
+    if (isForwarderEmb(r['EMBARQUE'])) continue;
+    const cf = normalizarCanal(r['Canal Final']);
+    const take = Math.min(q, left.get(k));
+    if (cf && cf !== 'DEPCO') { res.conCanal += take; left.set(k, left.get(k) - take); continue; } // ya tiene canal real: no se toca
+    left.set(k, left.get(k) - take);
+    res.converted += take; res.rows++;
+    if (dryRun) continue;
+    const toDep = row => {
+      row['Etapa'] = EDEPCO;
+      row['Régimen'] = 'DEPCO';
+      row['Canal Final'] = 'DEPCO';
+      row['OBS'] = [String(row['OBS'] || '').trim(), 'DEPCO (TIPO DE ORIGEN)'].filter(Boolean).join(' | ');
+    };
+    if (take >= q) { toDep(r); changed.push(r); }
+    else {
+      const split = { ...r }; delete split.id;
+      split['Cantidad'] = take; toDep(split); split['Valor Neto'] = calcValorNeto(split);
+      r['Cantidad'] = Math.round((q - take) * 10000) / 10000; r['Valor Neto'] = calcValorNeto(r);
+      changed.push(r); added.push(split);
+    }
+  }
+  res.sinFila = [...left.values()].reduce((a, v) => a + Math.max(0, v), 0);
+  if (!dryRun) {
+    if (changed.length) await dbPut(changed);
+    if (added.length) await dbAdd(added);
+    if (changed.length || added.length) await syncAllStageCodes();
+  }
+  return res;
+}
+// El historial guardado antes de esta versión no tenía TIPO DE ORIGEN: se completa por factura + material para que
+// "Reaplicar facturación" (al volver a subir la compra) mantenga lo DEPCO en DEPCO.
+function patchBillingHistoryTipoOrigen(brand, byKey) {
+  if (!byKey || !byKey.size) return 0;
+  let n = 0;
+  for (const b of ((S.billingHistory || {})[brand] || [])) {
+    if (!b || !Array.isArray(b.headers) || !Array.isArray(b.rows)) continue;
+    let ti = b.headers.indexOf('TIPO DE ORIGEN');
+    if (ti === -1) { b.headers.push('TIPO DE ORIGEN'); ti = b.headers.length - 1; }
+    const iF = b.headers.findIndex(h => ['invoicenumber', 'nofactura'].includes(norm(h)));
+    const iM = b.headers.findIndex(h => ['material', 'newmaterial'].includes(norm(h)));
+    if (iF === -1 || iM === -1) continue;
+    for (const r of b.rows) {
+      if (!r || !Array.isArray(r.cells)) continue;
+      const t = byKey.get(`${norm(r.cells[iF])}|${norm(r.cells[iM])}`);
+      if (t && r.cells[ti] !== t) { r.cells[ti] = t; n++; }
+    }
+  }
+  return n;
+}
+function tipoOrigenHtml(t, res) {
+  if (!t || !t.has) return '';
+  const embs = [...t.embs.values()];
+  return `<div class="p-2.5 rounded-lg bg-indigo-50 border border-indigo-300 text-indigo-950 text-xs space-y-1">
+    <div>🏷️ <b>TIPO DE ORIGEN:</b> CONSUMO <b>${fn(t.CONSUMO)}</b> u. · DEPCO <b>${fn(t.DEPCO)}</b> u.${embs.length ? ` en ${fn(embs.length)} embarque(s): ${esc(embs.map(e => e.emb).join(', '))}` : ''}</div>
+    ${t.DEPCO ? `<div class="text-[11px]">Lo DEPCO queda en <b>depósito comercial</b> (E3-D en tránsito, E4 al arribar) con Canal Final DEPCO, hasta su Instrucción DEPCO.</div>` : ''}
+    ${res ? `<div class="text-[11px]">Pasan a DEPCO: <b>${fn(res.converted)}</b> u.${res.already ? ` · ya estaban en DEPCO o ya salieron por instrucción: ${fn(res.already)} u.` : ''}${res.conCanal ? ` · <span class="text-rose-700">con canal final ya asignado (no se tocan): ${fn(res.conCanal)} u.</span>` : ''}</div>` : ''}
+  </div>`;
+}
 function fileArrivalsHtml(reg) {
   if (!reg || (!reg.registered.length && !reg.fromCalendar.length)) return '';
   return `<div class="p-2.5 rounded-lg bg-teal-50 border border-teal-300 text-teal-950 text-xs space-y-1">
-    <div>📅 <b>Fecha de ingreso en el archivo:</b> ${fn(reg.registered.length)} embarque(s) se registran como <b>ARRIBADO</b> con su fecha (pasan a E6 y entran a Ingresos por mes).</div>
-    ${reg.registered.length ? `<div class="text-[11px]">${reg.registered.slice(0, 12).map(a => `<b>${esc(a.emb)}</b> ${esc(a.fecha)}`).join(' · ')}${reg.registered.length > 12 ? ` · y ${fn(reg.registered.length - 12)} más` : ''}</div>` : ''}
+    <div>📅 <b>Fecha de ingreso en el archivo:</b> ${fn(reg.registered.length)} embarque(s) se registran como <b>ARRIBADO</b> con su fecha (consumo pasa a E5/E6 y entra a Ingresos por mes; DEPCO pasa a E4).</div>
+    ${reg.registered.length ? `<div class="text-[11px]">${reg.registered.slice(0, 12).map(a => `<b>${esc(a.emb)}</b> ${esc(a.fecha)}${a.depco ? ' <span class="px-1 rounded bg-indigo-100 text-indigo-800 font-bold">DEPCO</span>' : ''}`).join(' · ')}${reg.registered.length > 12 ? ` · y ${fn(reg.registered.length - 12)} más` : ''}</div>` : ''}
     ${reg.fromCalendar.length ? `<div class="text-[11px] text-teal-800">No se cambian (ya vienen del Calendario): ${esc(reg.fromCalendar.slice(0, 8).join(', '))}${reg.fromCalendar.length > 8 ? '…' : ''}</div>` : ''}
   </div>`;
 }
@@ -7235,7 +7320,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     const shippedEmbsByExactKey = new Map();
     const existingForwarderInvoices = new Set();
     allBrandRows.forEach(r => {
-      if (st(r) === 'p' && r['Factura']) {
+      if ((st(r) === 'p' || st(r) === 'dep') && r['Factura']) { // lo que está en DEPCO también ya fue facturado
         const fNorm = norm(r['Factura']);
         const rEmbRaw = String(r['EMBARQUE'] || '').trim();
         const rEmbUp = rEmbRaw.toUpperCase();
@@ -7402,7 +7487,38 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
 
     // Fecha de ingreso al CD por línea (facturación histórica con EMBARQUE + FECHA DE INGRESO):
     // cada embarque se registra como ARRIBADO con esa fecha. Se lee de TODAS las líneas, incluso las ya aplicadas.
-    const fileArrivals = new Map(); // embKey -> { emb, fecha }
+    // TIPO DE ORIGEN (CONSUMO / DEPCO): lo DEPCO entra al depósito comercial (E3-D en tránsito, E4 al arribar) y no a consumo.
+    // Se lee de TODAS las líneas (también las ya aplicadas) para corregir lo que antes entró como consumo.
+    const tipoOrigen = { has: false, CONSUMO: 0, DEPCO: 0, need: new Map(), embs: new Map(), byKey: new Map() }; // need: factura|código -> u. DEPCO
+    for (const o of raw) {
+      const t = billingTipoOrigen(o);
+      if (!t) continue;
+      const q = isReebok
+        ? parseNum(getRowVal(o, ['Final Delivery QTY TOTAL', 'Final Delivery QTY', 'Cantidad', 'QTY']))
+        : parseNum(getRowVal(o, ['Delivery quantity', 'Delivery Quantity', 'Invoiced Quantity', 'Cantidad', 'QTY']));
+      if (!(q > 0)) continue;
+      tipoOrigen.has = true;
+      tipoOrigen[t] += q;
+      const inv = isReebok
+        ? String(getRowVal(o, ['No FACTURA ', 'No FACTURA', 'No Factura', 'Invoice Number', 'Factura']) ?? '').trim()
+        : String(getRowVal(o, ['Invoice Number', 'Factura', 'No FACTURA']) ?? '').trim();
+      const mat = isReebok
+        ? String(getRowVal(o, ['NEW Material', 'New Material', 'Material', 'Código', 'Codigo']) ?? '').trim()
+        : String(getRowVal(o, ['Material', 'Código', 'Codigo', 'SAP']) ?? '').trim();
+      tipoOrigen.byKey.set(`${norm(inv)}|${norm(mat)}`, t);
+      if (t !== 'DEPCO') continue;
+      const pt = isReebok ? normalizePtId(getRowVal(o, ['Sales Order 1', 'Sales Order', 'PT', 'Delivery'])) : normalizePtId(getRowVal(o, ['Delivery', 'PT', 'Entrega']));
+      const emb = (pt && ptsMap.has(pt)) ? ptsMap.get(pt) : String(getRowVal(o, ['EMBARQUE', 'Embarque']) ?? '').trim();
+      const k = `${norm(inv)}|${norm(mat)}`;
+      tipoOrigen.need.set(k, (tipoOrigen.need.get(k) || 0) + q);
+      if (emb && !isForwarderEmb(emb)) {
+        const ek = embKeyLoose(emb);
+        const e = tipoOrigen.embs.get(ek) || { emb, u: 0 };
+        e.u += q; tipoOrigen.embs.set(ek, e);
+      }
+    }
+
+    const fileArrivals = new Map(); // embKey -> { emb, fecha, depco }
     for (const o of raw) {
       const fecha = fdate(getRowVal(o, ['FECHA DE INGRESO', 'Fecha de ingreso', 'Fecha de ingreso embarque', 'FECHA INGRESO', 'Fecha ingreso', 'FECHA DE INGRESO CD', 'Fecha ingreso CD', 'Ingreso CD']));
       if (!fecha || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
@@ -7411,7 +7527,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
       if (isForwarderEmb(emb)) continue;
       const ek = embKeyLoose(emb);
       const prevA = fileArrivals.get(ek);
-      if (!prevA || fecha < prevA.fecha) fileArrivals.set(ek, { emb, fecha });
+      if (!prevA || fecha < prevA.fecha) fileArrivals.set(ek, { emb, fecha, depco: tipoOrigen.embs.has(ek) });
     }
 
     for (const o of raw) {
@@ -7548,7 +7664,8 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
       const descripcion = (tplItem && tplItem.descripcion) ? tplItem.descripcion : String(getRowVal(o, ['Material Description', 'Name', 'Descripción']) ?? '').trim();
       const color = (tplItem && tplItem.color) ? tplItem.color : String(getRowVal(o, ['Color']) ?? '').trim();
 
-      const groupKey = `${norm(invNum)}|${invNum}|${ptRaw}|${poRaw}|${codNorm}|${normTalla(chosenTallaSap)}|${resolvedEmbarque}`;
+      const lineTipoOrigen = billingTipoOrigen(o);
+      const groupKey = `${norm(invNum)}|${invNum}|${ptRaw}|${poRaw}|${codNorm}|${normTalla(chosenTallaSap)}|${resolvedEmbarque}|${lineTipoOrigen}`;
       if (!groupedMap.has(groupKey)) {
         groupedMap.set(groupKey, {
           status: String(getRowVal(o, ['Status']) ?? 'NEW').trim(),
@@ -7587,6 +7704,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
           temporada: seasonDet,
           linea,
           compraExtra: compraExtraFlag,
+          tipoOrigen: lineTipoOrigen,
           descripcion,
           color
         });
@@ -7637,19 +7755,30 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     const consolidatedLines = [...groupedMap.values()];
     if (!consolidatedLines.length && !(isReebok && rbkSizeDropMap.size > 0)) {
       // Todo ya estaba aplicado, pero el archivo trae fechas de ingreso: se registran igual
-      if (fileArrivals.size) {
-        const reg = registerFileArrivals(S.brand, fileArrivals);
-        busy('Registrando fechas de ingreso de los embarques…');
+      if (fileArrivals.size || tipoOrigen.DEPCO > 0) {
+        const depPreview = tipoOrigen.DEPCO > 0 ? await applyTipoOrigenDepco(S.brand, tipoOrigen.need, true) : null;
+        if (depPreview && depPreview.converted > 0) {
+          const okDep = await modal('Corregir líneas DEPCO',
+            `<div class="space-y-2 text-sm"><p>Las facturas de este archivo ya estaban aplicadas en la Matriz como <b>consumo</b>, pero el archivo las marca como <b>DEPCO</b>.</p>${tipoOrigenHtml(tipoOrigen, depPreview)}${fileArrivals.size ? fileArrivalsHtml(registerFileArrivals(S.brand, fileArrivals, true)) : ''}</div>`,
+            [['Cancelar', 'c'], ['Pasar a DEPCO y registrar', 'ok', 1]]);
+          if (okDep !== 'ok') return;
+          await autoBackupBefore('TIPO DE ORIGEN DEPCO');
+        }
+        const reg = fileArrivals.size ? registerFileArrivals(S.brand, fileArrivals) : null;
+        busy('Registrando fechas de ingreso y tipo de origen…');
         await tick();
-        const nUpd = await updateRowsIngresoFromArrivals(S.brand, reg.usable);
+        const nUpd = reg ? await updateRowsIngresoFromArrivals(S.brand, reg.usable) : 0;
+        const depRes = tipoOrigen.DEPCO > 0 ? await applyTipoOrigenDepco(S.brand, tipoOrigen.need) : null;
+        patchBillingHistoryTipoOrigen(S.brand, tipoOrigen.byKey);
         await saveMeta();
         await reload();
         busy();
-        return modal('Fechas de ingreso registradas',
+        return modal(depRes && depRes.converted ? 'Facturación corregida' : 'Fechas de ingreso registradas',
           `<div class="space-y-2 text-sm">
-            <p>Las facturas de este archivo ya estaban aplicadas en la Matriz (no se descontó nada nuevo).</p>
-            ${fileArrivalsHtml(reg)}
-            <p class="text-xs text-slate-500">${fn(nUpd)} línea(s) tomaron su fecha de ingreso al CD.</p>
+            <p>Las facturas de este archivo ya estaban aplicadas en la Matriz (no se descontó nada nuevo de E1).</p>
+            ${tipoOrigenHtml(tipoOrigen, depRes)}
+            ${reg ? fileArrivalsHtml(reg) : ''}
+            ${reg ? `<p class="text-xs text-slate-500">${fn(nUpd)} línea(s) tomaron su fecha de ingreso al CD.</p>` : ''}
           </div>`);
       }
       if (duplicateInvoicesFound.size > 0) {
@@ -8150,7 +8279,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
           'Final Delivery QTY TOTAL', 'Gross Price', 'Net Without Round', 'Net value (without Round)',
           'Net price Round', 'Net value Round (DN)', 'EAN VERIFICADO', 'UPC', 'TALLA SAP',
           'ID SAP', 'MAR SAP NUEVO', 'EAN SAP',
-          'ACTIVIDAD', 'GRUPO', 'EMBARQUE', 'CATEGORÍA', 'GÉNERO', 'TEMPORADA', 'LINEA', 'DETALLE DE COMPRA'
+          'ACTIVIDAD', 'GRUPO', 'EMBARQUE', 'CATEGORÍA', 'GÉNERO', 'TEMPORADA', 'LINEA', 'DETALLE DE COMPRA', 'TIPO DE ORIGEN'
         ];
         return {
           brand: S.brand,
@@ -8169,7 +8298,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
               r.qty, r.grossPrice, r.netWithoutRound, r.netValWithoutRound,
               r.netPrice, r.netValue, r.ean, r.upc, r.tallaSap,
               r.idConcat, (lookupSapEanFromCatalog(S.brand, r.material, r.tallaSap)?.marSap || ''), (lookupSapEanFromCatalog(S.brand, r.material, r.tallaSap)?.eanSap || ''),
-              r.actividad, r.grupo, r.embarque, r.categoria, r.genero, r.temporada, r.linea, r.compraExtra
+              r.actividad, r.grupo, r.embarque, r.categoria, r.genero, r.temporada, r.linea, r.compraExtra, r.tipoOrigen || ''
             ]
           }))
         };
@@ -8180,7 +8309,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
           'Grid Value', 'Delivery Quantity', 'Net Price', 'Net value', 'Brand code',
           'Sales Document(ORDER NUMBER)', 'TALLA SAP', 'ID SAP',
           'MAR SAP NUEVO', 'EAN SAP', 'ACTIVIDAD', 'GRUPO', 'EMBARQUE',
-          'CATEGORÍA', 'GÉNERO', 'TEMPORADA', 'LINEA', 'COMPRA EXTRA'
+          'CATEGORÍA', 'GÉNERO', 'TEMPORADA', 'LINEA', 'COMPRA EXTRA', 'TIPO DE ORIGEN'
         ];
         return {
           brand: S.brand,
@@ -8199,7 +8328,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
               r.gridValue, r.qty, r.netPrice, r.netValue, r.brandCode,
               r.salesDocOrder, r.tallaSap, r.idConcat,
               (lookupSapEanFromCatalog(S.brand, r.material, r.tallaSap)?.marSap || ''), (lookupSapEanFromCatalog(S.brand, r.material, r.tallaSap)?.eanSap || ''), r.actividad, r.grupo, r.embarque,
-              r.categoria, r.genero, r.temporada, r.linea, r.compraExtra
+              r.categoria, r.genero, r.temporada, r.linea, r.compraExtra, r.tipoOrigen || ''
             ]
           }))
         };
@@ -8370,6 +8499,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
           ${ptsSummaryHtml}
           ${dupWarningHtml}
           ${fileArrivals.size ? fileArrivalsHtml(registerFileArrivals(S.brand, fileArrivals, true)) : ''}
+          ${tipoOrigenHtml(tipoOrigen, null)}
           ${poChangeHtml}
           ${unmatchedHtml}
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
@@ -8493,6 +8623,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     if (changed.size) await dbPut([...changed]);
     if (added.length) await dbAdd(added);
     if (arrivalReg) { await updateRowsIngresoFromArrivals(S.brand, arrivalReg.usable); await saveMeta(); }
+    const depRes = tipoOrigen.DEPCO > 0 ? await applyTipoOrigenDepco(S.brand, tipoOrigen.need) : null;
     await reload();
     busy();
 
@@ -8509,6 +8640,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
         'Facturación Aplicada con Éxito',
         `Se descontaron <b>${fn(matchedUnits)} unidades</b> de <b>E1</b> y pasaron a <b>facturado (E2–E6)</b>.<br>
          ${poChanges.length ? `<span class="text-xs text-violet-800">• ${fn(poChangeUnits)} u. cambiaron al PO de la factura (${fn(poChangeGroups.size)} cambio(s) de PO).</span><br>` : ''}
+         ${depRes ? `<span class="text-xs text-indigo-800">• ${fn(depRes.converted)} u. quedaron en <b>DEPCO</b> (E3-D / E4) por TIPO DE ORIGEN${depRes.conCanal ? `; ${fn(depRes.conCanal)} u. ya tenían canal final y no se tocaron` : ''}.</span><br>` : ''}
          <span class="text-xs text-slate-600">• Puedes visualizar las ${fn(S.lastBillingPreview.headers.length)} columnas transformadas (incluyendo filtros de <b>FORWARDER</b>) o descargar el Excel maestro.</span>`,
         [['Cerrar', 'c'], ['Ver Vista Previa', 'view'], ['Descargar Excel Maestro', 'dl', 1]]
       );
@@ -10164,8 +10296,9 @@ async function openShipmentStatusModal() {
   };
 }
 
-/* ---------- INTERCOMPANY: salida de TRANS / DEPSI hacia el canal final real ----------
-   Formato: fila H (cabecera: Ini per.validez = fecha, Creado por) + filas P (MODELO, TALLA, Cantidad, CONCEPTO = canal final,
+/* ---------- INTERCOMPANY: salida de TRANS / DEPSI / MAYORISTA (PR03, TRASLADO MAYOR) hacia el canal final real ----------
+   Columnas leídas: Material, Cantidad, MODELO, DESCRIPCION, TALLA, CONCEPTO, GRUPO, MARCA, GENERO, LINEA, ACTIVIDAD, P4, PVP 15%,
+   BODEGA, EMBARQUE, INTERCOMPANY, CM, COMENTARIO. La fecha del movimiento se elige al aplicar. (Antes: MODELO, TALLA, Cantidad, CONCEPTO = canal final,
    BODEGA = TRANS/DEPSI, Material = código SAP, PVP, P4). Se descuenta primero lo facturado hace más tiempo (prioridad por antigüedad). */
 function parseFlexibleDate(v) {
   if (v instanceof Date && !isNaN(v)) return fdate(v);
@@ -10194,16 +10327,19 @@ async function loadIntercompanyFile(file) {
     if (aoa.length < 2) throw new Error('El archivo intercompany no tiene posiciones.');
     const H = aoa[0].map(h => norm(h));
     const col = (...names) => { for (const n of names) { const i = H.indexOf(norm(n)); if (i !== -1) return i; } return -1; };
-    const iTipo = col('Tipo registro'), iMat = col('Material'), iQty = col('Cantidad'), iModelo = col('MODELO'), iTalla = col('TALLA'),
-      iConcepto = col('CONCEPTO'), iBodega = col('BODEGA'), iPvp = col('PVP'), iP4 = col('P4'), iDesc = col('DESCRIPCION'),
-      iMarca = col('MARCA'), iFecha = col('Ini per.validez'), iCreado = col('Creado por'), iObs = col('OBSERVACION');
+    // Solo se leen estas columnas (el resto del archivo SAP se ignora):
+    // Material · Cantidad · MODELO · DESCRIPCION · TALLA · CONCEPTO · GRUPO · MARCA · GENERO · LINEA · ACTIVIDAD · P4 · PVP 15% · BODEGA · EMBARQUE · INTERCOMPANY · CM · COMENTARIO
+    const iMat = col('Material'), iQty = col('Cantidad'), iModelo = col('MODELO'), iTalla = col('TALLA'),
+      iConcepto = col('CONCEPTO'), iBodega = col('BODEGA'), iPvp = col('PVP 15%', 'PVP'), iP4 = col('P4'), iDesc = col('DESCRIPCION'),
+      iMarca = col('MARCA'), iGrupo = col('GRUPO'), iGenero = col('GENERO'), iLinea = col('LINEA'), iActividad = col('ACTIVIDAD'),
+      iEmb = col('EMBARQUE'), iIcTipo = col('INTERCOMPANY'), iCm = col('CM'), iCom = col('COMENTARIO');
     if (iQty === -1 || iConcepto === -1 || (iModelo === -1 && iMat === -1)) {
       throw new Error('Faltan columnas obligatorias: Cantidad, CONCEPTO y MODELO (o Material).');
     }
-    const headerRow = aoa.slice(1).find(r => String(r[iTipo] ?? '').trim().toUpperCase() === 'H') || [];
-    const docFecha = iFecha !== -1 ? parseFlexibleDate(headerRow[iFecha]) : '';
-    const creadoPor = iCreado !== -1 ? String(headerRow[iCreado] ?? '').trim() : '';
-    const docId = `${file.name}${docFecha ? ' · ' + docFecha : ''}`;
+    const cellTxt = (r, i) => i !== -1 ? String(r[i] ?? '').trim() : '';
+    const icTipoDoc = aoa.slice(1).map(r => cellTxt(r, iIcTipo).toUpperCase()).find(Boolean) || 'INTERCOMPANY';
+    const creadoPor = '';
+    const docId = file.name;
 
     // Reverso del Catálogo MAR SAP: Material SAP -> Código + Talla
     const bySap = new Map();
@@ -10212,8 +10348,6 @@ async function loadIntercompanyFile(file) {
     const lines = [];
     const brandsInFile = new Set();
     for (const r of aoa.slice(1)) {
-      const tipo = iTipo !== -1 ? String(r[iTipo] ?? '').trim().toUpperCase() : 'P';
-      if (tipo === 'H') continue;
       const qty = parseNumLocaleSafe(r[iQty]);
       if (!(qty > 0)) continue;
       let codigo = iModelo !== -1 ? String(r[iModelo] ?? '').trim() : '';
@@ -10225,15 +10359,18 @@ async function loadIntercompanyFile(file) {
         talla = talla || hit.tallaSap;
       }
       const conceptoRaw = String(r[iConcepto] ?? '').trim().toUpperCase();
-      const bodega = (iBodega !== -1 ? String(r[iBodega] ?? '').trim().toUpperCase() : '') || 'TRANS';
-      if (iMarca !== -1 && String(r[iMarca] ?? '').trim()) brandsInFile.add(String(r[iMarca]).trim().toUpperCase());
+      const bodega = cellTxt(r, iBodega).toUpperCase() || 'TRANS';
+      const embarque = cellTxt(r, iEmb).toUpperCase();
+      if (cellTxt(r, iMarca)) brandsInFile.add(cellTxt(r, iMarca).toUpperCase());
       lines.push({
         codigo, codNorm: norm(codigo), talla, talNorm: normTalla(talla), qty, material, bodega, conceptoRaw,
+        embarque, origen: intercoSourceCanal(bodega, embarque),
         pvp: iPvp !== -1 ? parseNumLocaleSafe(r[iPvp]) : 0, p4: iP4 !== -1 ? parseNumLocaleSafe(r[iP4]) : 0,
-        descripcion: iDesc !== -1 ? String(r[iDesc] ?? '').trim() : '', obs: iObs !== -1 ? String(r[iObs] ?? '').trim() : ''
+        descripcion: cellTxt(r, iDesc), grupo: cellTxt(r, iGrupo), genero: cellTxt(r, iGenero), linea: cellTxt(r, iLinea),
+        actividad: cellTxt(r, iActividad), cm: cellTxt(r, iCm), obs: cellTxt(r, iCom), icTipo: cellTxt(r, iIcTipo).toUpperCase()
       });
     }
-    if (!lines.length) throw new Error('No se encontraron posiciones (filas P) con cantidad.');
+    if (!lines.length) throw new Error('No se encontraron líneas con cantidad.');
 
     const curBrandKey = S.brand.toUpperCase().slice(0, 3);
     const otherBrand = [...brandsInFile].find(b => b && !b.startsWith(curBrandKey) && !(curBrandKey === 'REE' && b.startsWith('RBK')));
@@ -10243,13 +10380,13 @@ async function loadIntercompanyFile(file) {
     }
     const dup = getIntercoDocs().find(d => d.brand === S.brand && d.docId === docId);
 
-    // Pool TRANS / DEPSI en lo facturado, ordenado por antigüedad de factura (lo más antiguo sale primero)
+    // Pool de origen en lo facturado: TRANS / DEPSI (bodegas temporales) y MAYORISTA (PR03 o EMBARQUE "TRASLADO MAYOR").
+    // Se ordena: primero el mismo embarque del archivo, luego lo facturado hace más tiempo.
     const allRows = await getAllBrandRows(S.brand);
     const poolByCod = new Map();
     for (const r of allRows) {
       if (st(r) !== 'p' || Number(r['Cantidad'] || 0) <= 0) continue;
-      const cf = normalizarCanal(r['Canal Final']);
-      if (cf !== 'TRANS' && cf !== 'DEPSI') continue;
+      if (!intercoRowOrigin(r)) continue;
       const c = norm(r['Código']);
       if (!poolByCod.has(c)) poolByCod.set(c, []);
       poolByCod.get(c).push(r);
@@ -10262,11 +10399,14 @@ async function loadIntercompanyFile(file) {
     const plan = [];
     const unmatched = [];
     const byCanal = {};
+    const byRoute = {};   // origen → destino
     let priceDiffLines = 0;
     for (const ln of lines) {
+      const lnEmb = intercoEmbKey(ln.embarque);
       const cands = (poolByCod.get(ln.codNorm) || []).filter(r =>
-        normalizarCanal(r['Canal Final']) === ln.bodega &&
+        intercoRowOrigin(r) === ln.origen &&
         (!ln.talNorm || normTalla(r['Talla']) === ln.talNorm || normTalla(r['Talla marca']) === ln.talNorm));
+      if (lnEmb) cands.sort((a, b) => (intercoEmbKey(a['EMBARQUE']) === lnEmb ? 0 : 1) - (intercoEmbKey(b['EMBARQUE']) === lnEmb ? 0 : 1));
       let rem = ln.qty;
       for (const r of cands) {
         if (rem <= 0) break;
@@ -10281,6 +10421,8 @@ async function loadIntercompanyFile(file) {
       if (moved > 0) {
         const tgt = intercoTargetChannel(ln.conceptoRaw);
         byCanal[tgt.label] = (byCanal[tgt.label] || 0) + moved;
+        const rk = `${ln.origen} → ${tgt.label}`;
+        byRoute[rk] = (byRoute[rk] || 0) + moved;
       }
       if (rem > 0) unmatched.push({ ...ln, falta: rem, disponible: cands.reduce((s, r) => s + Number(r['Cantidad'] || 0), 0) });
       if (ln.pvp > 0 && cands.some(r => Number(r['PVP Final'] || 0) > 0 && Math.abs(Number(r['PVP Final']) - ln.pvp) > 0.001)) priceDiffLines++;
@@ -10292,18 +10434,20 @@ async function loadIntercompanyFile(file) {
     const m = $('modal');
     const decision = await new Promise(resolve => {
       m.innerHTML = `<div class="bg-white rounded-lg shadow-xl w-full max-w-3xl max-h-[92vh] overflow-y-auto p-6">
-        <h3 class="text-lg font-semibold text-slate-900">Intercompany · salida de TRANS / DEPSI · ${esc(S.brand)}</h3>
-        <p class="text-xs text-slate-500 mt-1">Archivo <b>${esc(file.name)}</b>${docFecha ? ` · fecha <b>${esc(docFecha)}</b>` : ''}${creadoPor ? ` · creado por <b>${esc(creadoPor)}</b>` : ''}. Se descuenta primero lo <b>facturado hace más tiempo</b>.</p>
+        <h3 class="text-lg font-semibold text-slate-900">${esc(icTipoDoc)} · cambio de canal final · ${esc(S.brand)}</h3>
+        <p class="text-xs text-slate-500 mt-1">Archivo <b>${esc(file.name)}</b>. Origen según <b>BODEGA</b>: TRANS y DEPSI salen de su bodega; <b>PR03</b> y el EMBARQUE <b>TRASLADO MAYOR</b> salen de lo que está en canal final <b>MAYORISTA</b>. Primero se toma el <b>mismo embarque</b> del archivo y luego lo <b>facturado hace más tiempo</b>.</p>
+        <div class="mt-2 flex flex-wrap items-center gap-2 text-xs"><label class="font-semibold" for="icFecha">Fecha del movimiento</label><input type="date" id="icFecha" class="border rounded px-2 py-1 text-xs bg-white" value="${esc(todayIsoLocal())}"><span class="text-slate-500">Define en qué mes cambia el concepto (seguimiento mensual del Cuadre).</span></div>
         ${dup ? `<div class="mt-2 p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-900">⚠️ Este intercompany ya se aplicó el <b>${esc(fmtDateTimeEs(dup.appliedAt))}</b>. Aplicarlo de nuevo movería las unidades dos veces.</div>` : ''}
         <div class="grid grid-cols-3 gap-2 mt-3 text-xs">
           <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Unidades en el archivo</div><div class="text-lg font-bold">${fn(reqUnits)}</div></div>
           <div class="p-2.5 rounded-lg border bg-emerald-50 border-emerald-200"><div class="text-[10px] uppercase font-bold text-emerald-800">Se moverán a canal final</div><div class="text-lg font-bold">${fn(movedUnits)}</div></div>
-          <div class="p-2.5 rounded-lg border ${unmatched.length ? 'bg-rose-50 border-rose-200' : 'bg-slate-50'}"><div class="text-[10px] uppercase font-bold ${unmatched.length ? 'text-rose-800' : 'text-slate-500'}">Sin saldo en TRANS/DEPSI</div><div class="text-lg font-bold">${fn(unmatched.reduce((a, u) => a + u.falta, 0))}</div></div>
+          <div class="p-2.5 rounded-lg border ${unmatched.length ? 'bg-rose-50 border-rose-200' : 'bg-slate-50'}"><div class="text-[10px] uppercase font-bold ${unmatched.length ? 'text-rose-800' : 'text-slate-500'}">Sin saldo en el origen</div><div class="text-lg font-bold">${fn(unmatched.reduce((a, u) => a + u.falta, 0))}</div></div>
         </div>
-        <div class="mt-2 p-2.5 rounded-lg bg-slate-50 border text-xs"><b>Destino (CONCEPTO):</b> ${Object.entries(byCanal).map(([c, u]) => `<span class="inline-block bg-white border px-2 py-0.5 rounded font-semibold mr-1 mb-1">${esc(c)}: ${fn(u)}</span>`).join('') || '—'}</div>
+        <div class="mt-2 p-2.5 rounded-lg bg-slate-50 border text-xs"><b>Origen → destino (CONCEPTO):</b> ${Object.entries(byRoute).sort((a, b) => b[1] - a[1]).map(([c, u]) => `<span class="inline-block bg-white border px-2 py-0.5 rounded font-semibold mr-1 mb-1 ${c.startsWith('MAYORISTA') ? 'border-violet-300 text-violet-900' : ''}">${esc(c)}: ${fn(u)}</span>`).join('') || '—'}</div>
+        ${lines.some(l => l.obs) ? `<div class="mt-2 p-2.5 rounded-lg bg-violet-50 border border-violet-200 text-xs text-violet-950"><b>Comentarios del archivo:</b> ${[...new Set(lines.filter(l => l.obs).map(l => l.obs))].map(c => `<div>• ${esc(c)} <span class="text-violet-700">(${fn(lines.filter(l => l.obs === c).reduce((a, l) => a + l.qty, 0))} u.)</span></div>`).join('')}<div class="mt-1 text-[11px] text-violet-800">Se guardan en el historial de cada línea movida.</div></div>` : ''}
         ${unmatched.length ? `<div class="mt-2 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-900">
           <div class="flex items-center justify-between gap-2"><b>${fn(unmatched.length)} posición(es) sin saldo suficiente</b><button type="button" id="icUnmXlsx" class="btn !py-0.5 !px-2 !text-[11px]">Descargar Excel</button></div>
-          <div class="max-h-28 overflow-y-auto font-mono text-[11px] mt-1">${unmatched.slice(0, 30).map(u => `${esc(u.codigo || u.material)} · ${esc(u.talla)} · pide ${fn(u.qty)} · hay ${fn(u.disponible)} en ${esc(u.bodega)} → falta ${fn(u.falta)}`).join('<br>')}</div>
+          <div class="max-h-28 overflow-y-auto font-mono text-[11px] mt-1">${unmatched.slice(0, 30).map(u => `${esc(u.codigo || u.material)} · ${esc(u.talla)} · pide ${fn(u.qty)} · hay ${fn(u.disponible)} en ${esc(u.origen)}${u.origen !== u.bodega ? ` (bodega ${esc(u.bodega)})` : ''}${u.embarque ? ` · ${esc(u.embarque)}` : ''} → falta ${fn(u.falta)}`).join('<br>')}</div>
         </div>` : ''}
         ${priceDiffLines ? `<label class="mt-2 flex items-start gap-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950"><input type="checkbox" id="icUpdPrices" class="mt-0.5 accent-amber-700"><span><b>${fn(priceDiffLines)} posición(es)</b> traen un PVP distinto al PVP Final registrado. Marca para actualizar <b>PVP Final / P4 Final</b> con los del intercompany (generará alerta de reetiquetado si cambia).</span></label>` : ''}
         <div class="flex justify-end gap-2 mt-5">
@@ -10314,13 +10458,13 @@ async function loadIntercompanyFile(file) {
       m.classList.remove('hidden');
       m.onclick = null;
       if ($('icUnmXlsx')) $('icUnmXlsx').onclick = () => {
-        const aoa2 = [['Código (MODELO)', 'Material SAP', 'Talla', 'Descripción', 'Bodega', 'CONCEPTO (destino)', 'Cantidad solicitada', 'Disponible', 'Faltante'],
-          ...unmatched.map(u => [u.codigo, u.material, u.talla, u.descripcion, u.bodega, u.conceptoRaw, u.qty, u.disponible, u.falta])];
+        const aoa2 = [['Código (MODELO)', 'Material SAP', 'Talla', 'Descripción', 'Bodega', 'Origen (canal)', 'Embarque', 'CONCEPTO (destino)', 'Cantidad solicitada', 'Disponible', 'Faltante', 'Comentario'],
+          ...unmatched.map(u => [u.codigo, u.material, u.talla, u.descripcion, u.bodega, u.origen, u.embarque, u.conceptoRaw, u.qty, u.disponible, u.falta, u.obs])];
         const wb2 = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb2, XLSX.utils.aoa_to_sheet(aoa2), 'SIN SALDO');
         writeModernExcelFile(wb2, `INTERCOMPANY_SIN_SALDO_${S.brand}_${todayIsoLocal()}.xlsx`);
       };
-      m.querySelectorAll('[data-ic]').forEach(b => { b.onclick = () => resolve({ action: b.dataset.ic, updPrices: $('icUpdPrices') ? $('icUpdPrices').checked : false }); });
+      m.querySelectorAll('[data-ic]').forEach(b => { b.onclick = () => resolve({ action: b.dataset.ic, updPrices: $('icUpdPrices') ? $('icUpdPrices').checked : false, fecha: ($('icFecha') && $('icFecha').value) || todayIsoLocal() }); });
     });
     m.classList.add('hidden');
     if (decision.action !== 'ok') return;
@@ -10332,18 +10476,22 @@ async function loadIntercompanyFile(file) {
     const added = [];
     const remainingByRow = new Map();
     const appliedAtIso = new Date().toISOString();
+    const docFecha = decision.fecha;
+    let moveSeq = 0;
     for (const p of plan) {
       const r = p.r;
       const cur = remainingByRow.has(r) ? remainingByRow.get(r) : Number(r['Cantidad'] || 0);
       const tgt = intercoTargetChannel(p.ln.conceptoRaw);
       const move = {
-        tipo: 'INTERCOMPANY', doc: docId, fecha: docFecha || isoToLocalDay(appliedAtIso),
-        de: normalizarCanal(r['Canal Final']), a: tgt.label, qty: p.take, creadoPor
+        id: `MV_${Date.now().toString(36)}_${(moveSeq++).toString(36)}`,
+        tipo: 'INTERCOMPANY', tipoDoc: icTipoDoc, doc: docId, fecha: docFecha,
+        de: p.ln.origen, a: tgt.label, qty: p.take, creadoPor,
+        bodega: p.ln.bodega, embarque: p.ln.embarque, cm: p.ln.cm, comentario: p.ln.obs
       };
       const applyTo = row => {
         row['Canal Final'] = tgt.canal;
         row['Referencia compra'] = tgt.ref;
-        row['OBS'] = [String(row['OBS'] || '').trim(), `INTERCO ${move.de}→${tgt.label} ${move.fecha}`].filter(Boolean).join(' | ');
+        row['OBS'] = [String(row['OBS'] || '').trim(), `INTERCO ${move.de}→${tgt.label} ${move.fecha}${move.comentario ? ' · ' + move.comentario : ''}`].filter(Boolean).join(' | ');
         if (decision.updPrices) {
           if (p.ln.pvp > 0) row['PVP Final'] = p.ln.pvp;
           if (p.ln.p4 > 0) row['P4 Final'] = p.ln.p4;
@@ -10369,14 +10517,14 @@ async function loadIntercompanyFile(file) {
     }
     getIntercoDocs().unshift({
       id: 'IC_' + Date.now(), brand: S.brand, docId, fileName: file.name, fecha: docFecha, creadoPor,
-      units: movedUnits, requested: reqUnits, byCanal, unmatchedUnits: unmatched.reduce((a, u) => a + u.falta, 0), appliedAt: appliedAtIso
+      units: movedUnits, requested: reqUnits, byCanal, byRoute, tipoDoc: icTipoDoc, unmatchedUnits: unmatched.reduce((a, u) => a + u.falta, 0), appliedAt: appliedAtIso
     });
     if (changed.size) await dbPut([...changed]);
     if (added.length) await dbAdd(added);
     await saveMeta();
     await reload();
     busy();
-    modal('Intercompany aplicado', `Se movieron <b>${fn(movedUnits)} unidades</b> desde TRANS/DEPSI a su canal final real. Cada línea guarda el movimiento en su historial (visible en <b>Trazabilidad SKU</b> y en la columna OBS).` +
+    modal('Intercompany aplicado', `Se movieron <b>${fn(movedUnits)} unidades</b> a su canal final real con fecha <b>${esc(docFecha)}</b>: ${Object.entries(byRoute).map(([k, u]) => `${esc(k)} ${fn(u)} u.`).join(' · ')}. Cada línea guarda el movimiento en su historial (visible en <b>Trazabilidad SKU</b>, en la columna OBS y en <b>Cuadre → Seguimiento mensual → Cambios de concepto</b>).` +
       (unmatched.length ? `<br><span class="text-rose-700">${fn(unmatched.reduce((a, u) => a + u.falta, 0))} unidades no tenían saldo y no se movieron.</span>` : ''));
   } catch (e) {
     busy();
@@ -10386,6 +10534,28 @@ async function loadIntercompanyFile(file) {
 function parseNumLocaleSafe(v) {
   if (typeof v === 'number') return isFinite(v) ? v : 0;
   return Number(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0;
+}
+/* Origen de una línea intercompany (de qué canal sale la mercadería):
+   - BODEGA TRANS / DEPSI → bodega temporal del mismo nombre
+   - BODEGA PR03 (bodega de Mayorista) o EMBARQUE "TRASLADO MAYOR" → lo que en la Matriz tiene canal final MAYORISTA */
+const INTERCO_BODEGA_CANAL = { TRANS: 'TRANS', DEPSI: 'DEPSI', PR03: 'MAYORISTA', MAYOR: 'MAYORISTA', MAYORISTA: 'MAYORISTA' };
+function intercoSourceCanal(bodega, embarque) {
+  if (/^TRASLADO\s*(DE\s*)?MAYOR/.test(String(embarque || '').toUpperCase())) return 'MAYORISTA';
+  const b = String(bodega || '').trim().toUpperCase();
+  return INTERCO_BODEGA_CANAL[b] || normalizarCanal(b) || b || 'TRANS';
+}
+// Canal de origen que representa hoy una línea de la Matriz (null si no puede ser origen de un intercompany / traslado)
+function intercoRowOrigin(r) {
+  const cf = normalizarCanal(r['Canal Final']);
+  if (cf === 'TRANS' || cf === 'DEPSI' || cf === 'MAYORISTA') return cf;
+  if (!cf && normalizarCanal(r['Canal Inicial']) === 'MAYORISTA') return 'MAYORISTA';
+  return null;
+}
+// Embarque comparable entre archivos: "PAN 70" = "PANAMA 70"; "TRASLADO MAYOR" no es embarque
+function intercoEmbKey(emb) {
+  const s = String(emb || '').trim().toUpperCase();
+  if (!s || /^TRASLADO/.test(s)) return '';
+  return embKeyLoose(s.replace(/\bPANAMA\b/g, 'PAN'));
 }
 // CONCEPTO -> canal final. Si el concepto es una tienda/centro, el canal es TIENDAS y la tienda va en Referencia compra.
 function intercoTargetChannel(conceptoRaw) {
@@ -10504,6 +10674,8 @@ async function computeCuadre(brand, season) {
   const byCanal = new Map();      // etiqueta canal · concepto → unidades por etapa
   const byAlert = { 3: 0, 2: 0, 1: 0, 0: 0, '-1': 0 };
   const ingByMonth = new Map();   // 'YYYY-MM' → { u, bySku: Map }
+  const seenMoves = new Set();
+  const moveList = [];            // cambios de canal final / concepto con su fecha
   const today = todayIsoLocal();
   for (const r of rows) {
     const c = norm(r['Código']);
@@ -10524,6 +10696,16 @@ async function computeCuadre(brand, season) {
         if (!ingByMonth.has(m)) ingByMonth.set(m, { u: 0, bySku: new Map() });
         const im = ingByMonth.get(m);
         im.u += q; im.bySku.set(c, (im.bySku.get(c) || 0) + q);
+      }
+    }
+    // Cambios de canal / concepto (intercompany, traslados): una sola vez por movimiento aunque la fila se haya dividido después
+    if (Array.isArray(r.movimientos)) {
+      for (const mv of r.movimientos) {
+        if (!mv || !mv.fecha || !(Number(mv.qty) > 0)) continue;
+        const mk = mv.id || [mv.doc, mv.fecha, mv.de, mv.a, mv.qty, c, normTalla(r['Talla'] || r['Talla marca'])].join('|');
+        if (seenMoves.has(mk)) continue;
+        seenMoves.add(mk);
+        moveList.push({ mes: String(fdate(mv.fecha)).slice(0, 7), fecha: fdate(mv.fecha), de: mv.de || '—', a: mv.a || '—', qty: Number(mv.qty), codigo: String(r['Código']).trim(), talla: String(r['Talla'] || r['Talla marca'] || ''), embarque: mv.embarque || r['EMBARQUE'] || '', doc: mv.doc || '', tipo: mv.tipoDoc || mv.tipo || '', comentario: mv.comentario || '' });
       }
     }
     s.total += q; s.totalF += f;
@@ -10550,7 +10732,8 @@ async function computeCuadre(brand, season) {
     tot.sinCompra += s.sinCompra;
     if (s.estado === 'REVISAR') { tot.diffSkus++; tot.diffUnits += Math.abs(s.diff || 0); }
   }
-  return { key, brand, season, led, list, tot, byCanal, byAlert, ingByMonth, missingOc: missingFinalChannelSummary(rows, brand) };
+  moveList.sort((a, b) => a.fecha.localeCompare(b.fecha));
+  return { key, brand, season, led, list, tot, byCanal, byAlert, ingByMonth, moveList, missingOc: missingFinalChannelSummary(rows, brand) };
 }
 // Canal · concepto de seguimiento: el canal final si ya lo tiene; si no, el canal inicial (destino previsto)
 function trackingCanalLabel(r) {
@@ -10605,6 +10788,27 @@ function seguimientoMensualHtml(C, closes, ct) {
         ${hit ? `<span class="font-semibold">${esc(hit.codigo)} · ${esc(hit.desc)}</span><span class="text-emerald-800">Ingresó al CD: ${months.length ? esc(months.join(' · ')) : 'aún no ingresa'}</span>` : (q ? '<span class="text-rose-700">No se encontró ese código en la temporada.</span>' : '<span class="text-slate-500">Escribe un código para ver en qué etapa estaba a cada cierre.</span>')}</div>
       ${hit ? `<table class="w-full text-xs"><thead><tr class="text-left"><th class="px-2 py-2">Cierre</th>${CUADRE_STAGES.map(th).join('')}<th class="px-2 py-2 text-right bg-emerald-50">Ingresó en el mes</th></tr></thead>
       <tbody>${rowsAll.map(c => { const sk = c.bySku && c.bySku[cod]; return `<tr class="border-t ${c.isNow ? 'bg-indigo-50/60 font-semibold' : ''}"><td class="px-2 py-1.5 whitespace-nowrap">${per(c)}</td>${sk ? sk.st.map(v => `<td class="px-2 py-1.5 num">${u(v)}</td>`).join('') : `<td colspan="${CUADRE_STAGES.length}" class="px-2 py-1.5 text-slate-400 italic">sin registro en este cierre</td>`}<td class="px-2 py-1.5 num font-bold text-emerald-800 bg-emerald-50/50">${u(ingSku(c.isNow ? curMonth : c.period, cod))}</td></tr>`; }).join('')}</tbody></table>` : ''}`;
+  } else if (view === 'cambios') {
+    // Cambios de canal final / concepto por mes (intercompany, traslados de Mayorista a Superdeporte, etc.)
+    const ml = C.moveList || [];
+    const groups = new Map();
+    for (const mv of ml) {
+      const k = `${mv.mes}|${mv.de}|${mv.a}`;
+      if (!groups.has(k)) groups.set(k, { mes: mv.mes, de: mv.de, a: mv.a, u: 0, skus: new Set(), docs: new Set(), com: new Set() });
+      const g = groups.get(k);
+      g.u += mv.qty; g.skus.add(mv.codigo); if (mv.doc) g.docs.add(mv.doc); if (mv.comentario) g.com.add(mv.comentario);
+    }
+    const gl = [...groups.values()].sort((a, b) => a.mes.localeCompare(b.mes) || b.u - a.u);
+    const months = [...new Set(gl.map(g => g.mes))];
+    body = `<div class="px-3 py-2 text-xs flex flex-wrap items-center gap-2"><span class="text-slate-500">Unidades que cambiaron de canal final / concepto en cada mes (según la fecha del movimiento). El mes anterior quedan en su concepto de origen.</span>
+        ${ml.length ? '<button type="button" id="segMovXlsx" class="btn !py-0.5 !px-2 !text-[11px] ml-auto">Descargar detalle</button>' : ''}</div>
+      ${gl.length ? `<table class="w-full text-xs"><thead><tr class="text-left"><th class="px-2 py-2">Mes</th><th class="px-2 py-2">Origen</th><th class="px-2 py-2">Destino (concepto)</th><th class="px-2 py-2 text-right">Unidades</th><th class="px-2 py-2 text-right">SKUs</th><th class="px-2 py-2">Documento</th><th class="px-2 py-2">Comentario</th></tr></thead>
+      <tbody>${months.map(mo => {
+        const gs = gl.filter(g => g.mes === mo);
+        return gs.map((g, i) => `<tr class="border-t ${i === 0 ? 'border-t-slate-300' : ''}"><td class="px-2 py-1.5 font-bold whitespace-nowrap">${i === 0 ? esc(mo) : ''}</td><td class="px-2 py-1.5 font-semibold ${g.de === 'MAYORISTA' ? 'text-violet-800' : ''}">${esc(g.de)}</td><td class="px-2 py-1.5 font-semibold">${esc(g.a)}</td><td class="px-2 py-1.5 num font-bold">${fn(g.u)}</td><td class="px-2 py-1.5 num">${fn(g.skus.size)}</td><td class="px-2 py-1.5 max-w-[12rem] truncate" title="${esc([...g.docs].join(' · '))}">${esc([...g.docs].join(' · '))}</td><td class="px-2 py-1.5 max-w-[16rem] truncate" title="${esc([...g.com].join(' · '))}">${esc([...g.com].join(' · '))}</td></tr>`).join('')
+          + `<tr class="bg-slate-50 font-bold"><td></td><td class="px-2 py-1" colspan="2">Total ${esc(mo)}</td><td class="px-2 py-1 num">${fn(gs.reduce((a, g) => a + g.u, 0))}</td><td colspan="3"></td></tr>`;
+      }).join('')}</tbody></table>`
+      : '<div class="p-4 text-xs text-slate-400">Aún no hay cambios de concepto registrados en esta temporada (se registran al aplicar un intercompany).</div>'}`;
   } else {
     const lv = [3, 2, 1, 0, -1];
     body = `<table class="w-full text-xs"><thead><tr class="text-left"><th class="px-2 py-2">Cierre</th>${lv.map(k => `<th class="px-2 py-2 text-right"><span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${prioLevelInfo(k).cls}">${esc(prioLevelInfo(k).label)}</span></th>`).join('')}<th class="px-2 py-2 text-right">Detenido (E2 · E4 · E5)</th></tr></thead>
@@ -10613,7 +10817,7 @@ function seguimientoMensualHtml(C, closes, ct) {
   return `<div class="panel-card mb-4 overflow-hidden">
     <div class="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2">
       <span class="text-xs font-bold uppercase tracking-wide text-slate-700">Seguimiento mensual · ${fn(asc.length)} cierre(s)</span>
-      <div class="flex flex-wrap items-center gap-1">${chip('etapa', 'Evolución por etapa')}${chip('canal', 'Por canal')}${chip('sku', 'Por SKU')}${chip('alerta', 'Por alerta')}</div>
+      <div class="flex flex-wrap items-center gap-1">${chip('etapa', 'Evolución por etapa')}${chip('canal', 'Por canal')}${chip('sku', 'Por SKU')}${chip('cambios', 'Cambios de concepto')}${chip('alerta', 'Por alerta')}</div>
     </div>
     ${asc.length ? '' : '<div class="px-4 py-2 text-[11px] text-amber-900 bg-amber-50 border-b">Aún no hay cierres guardados: la tabla muestra solo la foto de hoy. Usa <b>Cerrar mes</b> al final de cada mes; la etapa a cada cierre se conoce desde el primer cierre guardado.</div>'}
     <div class="overflow-auto max-h-[22rem]">${body}</div>
@@ -10864,6 +11068,13 @@ async function vCuadre() {
     box.querySelectorAll('[data-seg-view]').forEach(b => { b.onclick = () => { ct.segView = b.dataset.segView; redrawSeg(); }; });
     if ($('segPeriod')) $('segPeriod').onchange = e => { ct.segPeriod = e.target.value; redrawSeg(); };
     if ($('segSku')) $('segSku').onchange = e => { ct.segSku = e.target.value.trim(); redrawSeg(); };
+    if ($('segMovXlsx')) $('segMovXlsx').onclick = () => {
+      const aoa = [['Mes', 'Fecha', 'Origen', 'Destino (concepto)', 'Código', 'Talla', 'Unidades', 'Embarque', 'Documento', 'Tipo', 'Comentario'],
+        ...(C.moveList || []).map(m => [m.mes, m.fecha, m.de, m.a, m.codigo, m.talla, m.qty, m.embarque, m.doc, m.tipo, m.comentario])];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'CAMBIOS DE CONCEPTO');
+      writeModernExcelFile(wb, `CAMBIOS_CONCEPTO_${C.brand}_${C.season}_${todayIsoLocal()}.xlsx`);
+    };
   };
   const redrawSeg = () => { const box = $('cqSeg'); if (!box) return; box.innerHTML = seguimientoMensualHtml(C, closes, ct); wireSeg(); };
   wireSeg();
@@ -11100,8 +11311,9 @@ function getDashSubAtCutoff(r, sub, cutoffYear, cutoffMonth) {
       return (!emb || emb === 'FORWARDER') ? 'fw' : 'transito';
     }
     if (sub === 'nac' && Array.isArray(r.movimientos)) {
-      const lastIc = [...r.movimientos].reverse().find(m => m && m.tipo === 'INTERCOMPANY');
-      if (lastIc && lastIc.fecha && after(lastIc.fecha)) return lastIc.de === 'DEPSI' ? 'depsi' : 'trans';
+      // Primer movimiento posterior al cierre: si salió de TRANS/DEPSI, al cierre seguía en esa bodega (MAYORISTA→concepto sigue E6)
+      const firstAfter = r.movimientos.find(m => m && m.tipo === 'INTERCOMPANY' && m.fecha && after(m.fecha));
+      if (firstAfter && (firstAfter.de === 'TRANS' || firstAfter.de === 'DEPSI')) return firstAfter.de === 'DEPSI' ? 'depsi' : 'trans';
     }
   }
   return sub;
@@ -12390,7 +12602,7 @@ function buildRowLifeLine(r, ctx) {
       bodega = cfNow; d.bodega = d.arribo;
     }
     if (icMove && hasRealFinalChannel(r)) {
-      canal = cfNow; d.canal = traceDay(icMove.fecha) || ''; via = `Intercompany ${icMove.doc || ''}`.trim();
+      canal = cfNow; d.canal = traceDay(icMove.fecha) || ''; via = `Intercompany ${icMove.doc || ''}`.trim() + (icMove.de && icMove.de !== 'TRANS' && icMove.de !== 'DEPSI' ? ` (desde ${icMove.de})` : '');
     } else if (hasRealFinalChannel(r)) {
       canal = cfNow; d.canal = d.arribo; via = 'Directo (OC final)';
     }
