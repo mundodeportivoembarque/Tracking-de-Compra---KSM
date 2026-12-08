@@ -899,11 +899,13 @@ async function reload() {
         const ptNorm = normalizePtId(br.cells[b.ptIdx]);
         const cNorm = norm(br.cells[b.codIdx]);
         const tNorm = normTalla(br.cells[15]);
+        const canNorm = norm(br.cells[6]);
         if (fNorm && cNorm) {
-          adiPoByExact.set(`${fNorm}|${ptNorm}|${cNorm}|${tNorm}`, invPo);
-          if (!adiPoByFactSku.has(`${fNorm}|${cNorm}|${tNorm}`)) {
-            adiPoByFactSku.set(`${fNorm}|${cNorm}|${tNorm}`, invPo);
-          }
+          // Una misma factura puede traer el mismo SKU/talla con varios PO (uno por canal): se guardan todos
+          const addPo = (map, k) => { if (!map.has(k)) map.set(k, new Set()); map.get(k).add(invPo); };
+          addPo(adiPoByExact, `${fNorm}|${ptNorm}|${cNorm}|${tNorm}|${canNorm}`);
+          addPo(adiPoByExact, `${fNorm}|${ptNorm}|${cNorm}|${tNorm}`);
+          addPo(adiPoByFactSku, `${fNorm}|${cNorm}|${tNorm}`);
         }
       }
     }
@@ -964,8 +966,12 @@ async function reload() {
       const ptNorm = normalizePtId(r['Delivery']);
       const cNorm = norm(r['Código']);
       const tNorm = normTalla(r['Talla'] || r['Talla marca']);
-      const invPo = adiPoByExact.get(`${fNorm}|${ptNorm}|${cNorm}|${tNorm}`) || adiPoByFactSku.get(`${fNorm}|${cNorm}|${tNorm}`);
-      if (invPo && r['Purchase order no. (35 char)'] !== invPo) {
+      const canNorm = norm(r['Canal Inicial']);
+      const poSet = adiPoByExact.get(`${fNorm}|${ptNorm}|${cNorm}|${tNorm}|${canNorm}`) || adiPoByExact.get(`${fNorm}|${ptNorm}|${cNorm}|${tNorm}`) || adiPoByFactSku.get(`${fNorm}|${cNorm}|${tNorm}`);
+      const curPo = String(r['Purchase order no. (35 char)'] || '').trim();
+      // Si el PO actual ya es uno de los PO de esa factura, se respeta; si no, se toma el de la factura
+      const invPo = poSet && !poSet.has(curPo) ? [...poSet][0] : '';
+      if (invPo && curPo !== invPo) {
         r['Purchase order no. (35 char)'] = invPo;
         dirty = true;
       }
@@ -6990,6 +6996,46 @@ async function promptReviewPOChannelsModal(poSummaryList, filterMode = 'uncertai
   });
 }
 
+/* ============ FECHAS DE INGRESO DESDE LA FACTURACIÓN HISTÓRICA ============
+   Embarques que no están en el Calendario: si el archivo trae EMBARQUE + FECHA DE INGRESO, se registran como
+   ARRIBADO (fuente "Detalle de facturación") y sus líneas toman la fecha de ingreso (alimenta Ingresos por mes).
+   El Calendario manda: si el embarque ya viene del Calendario, no se cambia. */
+function registerFileArrivals(brand, arrivals, dryRun = false) {
+  if (!S.shipmentStatus) S.shipmentStatus = {};
+  const nowIso = new Date().toISOString();
+  const registered = [], fromCalendar = [];
+  for (const a of arrivals.values()) {
+    const key = shipmentKey(brand, a.emb);
+    const prev = S.shipmentStatus[key];
+    if (prev && prev.source === 'Calendario') { fromCalendar.push(a.emb); continue; }
+    if (!dryRun) S.shipmentStatus[key] = { embarque: a.emb, estado: 'ARRIBADO', fechaArribo: a.fecha, source: 'Detalle de facturación', updatedAt: nowIso };
+    registered.push(a);
+  }
+  // Solo los embarques registrados aquí ponen fecha a sus líneas (los del Calendario siguen al Calendario)
+  const usable = new Map(registered.map(a => [embKeyLoose(a.emb), a]));
+  return { registered, fromCalendar, usable };
+}
+async function updateRowsIngresoFromArrivals(brand, arrivals) {
+  const rows = await getAllBrandRows(brand);
+  const toPut = rows.filter(r => {
+    if (st(r) !== 'p') return false;
+    const a = arrivals.get(embKeyLoose(r['EMBARQUE']));
+    return a && !fdate(r['Fecha de ingreso embarque']);
+  });
+  toPut.forEach(r => { r['Fecha de ingreso embarque'] = arrivals.get(embKeyLoose(r['EMBARQUE'])).fecha; });
+  if (toPut.length) await dbPut(toPut);
+  await syncAllStageCodes(); // el nuevo estado (ARRIBADO) cambia la etapa de las líneas de esos embarques
+  return toPut.length;
+}
+function fileArrivalsHtml(reg) {
+  if (!reg || (!reg.registered.length && !reg.fromCalendar.length)) return '';
+  return `<div class="p-2.5 rounded-lg bg-teal-50 border border-teal-300 text-teal-950 text-xs space-y-1">
+    <div>📅 <b>Fecha de ingreso en el archivo:</b> ${fn(reg.registered.length)} embarque(s) se registran como <b>ARRIBADO</b> con su fecha (pasan a E6 y entran a Ingresos por mes).</div>
+    ${reg.registered.length ? `<div class="text-[11px]">${reg.registered.slice(0, 12).map(a => `<b>${esc(a.emb)}</b> ${esc(a.fecha)}`).join(' · ')}${reg.registered.length > 12 ? ` · y ${fn(reg.registered.length - 12)} más` : ''}</div>` : ''}
+    ${reg.fromCalendar.length ? `<div class="text-[11px] text-teal-800">No se cambian (ya vienen del Calendario): ${esc(reg.fromCalendar.slice(0, 8).join(', '))}${reg.fromCalendar.length > 8 ? '…' : ''}</div>` : ''}
+  </div>`;
+}
+
 /* ============ REAPLICAR HISTORIAL DE FACTURACIÓN A UNA TEMPORADA ============
    Caso: se vuelve a subir la Compra Inicial (reemplaza la temporada y todo queda en E1), pero el
    Detalle de facturación guardado ya tiene facturas y embarques de esa temporada. Se arma un archivo
@@ -7013,7 +7059,15 @@ function billingHistoryLinesForSeason(brand, season) {
       if (!r || !Array.isArray(r.cells)) continue;
       const temp = String((tIdx >= 0 ? r.cells[tIdx] : '') || extractSeasonFromPO(poIdx >= 0 ? r.cells[poIdx] : '', '') || '').trim();
       if (norm(temp) !== seasonN) continue;
-      const key = r.cells.map((c, i) => i === eIdx ? '' : String(c ?? '')).join('|');
+      // Misma línea de factura = Factura + PT + Código + Talla + Canal inicial (si se cargó en dos lotes, vale el más reciente)
+      const cell = names => { const i = h.findIndex(x => names.includes(x)); return i >= 0 ? String(r.cells[i] ?? '').trim() : ''; };
+      const key = [
+        norm(cell(['Invoice Number', 'No FACTURA ', 'No FACTURA'])),
+        normalizePtId(cell(['Delivery', 'Sales Order 1'])),
+        norm(cell(['Material', 'NEW Material'])),
+        normTalla(cell(['Grid Value'])) || normTalla(cell(['TALLA SAP'])),
+        norm(cell(['CANAL INICIAL']))
+      ].join('|');
       if (seenOtherBatches.has(key)) continue;
       keysThisBatch.add(key);
       const obj = {};
@@ -7034,32 +7088,112 @@ async function reapplyBillingHistoryForSeason(opts = {}) {
     if (!opts.silentIfEmpty) modal('Sin facturación guardada', `El Detalle de facturación de <b>${esc(brand)}</b> no tiene líneas de la temporada <b>${esc(season)}</b>.`);
     return;
   }
-  // Protección: solo sobre una temporada sin facturado (recién cargada), para no descontar dos veces
-  const billed = S.rows.filter(r => ['p', 'dep'].includes(st(r)) && Number(r['Cantidad'] || 0) > 0);
-  if (billed.length) {
-    return modal('La temporada ya tiene facturado',
-      `<b>${esc(brand)} ${esc(season)}</b> ya tiene <b>${fn(billed.reduce((a, r) => a + Number(r['Cantidad'] || 0), 0))} u.</b> en facturado (E2–E6 / DEPCO).<br><br>
-       Reaplicar el historial solo se permite en una temporada recién cargada (todo en E1), para no descontar dos veces las mismas facturas.`);
+  busy('Cruzando el historial de facturación con la Matriz…');
+  await tick();
+  const isRbk = String(brand).toUpperCase().includes('REEBOK');
+  const gv = (o, keys) => String(getRowVal(o, keys) ?? '').trim();
+  const qtyKeys = isRbk ? ['Final Delivery QTY TOTAL', 'Final Delivery QTY'] : ['Delivery Quantity', 'Delivery quantity'];
+  const lineQtyKey = l => Object.keys(l).find(k => qtyKeys.some(q => norm(q) === norm(k)));
+
+  // Lo que YA está facturado en la Matriz de esta temporada (E2 a E6, DEPCO), por Factura + Código
+  const billedPool = new Map();
+  S.rows.forEach(r => {
+    if (!['p', 'dep'].includes(st(r)) || Number(r['Cantidad'] || 0) <= 0 || !r['Factura']) return;
+    const k = `${norm(r['Factura'])}|${norm(r['Código'])}`;
+    if (!billedPool.has(k)) billedPool.set(k, []);
+    billedPool.get(k).push({ row: r, left: Number(r['Cantidad'] || 0) });
+  });
+
+  let alreadyUnits = 0, embUpdUnits = 0, pendingUnits = 0;
+  const embUpdates = []; // { row, q, emb }
+  const pending = [];
+  for (const l of lines) {
+    const qk = lineQtyKey(l);
+    const qty = Number(l[qk] || 0);
+    if (!qk || qty <= 0) continue;
+    const inv = gv(l, isRbk ? ['No FACTURA ', 'No FACTURA', 'Invoice Number'] : ['Invoice Number', 'Factura']);
+    const pt = normalizePtId(getRowVal(l, isRbk ? ['Sales Order 1', 'Delivery'] : ['Delivery', 'PT']));
+    const cod = gv(l, isRbk ? ['NEW Material', 'Material'] : ['Material', 'Código']);
+    const sizes = new Set([gv(l, ['TALLA SAP']), gv(l, ['Grid Value'])].filter(v => v && !looksLikeEan(v)).map(v => normTalla(v)));
+    const emb = String(l['EMBARQUE'] || '').trim();
+    let rem = qty;
+    const cands = (billedPool.get(`${norm(inv)}|${norm(cod)}`) || []).filter(x => {
+      if (x.left <= 0) return false;
+      const rPt = normalizePtId(x.row['Delivery']);
+      if (pt && rPt && pt !== rPt) return false;
+      return sizes.has(normTalla(x.row['Talla'])) || sizes.has(normTalla(x.row['Talla marca']));
+    });
+    for (const x of cands) {
+      if (rem <= 0) break;
+      const t = Math.min(x.left, rem);
+      x.left -= t; rem -= t; alreadyUnits += t;
+      const rEmb = String(x.row['EMBARQUE'] || '').trim().toUpperCase();
+      // Estaba en FORWARDER pero el historial ya tiene su embarque → se actualiza
+      if (emb && (!rEmb || rEmb === 'FORWARDER') && st(x.row) === 'p') { embUpdates.push({ row: x.row, q: t, emb }); embUpdUnits += t; }
+    }
+    if (rem > 0) {
+      const nl = { ...l };
+      nl[qk] = rem;
+      const rq = Object.keys(nl).find(k => norm(k) === 'requesquantity');
+      if (rq) nl[rq] = rem; // no inventar DROPs por la parte que ya estaba aplicada
+      pending.push(nl);
+      pendingUnits += rem;
+    }
   }
-  const qtyKey = Object.keys(lines[0]).find(k => ['deliveryquantity', 'finaldeliveryqtytotal'].includes(norm(k)));
-  const units = qtyKey ? lines.reduce((a, l) => a + (Number(l[qtyKey]) || 0), 0) : 0;
-  const embs = [...new Set(lines.map(l => l['EMBARQUE']).filter(Boolean))];
-  const fwd = lines.filter(l => !l['EMBARQUE']).length;
+  busy();
+
+  if (!pending.length && !embUpdates.length) {
+    return modal('Facturación al día', `Todas las líneas de <b>${esc(season)}</b> del Detalle de facturación (${fn(alreadyUnits)} u.) ya están en la Matriz con su embarque. No hay nada pendiente por aplicar.`);
+  }
+  const embs = [...new Set([...pending.map(l => l['EMBARQUE']), ...embUpdates.map(u => u.emb)].filter(Boolean))];
+  const fwd = pending.filter(l => !l['EMBARQUE']).reduce((a, l) => a + Number(l[lineQtyKey(l)] || 0), 0);
   if (!opts.skipAsk) {
     const c = await modal(
       `Reaplicar facturación guardada · ${esc(brand)} ${esc(season)}`,
       `<div class="space-y-2 text-sm text-slate-700">
-        <p>El Detalle de facturación tiene <b>${fn(lines.length)} líneas</b>${units ? ` (<b>${fn(units)} u.</b>)` : ''} de <b>${esc(season)}</b> que no están descontadas en la compra.</p>
-        <p>Embarques: <b>${esc(embs.slice(0, 15).join(', ') || '—')}</b>${embs.length > 15 ? '…' : ''}${fwd ? ` · ${fn(fwd)} línea(s) en FORWARDER` : ''}.</p>
-        <p>Se descontarán de E1 y pasarán a su etapa (E2 forwarder, E3 en tránsito, E4 DEPCO o E6 entregado según el Calendario), igual que al cargar la facturación.</p>
+        <p>Se cruzó el Detalle de facturación de <b>${esc(season)}</b> (${fn(lines.length)} líneas) con la Matriz:</p>
+        <div class="grid grid-cols-3 gap-2 text-xs">
+          <div class="p-2 rounded bg-slate-50 border"><div class="font-bold uppercase text-[10px] text-slate-500">Ya en la Matriz</div><div class="text-base font-bold">${fn(alreadyUnits - embUpdUnits)} u.</div><div class="text-slate-500">no se tocan</div></div>
+          <div class="p-2 rounded bg-sky-50 border border-sky-200"><div class="font-bold uppercase text-[10px] text-sky-800">FORWARDER → embarque</div><div class="text-base font-bold">${fn(embUpdUnits)} u.</div><div class="text-sky-800">se les pone su embarque</div></div>
+          <div class="p-2 rounded bg-emerald-50 border border-emerald-200"><div class="font-bold uppercase text-[10px] text-emerald-800">Falta descontar de E1</div><div class="text-base font-bold">${fn(pendingUnits)} u.</div><div class="text-emerald-800">${fwd ? `${fn(fwd)} u. en FORWARDER` : 'con su embarque'}</div></div>
+        </div>
+        <p>Embarques: <b>${esc(embs.slice(0, 15).join(', ') || '—')}</b>${embs.length > 15 ? '…' : ''}.</p>
+        <p class="text-xs text-slate-500">La etapa (E3 en tránsito, E4 DEPCO o E6 entregado) la pone el Calendario según cada embarque.</p>
       </div>`,
-      [['Ahora no', 'c'], ['Revisar y reaplicar', 'ok', 1]]
+      [['Ahora no', 'c'], [pending.length ? 'Revisar y reaplicar' : 'Actualizar embarques', 'ok', 1]]
     );
     if (c !== 'ok') return;
   }
-  busy('Armando facturación desde el historial…');
+
+  // 1) Poner el embarque a lo que estaba en FORWARDER (partiendo la línea si solo una parte corresponde)
+  if (embUpdates.length) {
+    await autoBackupBefore('REAPLICAR FACTURACION (EMBARQUES)');
+    busy('Actualizando embarques de lo que estaba en FORWARDER…');
+    await tick();
+    const toPut = new Set(), toAdd = [];
+    for (const u of embUpdates) {
+      const r = u.row, cur = Number(r['Cantidad'] || 0);
+      if (u.q >= cur - 0.0001) { r['EMBARQUE'] = u.emb; toPut.add(r); }
+      else {
+        const part = { ...r }; delete part.id;
+        part['Cantidad'] = u.q; part['EMBARQUE'] = u.emb; part['Valor Neto'] = calcValorNeto(part);
+        r['Cantidad'] = Math.round((cur - u.q) * 10000) / 10000; r['Valor Neto'] = calcValorNeto(r);
+        toPut.add(r); toAdd.push(part);
+      }
+    }
+    await dbPut([...toPut]);
+    if (toAdd.length) await dbAdd(toAdd);
+    await reload();
+    busy();
+  }
+  if (!pending.length) {
+    return modal('Embarques actualizados', `Se asignó el embarque a <b>${fn(embUpdUnits)} u.</b> que estaban en FORWARDER (${esc(embs.join(', '))}). Su etapa ya se actualizó según el Calendario.`);
+  }
+
+  // 2) Descontar de E1 solo lo que falta, con la misma lógica de la carga de facturación
+  busy('Armando facturación pendiente desde el historial…');
   await tick();
-  const ws = XLSX.utils.json_to_sheet(lines);
+  const ws = XLSX.utils.json_to_sheet(pending);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
   const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
@@ -7266,6 +7400,20 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     let unitsInEmb = 0;
     let unitsForwarder = 0;
 
+    // Fecha de ingreso al CD por línea (facturación histórica con EMBARQUE + FECHA DE INGRESO):
+    // cada embarque se registra como ARRIBADO con esa fecha. Se lee de TODAS las líneas, incluso las ya aplicadas.
+    const fileArrivals = new Map(); // embKey -> { emb, fecha }
+    for (const o of raw) {
+      const fecha = fdate(getRowVal(o, ['FECHA DE INGRESO', 'Fecha de ingreso', 'Fecha de ingreso embarque', 'FECHA INGRESO', 'Fecha ingreso', 'FECHA DE INGRESO CD', 'Fecha ingreso CD', 'Ingreso CD']));
+      if (!fecha || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) continue;
+      const pt = isReebok ? normalizePtId(getRowVal(o, ['Sales Order 1', 'Sales Order', 'PT', 'Delivery'])) : normalizePtId(getRowVal(o, ['Delivery', 'PT', 'Entrega']));
+      const emb = (pt && ptsMap.has(pt)) ? ptsMap.get(pt) : String(getRowVal(o, ['EMBARQUE', 'Embarque']) ?? '').trim();
+      if (isForwarderEmb(emb)) continue;
+      const ek = embKeyLoose(emb);
+      const prevA = fileArrivals.get(ek);
+      if (!prevA || fecha < prevA.fecha) fileArrivals.set(ek, { emb, fecha });
+    }
+
     for (const o of raw) {
       const materialRaw = isReebok
         ? String(getRowVal(o, ['NEW Material', 'New Material', 'Material', 'Código', 'Codigo']) ?? '').trim()
@@ -7322,7 +7470,8 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
         material: materialRaw
       }));
       let effectiveQty = qty;
-      if (invNum) {
+      // Al reaplicar, lo ya aplicado se descontó antes por factura + PT + código + talla
+      if (invNum && !reapply) {
         const kExactCheck = `${norm(seasonDetPre)}|${norm(invNum)}|${ptRaw}|${codNorm}|${preTalNorm}`;
         const alreadyShipped = shippedUnitsByExactKey.get(kExactCheck) || 0;
         if (alreadyShipped > 0) {
@@ -7487,6 +7636,22 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
 
     const consolidatedLines = [...groupedMap.values()];
     if (!consolidatedLines.length && !(isReebok && rbkSizeDropMap.size > 0)) {
+      // Todo ya estaba aplicado, pero el archivo trae fechas de ingreso: se registran igual
+      if (fileArrivals.size) {
+        const reg = registerFileArrivals(S.brand, fileArrivals);
+        busy('Registrando fechas de ingreso de los embarques…');
+        await tick();
+        const nUpd = await updateRowsIngresoFromArrivals(S.brand, reg.usable);
+        await saveMeta();
+        await reload();
+        busy();
+        return modal('Fechas de ingreso registradas',
+          `<div class="space-y-2 text-sm">
+            <p>Las facturas de este archivo ya estaban aplicadas en la Matriz (no se descontó nada nuevo).</p>
+            ${fileArrivalsHtml(reg)}
+            <p class="text-xs text-slate-500">${fn(nUpd)} línea(s) tomaron su fecha de ingreso al CD.</p>
+          </div>`);
+      }
       if (duplicateInvoicesFound.size > 0) {
         throw new Error(`Todas las facturas de este archivo (${fn(duplicateInvoicesFound.size)} facturas · ${fn(skippedAlreadyShippedUnits)} unid.) ya tenían embarque asignado en lo facturado (${[...skippedShippedEmbsSet].join(', ')}). No quedó ninguna factura pendiente por procesar.`);
       }
@@ -7548,6 +7713,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     const perSeasonUnits = {};
     const unmatched = [];
     const reconciledForwarderInvoices = new Set();
+    const poChanges = []; // líneas de compra cuyo PO era distinto al de la factura (se cambian al PO de la factura)
 
     // Indexar filas ya en lo facturado con EMBARQUE === 'FORWARDER' (o vacío) por Código
     const fwRowsByCod = new Map();
@@ -7657,6 +7823,12 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
           if (lw.line.ptKey) targetRow['Delivery'] = lw.line.ptKey;
           if (lw.line.invoiceDate) targetRow['Fecha de factura'] = lw.line.invoiceDate;
           if (lw.line.poNumber) {
+            // Siempre manda el PO de la factura. Si la compra tenía otro PO, se avisa y se guarda el original.
+            const prevPo = String(targetRow['Purchase order no. (35 char)'] || '').trim();
+            if (prevPo && prevPo.toUpperCase() !== String(lw.line.poNumber).trim().toUpperCase()) {
+              if (!isFromForwarderPool) poChanges.push({ cod: lw.line.material, talla: lw.line.tallaSap || lw.line.gridValue, qty: take, from: prevPo, to: lw.line.poNumber, inv: lw.line.invoiceNumber, emb: lw.line.embarque, canal: rowCanalIni });
+              if (!targetRow['PO compra inicial']) targetRow['PO compra inicial'] = prevPo;
+            }
             targetRow['Purchase order no. (35 char)'] = lw.line.poNumber;
           }
           targetRow['EMBARQUE'] = lw.line.embarque;
@@ -7795,7 +7967,8 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
 
         // --- PASE 1B: Leer y mover / reconciliar filas ya existentes en lo facturado como FORWARDER ---
     for (const lw of lineWorkList) {
-      if (lw.rem <= 0 || !lw.allFwSkuRows.length) continue;
+      // Al reaplicar no se toman filas FORWARDER de otras facturas (lo de la misma factura ya se cruzó antes)
+      if (lw.rem <= 0 || !lw.allFwSkuRows.length || reapply) continue;
       const lineFactNorm = norm(lw.line.invoiceNumber);
       const linePtNorm = normalizePtId(lw.line.ptKey);
 
@@ -7831,8 +8004,10 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
         const pool2 = lw.allSkuRows
           .filter(r => st(r) === 'o' && Number(r['Cantidad'] || 0) > 0 && matchSizeInRow(lw, r).matched)
           .sort((a, b) => {
-            const sa = (norm(a.season || a['Temporada']) === lw.tempNorm ? 100 : 0) + Number(a['Cantidad'] || 0);
-            const sb = (norm(b.season || b['Temporada']) === lw.tempNorm ? 100 : 0) + Number(b['Cantidad'] || 0);
+            // PO distinto: se cruza por Código + Talla, prefiriendo la línea cuyas unidades coinciden exactamente
+            const exact = r => Math.abs(Number(r['Cantidad'] || 0) - lw.rem) < 0.001 ? 1000 : 0;
+            const sa = (norm(a.season || a['Temporada']) === lw.tempNorm ? 100000 : 0) + exact(a) + Number(a['Cantidad'] || 0);
+            const sb = (norm(b.season || b['Temporada']) === lw.tempNorm ? 100000 : 0) + exact(b) + Number(b['Cantidad'] || 0);
             return sb - sa;
           });
         if (pool2.length) {
@@ -8113,6 +8288,25 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
              </div>`
           : '');
 
+    // Aviso: PO de la factura distinto al PO de la compra (se cruzó por Código + Talla + unidades)
+    const poChangeGroups = new Map();
+    for (const c of poChanges) {
+      const k = `${c.from}→${c.to}`;
+      if (!poChangeGroups.has(k)) poChangeGroups.set(k, { from: c.from, to: c.to, units: 0, skus: new Set(), invs: new Set() });
+      const g = poChangeGroups.get(k);
+      g.units += c.qty; g.skus.add(c.cod); if (c.inv) g.invs.add(c.inv);
+    }
+    const poChangeUnits = poChanges.reduce((a, c) => a + c.qty, 0);
+    const poChangeHtml = poChanges.length
+      ? `<div class="p-2.5 rounded-lg bg-violet-50 border border-violet-300 text-violet-950 text-xs space-y-1">
+           <div><b>🔁 PO distinto en la factura:</b> ${fn(poChangeUnits)} u. de ${fn(new Set(poChanges.map(c => c.cod)).size)} SKU(s) se cruzaron con la compra por <b>código, talla y unidades</b> porque el PO no coincide. La línea tomará el <b>PO de la factura</b> (el PO original queda guardado como "PO compra inicial").</div>
+           <div class="max-h-28 overflow-y-auto bg-white/80 rounded border border-violet-200 p-1.5 text-[11px] space-y-0.5">
+             ${[...poChangeGroups.values()].sort((a, b) => b.units - a.units).slice(0, 25).map(g => `<div><code>${esc(g.from)}</code> → <b><code>${esc(g.to)}</code></b> · ${fn(g.units)} u. · ${fn(g.skus.size)} SKU (${esc([...g.skus].slice(0, 4).join(', '))}${g.skus.size > 4 ? '…' : ''}) · Fact. ${esc([...g.invs].slice(0, 3).join(', '))}</div>`).join('')}
+             ${poChangeGroups.size > 25 ? `<div class="text-violet-700">… y ${fn(poChangeGroups.size - 25)} cambio(s) más</div>` : ''}
+           </div>
+         </div>`
+      : '';
+
     const unmatchedHtml = unmatched.length > 0
       ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs space-y-1">
            <div><b>${fn(unmatched.length)} líneas</b> (${fn(unmatched.reduce((a, x) => a + x.qty, 0))} unid.) no encontraron saldo suficiente en E1:</div>
@@ -8175,6 +8369,8 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
           ${rbkDropAlertHtml}
           ${ptsSummaryHtml}
           ${dupWarningHtml}
+          ${fileArrivals.size ? fileArrivalsHtml(registerFileArrivals(S.brand, fileArrivals, true)) : ''}
+          ${poChangeHtml}
           ${unmatchedHtml}
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
             <div>
@@ -8285,8 +8481,18 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     await autoBackupBefore(reapply ? 'REAPLICAR FACTURACION' : 'FACTURACION');
     busy('Guardando descuento de facturación en la base local…');
     await tick();
+    // Fechas de ingreso del archivo: registrar los embarques como ARRIBADO antes de grabar (la etapa se calcula al guardar)
+    let arrivalReg = null;
+    if (fileArrivals.size) {
+      arrivalReg = registerFileArrivals(S.brand, fileArrivals);
+      appliedP24Rows.forEach(item => {
+        const a = arrivalReg.usable.get(embKeyLoose(item.row['EMBARQUE']));
+        if (a && !item.isForwarder && !fdate(item.row['Fecha de ingreso embarque'])) item.row['Fecha de ingreso embarque'] = a.fecha;
+      });
+    }
     if (changed.size) await dbPut([...changed]);
     if (added.length) await dbAdd(added);
+    if (arrivalReg) { await updateRowsIngresoFromArrivals(S.brand, arrivalReg.usable); await saveMeta(); }
     await reload();
     busy();
 
@@ -8302,6 +8508,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
       const postChoice = await modal(
         'Facturación Aplicada con Éxito',
         `Se descontaron <b>${fn(matchedUnits)} unidades</b> de <b>E1</b> y pasaron a <b>facturado (E2–E6)</b>.<br>
+         ${poChanges.length ? `<span class="text-xs text-violet-800">• ${fn(poChangeUnits)} u. cambiaron al PO de la factura (${fn(poChangeGroups.size)} cambio(s) de PO).</span><br>` : ''}
          <span class="text-xs text-slate-600">• Puedes visualizar las ${fn(S.lastBillingPreview.headers.length)} columnas transformadas (incluyendo filtros de <b>FORWARDER</b>) o descargar el Excel maestro.</span>`,
         [['Cerrar', 'c'], ['Ver Vista Previa', 'view'], ['Descargar Excel Maestro', 'dl', 1]]
       );
