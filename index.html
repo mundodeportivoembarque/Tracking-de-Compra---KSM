@@ -125,6 +125,8 @@
 <input type="file" id="fDepcoInstr" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fTiendasDistFinal" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fInterco" accept=".xlsx,.xls,.csv" class="hidden">
+<input type="file" id="fSaldoIni" accept=".xlsx,.xls,.csv" class="hidden">
+<input type="file" id="fStockCierre" accept=".xlsx,.xls,.csv" class="hidden">
 <input type="file" id="fHistBilling" accept=".xlsx,.xls,.csv" class="hidden">
 <div id="modal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"></div>
 <div id="busy" class="hidden fixed inset-0 bg-white/70 z-40 flex items-center justify-center text-sm font-medium">
@@ -831,6 +833,7 @@ async function saveMeta() {
   t.objectStore('meta').put(S.intercoDocs || [], 'intercoDocs');
   t.objectStore('meta').put(S.purchaseLedger || {}, 'purchaseLedger');
   t.objectStore('meta').put(S.monthCloses || {}, 'monthCloses');
+  t.objectStore('meta').put(S.stockBaseLoads || [], 'stockBaseLoads');
   t.objectStore('meta').put(S.backupInfo || {}, 'backupInfo');
   t.objectStore('meta').put(S.calendarSync || null, 'calendarSync');
   await txDone(t);
@@ -2613,8 +2616,18 @@ async function promptOcType() {
              <span class="flex items-center gap-2"><i data-lucide="arrow-right-left" class="w-4 h-4 text-orange-700"></i> Cargar Intercompany (TRANS / DEPSI / Mayorista → canal final)</span>
              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-200 text-orange-900">TRANS · DEPSI</span>
            </div>
-           <div class="text-xs text-slate-600 mt-1">Archivo intercompany (filas H + P): mueve las unidades de la bodega temporal al canal del <b>CONCEPTO</b>, descontando primero lo <b>facturado hace más tiempo</b>, y guarda el movimiento en el historial del SKU.</div>
+           <div class="text-xs text-slate-600 mt-1">Mueve las unidades al canal del <b>CONCEPTO</b>: BODEGA TRANS / DEPSI sale de su bodega; <b>PR03</b> y EMBARQUE <b>TRASLADO MAYOR</b> salen de MAYORISTA. Toma primero el mismo embarque y lo <b>facturado hace más tiempo</b>, y guarda el movimiento con su fecha.</div>
          </button>
+         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
+           <button id="btnChooseSaldoIni" class="w-full text-left p-3 border-2 border-teal-200 bg-teal-50/40 rounded-lg hover:border-teal-600 hover:bg-teal-50 transition">
+             <div class="font-semibold text-teal-950 flex items-center gap-2"><i data-lucide="warehouse" class="w-4 h-4 text-teal-700"></i> Saldo inicial TRANS / DEPSI</div>
+             <div class="text-xs text-slate-600 mt-1">Base de stock a un cierre (MARCA, CONCEPTO ALMACÉN, GRUPO, MODELO, TALLA, CANTIDAD STOCK). Crea la temporada <b>${SALDO_INI_SEASON}</b> para que los intercompany descuenten de ese saldo.</div>
+           </button>
+           <button id="btnChooseStockCierre" class="w-full text-left p-3 border-2 border-teal-200 bg-white rounded-lg hover:border-teal-600 hover:bg-teal-50 transition">
+             <div class="font-semibold text-teal-950 flex items-center gap-2"><i data-lucide="scale" class="w-4 h-4 text-teal-700"></i> Control: stock de cierre TRANS / DEPSI</div>
+             <div class="text-xs text-slate-600 mt-1">Mismo formato, a otro cierre (ej. noviembre): compara el stock físico contra la Matriz a esa fecha y descarga las diferencias por código y talla.</div>
+           </button>
+         </div>
          ${!isReebok ? `
          <button id="btnChooseDepcoFinalOc" class="w-full text-left p-3 mt-2 border-2 border-emerald-300 bg-emerald-50/60 rounded-lg hover:border-emerald-700 hover:bg-emerald-50 transition">
            <div class="font-semibold text-emerald-950 flex items-center justify-between gap-2">
@@ -2636,6 +2649,8 @@ document.addEventListener('click', e => {
   if (e.target.closest('#btnChooseDepcoStep2')) { $('modal').classList.add('hidden'); $('fDepcoConsol').click(); }
   if (e.target.closest('#btnChooseTiendasDistFinal')) { $('modal').classList.add('hidden'); $('fTiendasDistFinal').click(); }
   if (e.target.closest('#btnChooseInterco')) { $('modal').classList.add('hidden'); $('fInterco').click(); }
+  if (e.target.closest('#btnChooseSaldoIni')) { $('modal').classList.add('hidden'); $('fSaldoIni').click(); }
+  if (e.target.closest('#btnChooseStockCierre')) { $('modal').classList.add('hidden'); $('fStockCierre').click(); }
   if (e.target.closest('#btnChooseDepcoFinalOc')) { promptDownloadFinalDepcoOc(); }
   if (e.target.closest('#btnChoosePtsAssign')) { $('modal').classList.add('hidden'); $('fPtsAssign').dataset.mode = ''; $('fPtsAssign').click(); }
   if (e.target.closest('#btnOpenLastBillingPreview')) { $('modal').classList.add('hidden'); viewBillingPreviewModal(S.lastBillingPreview); }
@@ -8710,6 +8725,7 @@ async function buildFullJsonBackupObject() {
     intercoDocs: S.intercoDocs || [],
     purchaseLedger: S.purchaseLedger || {},
     monthCloses: S.monthCloses || {},
+    stockBaseLoads: S.stockBaseLoads || [],
     seasonsData
   };
 }
@@ -9059,6 +9075,7 @@ async function importJsonBackup(file) {
       if (Array.isArray(data.intercoDocs)) S.intercoDocs = data.intercoDocs;
       if (data.purchaseLedger && typeof data.purchaseLedger === 'object') S.purchaseLedger = data.purchaseLedger;
       if (data.monthCloses && typeof data.monthCloses === 'object') S.monthCloses = data.monthCloses;
+      if (Array.isArray(data.stockBaseLoads)) S.stockBaseLoads = data.stockBaseLoads;
 
       for (const [key, entry] of Object.entries(data.seasonsData)) {
         const b = entry.brand || key.split('|')[0];
@@ -10391,7 +10408,8 @@ async function loadIntercompanyFile(file) {
       if (!poolByCod.has(c)) poolByCod.set(c, []);
       poolByCod.get(c).push(r);
     }
-    const ageKey = r => { const f = fdate(r['Fecha de factura']); return /^\d{4}-\d{2}-\d{2}$/.test(f) ? f : '9999-99-99'; };
+    // Antigüedad: fecha de factura; el saldo inicial (sin factura) usa su fecha de corte, así sale primero
+    const ageKey = r => { const f = fdate(r['Fecha de factura']) || fdate(r['Fecha de ingreso embarque']); return /^\d{4}-\d{2}-\d{2}$/.test(f) ? f : '9999-99-99'; };
     for (const list of poolByCod.values()) list.sort((a, b) => ageKey(a).localeCompare(ageKey(b)) || (parseSeasonCode(a.season || a['Temporada'])?.sortKey ?? 99999) - (parseSeasonCode(b.season || b['Temporada'])?.sortKey ?? 99999));
 
     // Simulación (sin modificar nada todavía)
@@ -10557,6 +10575,248 @@ function intercoEmbKey(emb) {
   if (!s || /^TRASLADO/.test(s)) return '';
   return embKeyLoose(s.replace(/\bPANAMA\b/g, 'PAN'));
 }
+/* ============ SALDO INICIAL TRANS / DEPSI (base de stock a un cierre) ============
+   Formato: MARCA · CONCEPTO ALMACÉN (TRANS / DEPSI) · GRUPO · MODELO (CÓDIGO) · TALLA · CANTIDAD STOCK.
+   El stock de temporadas anteriores queda en una temporada aparte "SALDO-INICIAL" (por marca), en E5-TR / E5-DP, con su
+   propio libro de compra = la base. Así los intercompany y traslados lo descuentan y el Cuadre controla ese saldo mes a mes.
+   Lo que la Matriz ya tiene en TRANS / DEPSI a esa fecha no se duplica. */
+const SALDO_INI_SEASON = 'SALDO-INICIAL';
+function stockBaseBrand(m) {
+  const u = String(m || '').trim().toUpperCase();
+  if (u.startsWith('REE') || u.startsWith('RBK')) return 'Reebok';
+  if (u.startsWith('ADI')) return 'Adidas';
+  return '';
+}
+async function parseStockBaseFile(file) {
+  const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
+  const raw = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '', raw: true });
+  const lines = new Map(); // marca|bodega|cod|talla
+  let skipped = 0;
+  for (const o of raw) {
+    const brand = stockBaseBrand(getRowVal(o, ['MARCA', 'Marca'])) || S.brand;
+    const bodega = normalizarCanal(getRowVal(o, ['CONCEPTO ALMACÉN', 'CONCEPTO ALMACEN', 'ALMACEN', 'ALMACÉN', 'BODEGA']));
+    const codigo = String(getRowVal(o, ['MODELO (CÓDIGO)', 'MODELO (CODIGO)', 'MODELO', 'CÓDIGO', 'CODIGO', 'Código']) ?? '').trim();
+    const talla = String(getRowVal(o, ['TALLA', 'Talla']) ?? '').trim();
+    const qty = parseNumLocaleSafe(getRowVal(o, ['CANTIDAD STOCK', 'CANTIDAD', 'STOCK', 'Cantidad']));
+    if (!codigo || !(qty > 0) || (bodega !== 'TRANS' && bodega !== 'DEPSI')) { skipped++; continue; }
+    const k = `${brand}|${bodega}|${norm(codigo)}|${normTalla(talla)}`;
+    const prev = lines.get(k);
+    if (prev) prev.qty += qty;
+    else lines.set(k, { brand, bodega, codigo, codNorm: norm(codigo), talla, talNorm: normTalla(talla), qty, grupo: String(getRowVal(o, ['GRUPO', 'Grupo']) ?? '').trim() });
+  }
+  return { lines: [...lines.values()], skipped };
+}
+function defaultCutDateFromName(name) {
+  const up = String(name || '').toUpperCase();
+  const mi = MESES_ES.findIndex(m => up.includes(m.toUpperCase()));
+  const y = (up.match(/20\d{2}/) || [])[0];
+  const now = new Date();
+  if (mi === -1) { const d = new Date(now.getFullYear(), now.getMonth(), 0); return isoToLocalDay(new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString()); }
+  let year = y ? Number(y) : now.getFullYear();
+  if (!y && mi > now.getMonth()) year--;
+  const last = new Date(Date.UTC(year, mi + 1, 0)).toISOString().slice(0, 10);
+  return last;
+}
+// Fecha en que la línea llegó a la bodega temporal (o al CD)
+function rowArrivalDay(r) {
+  const d = fdate(r['Fecha de ingreso embarque']);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
+  const ss = getShipmentStatus(brandOfRow(r), r['EMBARQUE']);
+  return ss && ss.estado === 'ARRIBADO' && /^\d{4}-\d{2}-\d{2}$/.test(String(ss.fechaArribo || '')) ? ss.fechaArribo : '';
+}
+// Bodega temporal (TRANS / DEPSI) en la que estaba la línea al final del día D; '' si no estaba en ninguna
+function rowBodegaAt(r, day) {
+  if (st(r) !== 'p' || !(Number(r['Cantidad']) > 0)) return '';
+  const sub = getRowSubEtapa(r, brandOfRow(r));
+  if (sub === 'FORWARDER' || sub === 'TRANSITO') return '';
+  const arr = rowArrivalDay(r);
+  if (arr && arr > day) return '';
+  const moves = (Array.isArray(r.movimientos) ? r.movimientos : []).filter(m => m && m.fecha);
+  const firstAfter = moves.find(m => fdate(m.fecha) > day);
+  const c = firstAfter ? normalizarCanal(firstAfter.de) : normalizarCanal(r['Canal Final']);
+  return (c === 'TRANS' || c === 'DEPSI') ? c : '';
+}
+function stockBalanceAt(rowsByBrand, day) {
+  const m = new Map(); // marca|bodega|cod|talla -> u.
+  for (const [brand, rows] of rowsByBrand) {
+    for (const r of rows) {
+      const b = rowBodegaAt(r, day);
+      if (!b) continue;
+      const k = `${brand}|${b}|${norm(r['Código'])}|${normTalla(r['Talla'] || r['Talla marca'])}`;
+      m.set(k, (m.get(k) || 0) + Number(r['Cantidad']));
+    }
+  }
+  return m;
+}
+
+async function loadStockOpeningFile(file) {
+  try {
+    busy('Leyendo base de stock TRANS / DEPSI…');
+    await tick();
+    const { lines, skipped } = await parseStockBaseFile(file);
+    if (!lines.length) throw new Error('No se encontraron líneas con CONCEPTO ALMACÉN TRANS o DEPSI y CANTIDAD STOCK.');
+    const cutDef = defaultCutDateFromName(file.name);
+    const brands = [...new Set(lines.map(l => l.brand))];
+    const rowsByBrand = new Map();
+    for (const b of brands) rowsByBrand.set(b, (await getAllBrandRows(b)).filter(r => r.season !== SALDO_INI_SEASON));
+    const existingIni = new Map();
+    for (const b of brands) existingIni.set(b, (S.seasons[b] || []).includes(SALDO_INI_SEASON) ? await dbSeason(`${b}|${SALDO_INI_SEASON}`) : []);
+    busy();
+
+    const simulate = cut => {
+      const inMatrix = stockBalanceAt(rowsByBrand, cut);
+      const out = { create: [], yaMatriz: 0, total: 0, sinCompra: 0, conCompra: 0, byBrand: {} };
+      for (const l of lines) {
+        const k = `${l.brand}|${l.bodega}|${l.codNorm}|${l.talNorm}`;
+        const have = Math.min(l.qty, inMatrix.get(k) || 0);
+        if (have > 0) inMatrix.set(k, inMatrix.get(k) - have);
+        const falta = l.qty - have;
+        out.total += l.qty; out.yaMatriz += have;
+        const bb = out.byBrand[`${l.brand} · ${l.bodega}`] = out.byBrand[`${l.brand} · ${l.bodega}`] || { base: 0, crea: 0 };
+        bb.base += l.qty; bb.crea += falta;
+        if (falta > 0) {
+          const known = (rowsByBrand.get(l.brand) || []).find(r => norm(r['Código']) === l.codNorm);
+          out.create.push({ ...l, qty: falta, known });
+          if (known) out.conCompra += falta; else out.sinCompra += falta;
+        }
+      }
+      return out;
+    };
+    let sim = simulate(cutDef);
+    const hasMoves = [...existingIni.values()].some(rs => rs.some(r => Array.isArray(r.movimientos) && r.movimientos.length));
+    const prevUnits = [...existingIni.values()].reduce((a, rs) => a + rs.reduce((x, r) => x + (Number(r['Cantidad']) || 0), 0), 0);
+    const m = $('modal');
+    const draw = () => `<div class="bg-white rounded-lg shadow-xl w-full max-w-2xl max-h-[92vh] overflow-y-auto p-6">
+        <h3 class="text-lg font-semibold text-slate-900">Saldo inicial TRANS / DEPSI · base de stock</h3>
+        <p class="text-xs text-slate-500 mt-1">Archivo <b>${esc(file.name)}</b> · ${fn(lines.length)} línea(s) código + talla${skipped ? ` · ${fn(skipped)} fila(s) ignoradas (sin TRANS/DEPSI o sin cantidad)` : ''}. Se crea la temporada <b>${SALDO_INI_SEASON}</b> por marca, en E5-TR / E5-DP, con su libro de compra = esta base.</p>
+        <div class="mt-3 flex flex-wrap items-center gap-2 text-xs"><label class="font-semibold" for="siCut">Fecha de corte de la base</label><input type="date" id="siCut" class="border rounded px-2 py-1 text-xs bg-white" value="${esc(sim.cut || cutDef)}"><span class="text-slate-500">Lo que la Matriz ya tenía en TRANS/DEPSI a esa fecha no se duplica.</span></div>
+        <div class="grid grid-cols-3 gap-2 mt-3 text-xs">
+          <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Stock en la base</div><div class="text-lg font-bold">${fn(sim.total)}</div></div>
+          <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Ya está en la Matriz</div><div class="text-lg font-bold">${fn(sim.yaMatriz)}</div></div>
+          <div class="p-2.5 rounded-lg border bg-emerald-50 border-emerald-200"><div class="text-[10px] uppercase font-bold text-emerald-800">Se crea como saldo inicial</div><div class="text-lg font-bold">${fn(sim.total - sim.yaMatriz)}</div></div>
+        </div>
+        <table class="w-full text-xs mt-3"><thead><tr class="text-left"><th class="px-2 py-1">Marca · bodega</th><th class="px-2 py-1 text-right">Base</th><th class="px-2 py-1 text-right">Se crea</th></tr></thead>
+          <tbody>${Object.entries(sim.byBrand).map(([k, v]) => `<tr class="border-t"><td class="px-2 py-1 font-semibold">${esc(k)}</td><td class="px-2 py-1 num">${fn(v.base)}</td><td class="px-2 py-1 num font-bold">${fn(v.crea)}</td></tr>`).join('')}</tbody></table>
+        <div class="mt-2 p-2.5 rounded-lg bg-slate-50 border text-xs">Del saldo que se crea: <b>${fn(sim.conCompra)}</b> u. son códigos que existen en alguna compra cargada y <b>${fn(sim.sinCompra)}</b> u. son <b>stock sin compra</b> (códigos que no están en ninguna temporada cargada). Ambos quedan marcados en la columna OBS.</div>
+        ${prevUnits ? `<div class="mt-2 p-2.5 rounded-lg ${hasMoves ? 'bg-rose-50 border-rose-300 text-rose-900' : 'bg-amber-50 border-amber-300 text-amber-950'} border text-xs">⚠️ Ya existe un saldo inicial cargado (${fn(prevUnits)} u.). Se <b>reemplaza</b>.${hasMoves ? ' <b>Tiene movimientos de intercompany aplicados</b>: al reemplazarlo se pierden y habría que volver a cargar esos intercompany.' : ''}</div>` : ''}
+        <div class="flex justify-end gap-2 mt-5"><button type="button" data-si="c" class="btn">Cancelar</button><button type="button" data-si="ok" class="btn btn-p" ${sim.create.length ? '' : 'disabled'}>Cargar saldo inicial</button></div>
+      </div>`;
+    const decision = await new Promise(resolve => {
+      const mount = () => {
+        m.innerHTML = draw();
+        m.classList.remove('hidden'); m.onclick = null;
+        $('siCut').onchange = () => { const v = $('siCut').value; if (/^\d{4}-\d{2}-\d{2}$/.test(v)) { sim = simulate(v); sim.cut = v; mount(); } };
+        m.querySelectorAll('[data-si]').forEach(b => { b.onclick = () => resolve(b.dataset.si); });
+      };
+      sim.cut = cutDef;
+      mount();
+    });
+    m.classList.add('hidden');
+    if (decision !== 'ok') return;
+    const cut = sim.cut || cutDef;
+
+    await autoBackupBefore('SALDO INICIAL TRANS DEPSI');
+    busy('Creando saldo inicial TRANS / DEPSI…');
+    await tick();
+    for (const b of brands) {
+      const key = `${b}|${SALDO_INI_SEASON}`;
+      if ((S.seasons[b] || []).includes(SALDO_INI_SEASON)) await dbDelSeason(key);
+      const mine = sim.create.filter(l => l.brand === b);
+      if (!mine.length) continue;
+      if (!S.seasons[b]) S.seasons[b] = [];
+      if (!S.seasons[b].includes(SALDO_INI_SEASON)) S.seasons[b].push(SALDO_INI_SEASON);
+      const rows = mine.map(l => {
+        const k = l.known;
+        const fob = k ? Number(k['FOB']) || 0 : 0;
+        const row = {
+          sb: key, brand: b, season: SALDO_INI_SEASON, 'Temporada': SALDO_INI_SEASON,
+          'Código': l.codigo, 'Descripción': k ? (k['Descripción'] || '') : '', 'Color': k ? (k['Color'] || '') : '',
+          'Talla': l.talla, 'Talla marca': l.talla, 'Cantidad': l.qty, 'FOB': fob, 'PVP': k ? (Number(k['PVP']) || 0) : 0,
+          'Grupo': l.grupo || (k ? k['Grupo'] : ''), 'Actividad': k ? (k['Actividad'] || '') : '', 'Línea': k ? (k['Línea'] || '') : '', 'Género': k ? (k['Género'] || '') : '',
+          'Canal Inicial': '', 'Referencia compra': '', 'Detalle compra': 'SALDO INICIAL', 'Régimen': 'CONSUMO',
+          'Etapa': l.bodega === 'DEPSI' ? E5DP : E5TR, 'EMBARQUE': 'SALDO INICIAL', 'Canal Final': l.bodega,
+          'Factura': '', 'Fecha de factura': '', 'Fecha de ingreso embarque': cut,
+          'OBS': `SALDO INICIAL ${l.bodega} al ${cut}${k ? '' : ' · STOCK SIN COMPRA'}`
+        };
+        row['Valor Neto'] = calcValorNeto(row);
+        return row;
+      });
+      await dbAdd(rows);
+      if (!S.purchaseLedger) S.purchaseLedger = {};
+      S.purchaseLedger[key] = { openedAt: new Date().toISOString(), origin: 'SALDO INICIAL', cutDate: cut, events: [ledgerEventFromRows(`SALDO INICIAL al ${cut}`, file, rows)] };
+    }
+    if (!S.stockBaseLoads) S.stockBaseLoads = [];
+    S.stockBaseLoads.unshift({ id: 'SB_' + Date.now(), tipo: 'SALDO INICIAL', fileName: file.name, cut, units: sim.total, created: sim.total - sim.yaMatriz, at: new Date().toISOString() });
+    await saveMeta();
+    await reload();
+    busy();
+    modal('Saldo inicial cargado', `Se crearon <b>${fn(sim.total - sim.yaMatriz)} u.</b> en la temporada <b>${SALDO_INI_SEASON}</b> (corte ${esc(cut)}): ${Object.entries(sim.byBrand).map(([k, v]) => `${esc(k)} ${fn(v.crea)} u.`).join(' · ')}.<br><span class="text-xs text-slate-600">Los intercompany y traslados ya pueden descontar de este saldo. Su cuadre está en <b>Cuadre de saldos</b> eligiendo la temporada ${SALDO_INI_SEASON}. Para controlar un cierre posterior usa <b>Control: stock de cierre TRANS / DEPSI</b>.</span>`);
+  } catch (e) {
+    busy();
+    modal('Error al cargar el saldo inicial', esc(e.message || e));
+  }
+}
+
+// Control: compara una base de stock a un cierre contra lo que la Matriz dice que había en TRANS / DEPSI ese día
+async function compareStockClosingFile(file) {
+  try {
+    busy('Leyendo stock de cierre TRANS / DEPSI…');
+    await tick();
+    const { lines } = await parseStockBaseFile(file);
+    if (!lines.length) throw new Error('No se encontraron líneas con CONCEPTO ALMACÉN TRANS o DEPSI y CANTIDAD STOCK.');
+    busy();
+    const cutDef = defaultCutDateFromName(file.name);
+    const ch = await modal('Control de stock de cierre TRANS / DEPSI',
+      `<p class="text-xs text-slate-600">Archivo <b>${esc(file.name)}</b>. Compara el stock físico del archivo contra lo que la Matriz tenía en TRANS / DEPSI a la fecha de corte (todas las temporadas, incluido el saldo inicial, deshaciendo los intercompany posteriores a esa fecha).</p>
+       <label class="block text-xs font-semibold mt-3 mb-1">Fecha de corte</label><input type="date" id="scCut" class="border rounded px-2 py-1 text-sm bg-white" value="${esc(cutDef)}">`,
+      [['Cancelar', 'c'], ['Comparar', 'ok', 1]]);
+    if (ch !== 'ok') return;
+    const cut = ($('scCut') && $('scCut').value) || cutDef;
+    busy('Comparando contra la Matriz…');
+    await tick();
+    const brands = [...new Set([...lines.map(l => l.brand), ...Object.keys(S.seasons || {})])];
+    const rowsByBrand = new Map();
+    for (const b of brands) rowsByBrand.set(b, await getAllBrandRows(b));
+    const bal = stockBalanceAt(rowsByBrand, cut);
+    const fileMap = new Map(lines.map(l => [`${l.brand}|${l.bodega}|${l.codNorm}|${l.talNorm}`, l]));
+    const descOf = new Map();
+    for (const rows of rowsByBrand.values()) for (const r of rows) { const c = norm(r['Código']); if (!descOf.has(c)) descOf.set(c, { codigo: String(r['Código']).trim(), desc: r['Descripción'] || '', talla: '' }); }
+    const keys = new Set([...fileMap.keys(), ...bal.keys()]);
+    const out = [];
+    const tot = {};
+    for (const k of keys) {
+      const [brand, bodega, cod, tal] = k.split('|');
+      const f = fileMap.get(k);
+      const fq = f ? f.qty : 0, mq = bal.get(k) || 0;
+      const d = Math.round((mq - fq) * 100) / 100;
+      const t = tot[`${brand} · ${bodega}`] = tot[`${brand} · ${bodega}`] || { file: 0, mx: 0, okL: 0, difL: 0 };
+      t.file += fq; t.mx += mq; if (d) t.difL++; else t.okL++;
+      out.push({ brand, bodega, codigo: f ? f.codigo : (descOf.get(cod) || {}).codigo || cod, desc: (descOf.get(cod) || {}).desc || '', talla: f ? f.talla : tal, fq, mq, d, estado: !d ? 'OK' : (d > 0 ? 'SOBRA EN MATRIZ' : 'FALTA EN MATRIZ') });
+    }
+    out.sort((a, b) => Math.abs(b.d) - Math.abs(a.d));
+    const difs = out.filter(o => o.d);
+    if (!S.stockBaseLoads) S.stockBaseLoads = [];
+    S.stockBaseLoads.unshift({ id: 'SB_' + Date.now(), tipo: 'CONTROL CIERRE', fileName: file.name, cut, units: lines.reduce((a, l) => a + l.qty, 0), diffLines: difs.length, at: new Date().toISOString() });
+    await saveMeta();
+    busy();
+    const r = await modal(`Control de stock al ${esc(cut)} · TRANS / DEPSI`,
+      `<table class="w-full text-xs"><thead><tr class="text-left"><th class="px-2 py-1">Marca · bodega</th><th class="px-2 py-1 text-right">Stock archivo</th><th class="px-2 py-1 text-right">Matriz</th><th class="px-2 py-1 text-right">Diferencia</th><th class="px-2 py-1 text-right">Líneas OK</th><th class="px-2 py-1 text-right">Con diferencia</th></tr></thead>
+        <tbody>${Object.entries(tot).map(([k, v]) => `<tr class="border-t"><td class="px-2 py-1 font-semibold">${esc(k)}</td><td class="px-2 py-1 num">${fn(v.file)}</td><td class="px-2 py-1 num">${fn(v.mx)}</td><td class="px-2 py-1 num font-bold ${v.mx - v.file ? 'text-rose-700' : 'text-emerald-700'}">${v.mx - v.file > 0 ? '+' : ''}${fn(v.mx - v.file)}</td><td class="px-2 py-1 num">${fn(v.okL)}</td><td class="px-2 py-1 num ${v.difL ? 'text-rose-700 font-bold' : ''}">${fn(v.difL)}</td></tr>`).join('')}</tbody></table>
+       ${difs.length ? `<div class="mt-2 text-[11px] text-slate-600"><b>SOBRA EN MATRIZ</b>: la Matriz dice que hay más de lo que hay físicamente (falta cargar un intercompany, traslado o consolidado). <b>FALTA EN MATRIZ</b>: hay stock físico que la Matriz no tiene (falta un ingreso o el saldo inicial).</div>
+       <div class="mt-2 max-h-48 overflow-auto font-mono text-[11px] border rounded p-2">${difs.slice(0, 60).map(o => `${esc(o.brand)} · ${esc(o.bodega)} · ${esc(o.codigo)} T${esc(o.talla)} · archivo ${fn(o.fq)} · Matriz ${fn(o.mq)} → <b class="${o.d > 0 ? 'text-amber-700' : 'text-rose-700'}">${o.d > 0 ? '+' : ''}${fn(o.d)}</b>`).join('<br>')}${difs.length > 60 ? `<br>… y ${fn(difs.length - 60)} más (en el Excel)` : ''}</div>` : '<div class="mt-2 p-2 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">✓ La Matriz cuadra con el stock de cierre en todas las líneas.</div>'}`,
+      [['Cerrar', 'c'], ['Descargar Excel', 'xlsx', 1]]);
+    if (r === 'xlsx') {
+      const aoa = [['Marca', 'Bodega', 'Código', 'Descripción', 'Talla', 'Stock archivo', 'Matriz al corte', 'Diferencia (Matriz - archivo)', 'Estado'], ...out.map(o => [o.brand, o.bodega, o.codigo, o.desc, o.talla, o.fq, o.mq, o.d, o.estado])];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'CONTROL STOCK');
+      writeModernExcelFile(wb, `CONTROL_STOCK_TRANS_DEPSI_${cut}.xlsx`);
+    }
+  } catch (e) {
+    busy();
+    modal('Error en el control de stock', esc(e.message || e));
+  }
+}
+
 // CONCEPTO -> canal final. Si el concepto es una tienda/centro, el canal es TIENDAS y la tienda va en Referencia compra.
 function intercoTargetChannel(conceptoRaw) {
   const c = normalizarCanal(conceptoRaw);
@@ -16075,6 +16335,8 @@ $('fDepcoConsol').onchange = e => { const f = e.target.files[0]; e.target.value 
 $('fDepcoInstr').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) processDepcoInstruction(f); };
 $('fTiendasDistFinal').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) loadTiendasFinalDistribution(f); };
 $('fInterco').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) loadIntercompanyFile(f); };
+$('fSaldoIni').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) loadStockOpeningFile(f); };
+$('fStockCierre').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) compareStockClosingFile(f); };
 $('fJsonImport').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importJsonBackup(f); };
 $('fHistBilling').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) await loadHistoricalBillingExcel(f); };
 $('fBrandLogo').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) handleLogoUpload(f); };
@@ -16131,6 +16393,8 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     if (savedLedger && typeof savedLedger === 'object') S.purchaseLedger = savedLedger;
     const savedCloses = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('monthCloses'));
     if (savedCloses && typeof savedCloses === 'object') S.monthCloses = savedCloses;
+    const savedStockBase = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('stockBaseLoads'));
+    if (Array.isArray(savedStockBase)) S.stockBaseLoads = savedStockBase;
     const savedBackupInfo = await rq((await dbTx('meta', 'readonly')).objectStore('meta').get('backupInfo'));
     if (savedBackupInfo && typeof savedBackupInfo === 'object') S.backupInfo = savedBackupInfo;
     await loadBackupDirHandle();
