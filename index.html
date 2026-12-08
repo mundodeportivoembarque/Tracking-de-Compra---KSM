@@ -12282,16 +12282,13 @@ async function vDash() {
     addCross(cIniMap, getDashRowCanal(r, 'initial'), effSub, q, vn);
   }
 
-  // Dos fill rates: a canal final real, y nacionalizado incluyendo bodegas temporales (TRANS + DEPSI)
+  // Fill rate a canal final real (la tarjeta del lado muestra lo que está en E4 depósito comercial)
   const nacUnits = subStats.nac.units, fobNac = subStats.nac.fob;
-  const nacBodU = sumSubs(['nac', 'trans', 'depsi'], 'units'), nacBodF = sumSubs(['nac', 'trans', 'depsi'], 'fob');
   const o = subStats['10a'].units, fobO = subStats['10a'].fob;
   const d = subStats.drop.units, fobD = subStats.drop.fob;
   const factSinU = sumSubs(DASH_BILLED_NO_FINAL, 'units'), factSinF = sumSubs(DASH_BILLED_NO_FINAL, 'fob');
   const fr = t ? (nacUnits / t * 100).toFixed(1) : '0.0';
   const frMoney = fobT ? (fobNac / fobT * 100).toFixed(1) : '0.0';
-  const frBod = t ? (nacBodU / t * 100).toFixed(1) : '0.0';
-  const frBodMoney = fobT ? (nacBodF / fobT * 100).toFixed(1) : '0.0';
   const hasActiveFilters = Boolean(df.grupo || df.canalGroup || df.canal || df.etapa || df.detalle || df.month || df.year);
 
   const DASH_STAGE_DEFS = [
@@ -12600,7 +12597,7 @@ async function vDash() {
       ${kpi('Unidades compradas', fn(t), selMonthNum > 0 ? monthLabelStr : 'Total temporada', '', fobT)}
       ${kpi('E6 Entregado al canal', fn(nacUnits), 'Arribado al CD y en su canal final real', 'border-l-4 border-l-green-600', fobNac)}
       ${kpi('Fill rate a canal final', fr + '%', 'FOB: ' + frMoney + '% · solo canal final real', 'emerald')}
-      ${kpi('Fill rate ingresado al CD', frBod + '%', 'FOB: ' + frBodMoney + '% · incluye TRANS + DEPSI', 'border-l-4 border-l-teal-600')}
+      ${kpi('E4 En depósito comercial', fn(subStats.depco.units), (t ? (subStats.depco.units / t * 100).toFixed(1) : '0.0') + '% de la compra · pendiente de Instrucción DEPCO', 'border-l-4 border-l-indigo-600', subStats.depco.fob)}
       ${kpi('Pendiente por facturar (E1)', fn(o), 'Compromiso de pago', 'border-l-4 border-l-amber-500', fobO)}
       ${kpi('DROP', fn(d), 'No entregado por la marca', 'border-l-4 border-l-red-600', fobD)}
     </div>
