@@ -16,7 +16,8 @@
 </script>
 <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 <script src="https://cdn.jsdelivr.net/npm/lucide@0.263.1/dist/umd/lucide.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+<script>if (typeof XLSX === 'undefined') document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"><\/script>');</script>
 <style>
   :root{
     --bg-canvas:#f4f5f7;
@@ -644,8 +645,12 @@ function writeModernExcelFile(wb, fileName) {
       colWidths.push({ wch: Math.min(Math.max(maxLen + 3, 11), 46) });
     }
     ws['!cols'] = colWidths;
+    // Filtro en la fila de títulos (como un Excel hecho a mano)
+    if (!ws['!autofilter'] && range.e.r > 0) ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: range.s.r, c: range.s.c }, e: { r: range.e.r, c: range.e.c } }) };
   }
-  XLSX.writeFile(wb, finalName, { bookType: 'xlsx', bookSST: false, compression: true });
+  // bookSST: true = textos en la tabla compartida estándar de Excel. Con false, SheetJS los guardaba como
+  // "resultado de fórmula" (t="str") y Excel se colgaba al insertar columnas en archivos grandes.
+  XLSX.writeFile(wb, finalName, { bookType: 'xlsx', bookSST: true, compression: true });
 }
 
 function calcValorNeto(r) {
@@ -4222,33 +4227,95 @@ async function assignPtsToForwarder(ptsFile) {
     if (!ptsMap.size) {
       throw new Error('No se encontraron números de PT válidos en el archivo de COMEX.');
     }
+    const allBrandRows = await getAllBrandRows(S.brand);
+    // Si el embarque ya existe en la Matriz con otra escritura (PANAMA 73 vs PANAMA 073), se usa la que ya existe
+    const existingEmbNames = new Map(); // clave suelta -> Map(nombre -> u.)
+    for (const r of allBrandRows) {
+      const e = String(r['EMBARQUE'] || '').trim();
+      if (!e || e.toUpperCase() === 'FORWARDER') continue;
+      const k = embKeyLoose(e);
+      if (!existingEmbNames.has(k)) existingEmbNames.set(k, new Map());
+      const mm = existingEmbNames.get(k); mm.set(e, (mm.get(e) || 0) + Number(r['Cantidad'] || 0));
+    }
+    const canonEmb = name => { const mm = existingEmbNames.get(embKeyLoose(name)); return mm ? [...mm.entries()].sort((a, b) => b[1] - a[1])[0][0] : name; };
+    for (const [pt, e] of ptsMap) if (e && e.toUpperCase() !== 'FORWARDER') ptsMap.set(pt, canonEmb(e));
     const detectedEmbs = [...new Set(ptsMap.values())];
     const defaultEmbName = detectedEmbs[0] || '';
 
-    const allBrandRows = await getAllBrandRows(S.brand);
-    const matchingRows = allBrandRows.filter(r => {
-      if (st(r) !== 'p') return false;
+    // Clasificar TODAS las líneas facturadas (E2–E6 y DEPCO) con esos PTs según su embarque actual
+    const fwRows = [], otherEmbRows = [], sameEmbRows = [];
+    const ptsInMatriz = new Set();
+    const otherByEmb = new Map(); // embarque actual -> { u, pts:Set, arrived }
+    for (const r of allBrandRows) {
+      const fam = st(r);
+      if (fam !== 'p' && fam !== 'dep') continue;
       const ptVal = normalizePtId(r['Delivery']);
-      if (!ptVal || !ptsMap.has(ptVal)) return false;
-      const curEmb = String(r['EMBARQUE'] || '').trim().toUpperCase();
-      return !curEmb || curEmb === 'FORWARDER';
-    });
+      if (!ptVal || !ptsMap.has(ptVal)) continue;
+      ptsInMatriz.add(ptVal);
+      const curEmb = String(r['EMBARQUE'] || '').trim();
+      if (!curEmb || curEmb.toUpperCase() === 'FORWARDER') { fwRows.push(r); continue; }
+      if (embKeyLoose(curEmb) === embKeyLoose(ptsMap.get(ptVal))) { sameEmbRows.push(r); continue; }
+      otherEmbRows.push(r);
+      const g = otherByEmb.get(curEmb) || { u: 0, pts: new Set() };
+      g.u += Number(r['Cantidad'] || 0); g.pts.add(ptVal); otherByEmb.set(curEmb, g);
+    }
+    // PTs que no están en la Matriz: ¿están en alguna facturación cargada (sin saldo en E1) o en ninguna?
+    const ptsInHist = new Set();
+    const histNoMatriz = { u: 0, sinCompra: 0, sinSaldo: 0, cods: new Set() }; // líneas del detalle de esos PTs que no están en la Matriz
+    const e1ByCod = new Map();
+    for (const r of allBrandRows) if (st(r) === 'o') { const c = norm(r['Código']); e1ByCod.set(c, (e1ByCod.get(c) || 0) + Number(r['Cantidad'] || 0)); }
+    for (const b of getBrandBillingHistory(S.brand)) for (const hr of (b.rows || [])) {
+      const p = normalizePtId(hr.ptKey);
+      if (!p || !ptsMap.has(p)) continue;
+      ptsInHist.add(p);
+      if (ptsInMatriz.has(p)) continue;
+      const q = Number((hr.cells || [])[String(S.brand).toUpperCase().includes('REEBOK') ? 11 : 10]) || 0;
+      const c = norm((hr.cells || [])[b.codIdx]);
+      histNoMatriz.u += q; histNoMatriz.cods.add(c);
+      if (e1ByCod.has(c)) histNoMatriz.sinSaldo += q; else histNoMatriz.sinCompra += q;
+    }
+    const ptsMissing = [...ptsMap.keys()].filter(p => !ptsInMatriz.has(p));
+    const ptsMissingInHist = ptsMissing.filter(p => ptsInHist.has(p));
+    const ptsMissingNowhere = ptsMissing.filter(p => !ptsInHist.has(p));
+    const sumU = rows => rows.reduce((a, r) => a + Number(r['Cantidad'] || 0), 0);
+
+    const diagHtml = `
+      ${sameEmbRows.length ? `<div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-950">✓ <b>${fn(sumU(sameEmbRows))} u.</b> de ${fn(new Set(sameEmbRows.map(r => normalizePtId(r['Delivery']))).size)} PT(s) ya están en el embarque <b>${esc([...new Set(sameEmbRows.map(r => String(r['EMBARQUE']).trim()))].join(', '))}</b>${sameEmbRows.some(r => fdate(r['Fecha de ingreso embarque'])) ? ` (ingreso ${esc([...new Set(sameEmbRows.map(r => fdate(r['Fecha de ingreso embarque'])).filter(Boolean))].slice(0, 3).join(', '))})` : ''}. Lo tomó de la columna EMBARQUE de un detalle de facturación. No hace falta hacer nada con ellas.</div>` : ''}
+      ${otherEmbRows.length ? `<div class="p-2.5 rounded-lg bg-amber-50 border-2 border-amber-300 text-xs text-amber-950 space-y-1">
+        <div><b>⚠️ ${fn(sumU(otherEmbRows))} u.</b> de estos PTs ya están en <b>otro embarque</b> (lo tomó de la columna EMBARQUE del detalle de facturación):</div>
+        ${[...otherByEmb.entries()].map(([e, g]) => `<div>• <b>${esc(e)}</b>: ${fn(g.u)} u. · ${fn(g.pts.size)} PT(s) (${esc([...g.pts].slice(0, 5).join(', '))}${g.pts.size > 5 ? '…' : ''})</div>`).join('')}
+        <label class="flex items-center gap-2 font-semibold pt-1"><input type="checkbox" id="chkPtsMoveOther" class="accent-amber-700"> Cambiarlas al embarque de este archivo de PTs</label>
+      </div>` : ''}
+      ${ptsMissingInHist.length ? `<div class="p-3 rounded-lg bg-rose-50 border-2 border-rose-300 text-xs text-rose-950 space-y-1.5">
+        <div><b>⛔ ${fn(ptsMissingInHist.length)} PT(s) · ${fn(histNoMatriz.u)} u.</b> están en el detalle de facturación, pero <b>no están en la Matriz</b>: cuando se subió la facturación <b>no encontraron saldo en la compra (E1)</b> y quedaron sin aplicar. En el detalle se veían como FORWARDER, pero nunca se descontaron.</div>
+        <div>• Código sin compra cargada en E1: <b>${fn(histNoMatriz.sinCompra)} u.</b> · Código con compra pero saldo E1 insuficiente (otro PO/talla o ya consumido): <b>${fn(histNoMatriz.sinSaldo)} u.</b> · ${fn(histNoMatriz.cods.size)} código(s).</div>
+        <div class="font-mono text-[11px]">${esc(ptsMissingInHist.slice(0, 10).join(', '))}${ptsMissingInHist.length > 10 ? '…' : ''}</div>
+        <div><b>Para que entren a la Matriz:</b> carga la compra que falta (Compras → compra extra) y luego en Seguimiento → Facturación usa <b>Reaplicar facturación</b>; tomarán el embarque que asignes aquí.</div>
+      </div>` : ''}
+      ${ptsMissingNowhere.length ? `<div class="p-2.5 rounded-lg bg-slate-50 border text-xs text-slate-700"><b>${fn(ptsMissingNowhere.length)} PT(s)</b> no aparecen en ninguna facturación cargada de ${esc(S.brand)}: ${esc(ptsMissingNowhere.slice(0, 8).join(', '))}${ptsMissingNowhere.length > 8 ? '…' : ''}. Revisa que sea la marca correcta o que ya subiste la factura de esos PTs.</div>` : ''}`;
 
     busy();
-    if (!matchingRows.length) {
-      return modal(
-        'Sin líneas FORWARDER coincidentes',
-        `Se leyeron <b>${fn(ptsMap.size)} PTs</b> (Embarque: <b>${esc(detectedEmbs.join(', '))}</b>), pero no se encontraron registros en estado <b>FORWARDER</b> en ${S.brand} con esos números de PT / Sales Order.`
+    if (!fwRows.length && !otherEmbRows.length) {
+      const res = await modal(
+        sameEmbRows.length && !ptsMissing.length ? '✓ PTs ya asignados a su embarque' : (ptsMissingInHist.length ? '⛔ PTs facturados sin saldo en la compra (E1)' : 'Sin líneas FORWARDER coincidentes'),
+        `<div class="space-y-2 text-sm"><p>Se leyeron <b>${fn(ptsMap.size)} PTs</b> (Embarque: <b>${esc(detectedEmbs.join(', '))}</b>), pero ninguna línea de esos PTs está en <b>FORWARDER</b> en la Matriz. Esto es lo que pasa:</p>${diagHtml || '<p class="text-xs text-slate-500">No se encontró ninguna línea con esos PTs.</p>'}</div>`,
+        ptsMissingInHist.length ? [['Cerrar', 'c'], [`Asignar ${detectedEmbs[0] || 'embarque'} en el detalle de facturación`, 'hist', 1]] : undefined
       );
+      if (res === 'hist') {
+        const onlyMissing = new Map(ptsMissingInHist.map(p => [p, ptsMap.get(p)]));
+        await syncBillingHistoryPts(S.brand, onlyMissing, '');
+        try { render(); } catch (e) {}
+        modal('Embarque asignado en el detalle', `Los <b>${fn(onlyMissing.size)} PT(s)</b> quedaron con embarque <b>${esc(detectedEmbs.join(', '))}</b> en el detalle de facturación. Siguen <b>sin saldo en E1</b>: cuando cargues la compra que falta y uses <b>Reaplicar facturación</b>, entrarán a la Matriz con este embarque.`);
+      }
+      return;
     }
 
-    const totalUnits = matchingRows.reduce((a, r) => a + Number(r['Cantidad'] || 0), 0);
-    const matchedPtsCount = new Set(matchingRows.map(r => normalizePtId(r['Delivery']))).size;
-
+    const fwUnits = sumU(fwRows);
     const ch = await modal(
-      `Asignar Embarque a FORWARDER · ${S.brand}`,
+      `Asignar Embarque por PTs · ${S.brand}`,
       `<div class="space-y-3 text-slate-700">
-         <p>Se encontraron <b>${fn(matchingRows.length)} líneas</b> (<b>${fn(totalUnits)} unidades</b>) en <b>FORWARDER</b> correspondientes a <b>${fn(matchedPtsCount)} PTs</b> del archivo de COMEX.</p>
+         ${fwRows.length ? `<p>Se encontraron <b>${fn(fwRows.length)} líneas</b> (<b>${fn(fwUnits)} unidades</b>) en <b>FORWARDER</b> correspondientes a <b>${fn(new Set(fwRows.map(r => normalizePtId(r['Delivery']))).size)} PTs</b> del archivo de COMEX.</p>` : `<p>Ninguna línea de estos PTs está en <b>FORWARDER</b>.</p>`}
+         ${diagHtml}
          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
            <div>
              <label class="block text-xs font-semibold text-slate-700 mb-1">Nombre del Embarque</label>
@@ -4262,7 +4329,12 @@ async function assignPtsToForwarder(ptsFile) {
        </div>`,
       [['Cancelar', 'c'], ['Asignar Embarque', 'ok', 1]]
     );
+    const moveOther = Boolean($('chkPtsMoveOther') && $('chkPtsMoveOther').checked);
     if (ch !== 'ok') return;
+    const matchingRows = moveOther ? [...fwRows, ...otherEmbRows] : fwRows;
+    if (!matchingRows.length) return modal('Nada que asignar', 'No hay líneas en FORWARDER. Para cambiar las que ya tienen otro embarque, marca la casilla <b>"Cambiarlas al embarque de este archivo de PTs"</b>.');
+    const totalUnits = sumU(matchingRows);
+    if (moveOther) await autoBackupBefore('CAMBIO DE EMBARQUE POR PTs');
 
     const finalEmbOverride = $('inpPtsOnlyEmb') ? $('inpPtsOnlyEmb').value.trim() : '';
     const finalFecha = $('inpPtsOnlyFecha') ? $('inpPtsOnlyFecha').value.trim() : '';
@@ -4296,7 +4368,7 @@ async function assignPtsToForwarder(ptsFile) {
     busy();
 
 
-    modal('Embarque Asignado', `Se actualizaron <b>${fn(totalUnits)} unidades</b> de <b>FORWARDER</b> al embarque <b>${esc(finalEmbOverride || defaultEmbName)}</b>.`);
+    modal('Embarque Asignado', `Se actualizaron <b>${fn(totalUnits)} unidades</b> al embarque <b>${esc(finalEmbOverride || defaultEmbName)}</b>${moveOther && otherEmbRows.length ? ` (incluye ${fn(sumU(otherEmbRows))} u. que estaban en otro embarque)` : ''}.`);
   } catch (e) {
     busy();
     modal('Error al asignar PTs', esc(e.message || e));
@@ -14577,9 +14649,10 @@ function exportFilteredBillingExcel(filteredRows, headers) {
   if (!filteredRows || !filteredRows.length) {
     return modal('Sin datos', 'No hay registros de facturación para exportar con los filtros actuales.');
   }
+  const anySin = filteredRows.some(r => r.sinSaldoE1);
   const aoa = [
-    headers,
-    ...filteredRows.map(r => r.cells)
+    anySin ? [...headers, 'ESTADO EN MATRIZ'] : headers,
+    ...filteredRows.map(r => anySin ? [...r.cells, r.sinSaldoE1 ? 'SIN SALDO E1 - NO ESTÁ EN LA MATRIZ' : 'EN MATRIZ'] : r.cells)
   ];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), `FACTURACION_${S.brand.toUpperCase()}`);
@@ -14779,6 +14852,20 @@ function vBilling() {
     marSapIdx = isReebok ? 21 : 17;
     eanSapIdx = isReebok ? 22 : 18;
     unifiedRows = refreshedRows;
+    // Líneas del detalle que NO están en la Matriz (no encontraron saldo en E1 al cargar la facturación):
+    // no son FORWARDER, nunca se descontaron. Se marcan aparte (temporada activa) para no confundirlas.
+    const matrizBillKeys = new Set();
+    for (const mr of S.rows) {
+      const fam = st(mr);
+      if ((fam === 'p' || fam === 'dep' || fam === 'd') && mr['Factura']) matrizBillKeys.add(`${norm(mr['Factura'])}|${normalizePtId(mr['Delivery'])}|${norm(mr['Código'])}`);
+    }
+    const actSeasonN = norm(S.season);
+    for (const ur of unifiedRows) {
+      if (ur.sinSaldoE1) continue;
+      if (norm(ur.cells[tempIdx]) !== actSeasonN) continue;
+      const k = `${norm(ur.cells[factIdx])}|${normalizePtId(ur.ptKey || ur.cells[ptIdx])}|${norm(ur.cells[codIdx])}`;
+      if (!matrizBillKeys.has(k)) ur.sinSaldoE1 = true;
+    }
   } else {
     isFallbackMode = true;
     const sizeLookup = buildTallaSapLookup();
@@ -14891,9 +14978,11 @@ function vBilling() {
 
   const totalUnits = scopedRows.reduce((a, r) => a + (Number(r.cells[qtyIdx]) || 0), 0);
   const totalFob = scopedRows.reduce((a, r) => a + (Number(r.cells[netValIdx]) || 0), 0);
-  const fwRows = scopedRows.filter(r => r.isForwarder || String(r.embarque || '').toUpperCase() === 'FORWARDER');
+  const fwRows = scopedRows.filter(r => !r.sinSaldoE1 && (r.isForwarder || String(r.embarque || '').toUpperCase() === 'FORWARDER'));
   const fwUnits = fwRows.reduce((a, r) => a + (Number(r.cells[qtyIdx]) || 0), 0);
-  const embUnits = totalUnits - fwUnits;
+  const sinSaldoRows = scopedRows.filter(r => r.sinSaldoE1);
+  const sinSaldoUnits = sinSaldoRows.reduce((a, r) => a + (Number(r.cells[qtyIdx]) || 0), 0);
+  const embUnits = totalUnits - fwUnits - sinSaldoUnits;
   const uniqueInvoices = new Set(scopedRows.map(r => String(r.cells[factIdx] || '').trim()).filter(Boolean)).size;
   const missingSapLines = scopedRows.filter(r => !String(r.cells[marSapIdx] || '').trim()).length;
 
@@ -14931,12 +15020,15 @@ function vBilling() {
       <span>Mostrando las <b>${fn(unifiedRows.length)} líneas facturadas (E2–E6)</b> de <b>${S.brand} ${esc(S.season)}</b> con todas sus columnas (${headers.length} cols). Al subir un nuevo archivo en <i>Cargar Detalle de Facturación</i> se mostrará el formato completo SAP de ${esc(S.brand)}.</span>
     </div>` : ''}
 
-    <div class="grid gap-3 grid-cols-2 xl:grid-cols-4 mb-3">
+    <div class="grid gap-3 grid-cols-2 ${sinSaldoRows.length ? 'xl:grid-cols-5' : 'xl:grid-cols-4'} mb-3">
       ${kpi('Total facturado (' + S.brand + ')', fn(totalUnits), `${fn(uniqueInvoices)} factura(s) · ${fn(uniquePts)} PT(s) · ${fn(scopedRows.length)} líneas`, 'border-l-4 border-l-sky-600', totalFob)}
       ${kpi('Con embarque asignado', fn(embUnits), 'PTs cruzados con COMEX', 'border-l-4 border-l-emerald-600')}
       <button type="button" id="btKpiFw" class="text-left ${bt.embarque === '__FORWARDER__' ? 'ring-2 ring-amber-500 rounded-lg' : ''}" title="Clic para ver solo lo que está en FORWARDER">
         ${kpi('Pendiente en FORWARDER', fn(fwUnits), `${fn(fwRows.length)} líneas esperando embarque · clic para filtrar`, 'border-l-4 border-l-amber-500')}
       </button>
+      ${sinSaldoRows.length ? `<button type="button" id="btKpiSinSaldo" class="text-left ${bt.embarque === '__SINSALDO__' ? 'ring-2 ring-rose-500 rounded-lg' : ''}" title="Facturado por la marca pero sin saldo en la compra (E1): no está en la Matriz">
+        ${kpi('Sin saldo en E1 (no está en la Matriz)', fn(sinSaldoUnits), `${fn(new Set(sinSaldoRows.map(r => r.ptKey).filter(Boolean)).size)} PT(s) · revisar compra / compra extra · clic para filtrar`, 'border-l-4 border-l-rose-600')}
+      </button>` : ''}
       <button type="button" id="btKpiSap" class="text-left ${bt.sap === '__MISSING__' ? 'ring-2 ring-rose-500 rounded-lg' : ''}" title="Clic para ver solo las líneas sin MAR SAP / EAN">
         ${kpi('Sin MAR SAP / EAN', fn(missingSapLines), missingSapLines ? 'líneas sin código SAP · clic para filtrar' : 'Cruce SAP completo', missingSapLines ? 'border-l-4 border-l-red-600' : 'border-l-4 border-l-emerald-600')}
       </button>
@@ -15003,6 +15095,7 @@ function vBilling() {
       <select id="btEmb" class="border rounded px-2.5 py-1.5 text-sm bg-white font-medium">
         <option value="">Todos los embarques (${embarquesList.length})</option>
         <option value="__FORWARDER__">⚠️ Solo FORWARDER (${fn(fwRows.length)})</option>
+        ${sinSaldoRows.length ? `<option value="__SINSALDO__">⛔ Sin saldo en E1 / no está en la Matriz (${fn(sinSaldoRows.length)})</option>` : ''}
         <option value="__ASSIGNED__">✓ Solo con Embarque asignado</option>
         ${embarquesList.map(e => `<option value="${esc(e)}" ${bt.embarque === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}
       </select>
@@ -15053,9 +15146,10 @@ function vBilling() {
     const q = bt.q.trim().toLowerCase();
     const codFilter = bt.codigo.trim().toUpperCase();
     currentFiltered = scopedRows.filter(r => {
-      const isFw = r.isForwarder || String(r.embarque || '').toUpperCase() === 'FORWARDER';
+      const isFw = !r.sinSaldoE1 && (r.isForwarder || String(r.embarque || '').toUpperCase() === 'FORWARDER');
       if (bt.embarque === '__FORWARDER__' && !isFw) return false;
-      if (bt.embarque === '__ASSIGNED__' && isFw) return false;
+      if (bt.embarque === '__SINSALDO__' && !r.sinSaldoE1) return false;
+      if (bt.embarque === '__ASSIGNED__' && (isFw || r.sinSaldoE1)) return false;
       if (bt.embarque && !bt.embarque.startsWith('__') && r.embarque !== bt.embarque) return false;
       if (codFilter && !String(r.cells[codIdx] || '').trim().toUpperCase().includes(codFilter)) return false;
       if (bt.factura && String(r.cells[factIdx] || '').trim() !== bt.factura) return false;
@@ -15083,7 +15177,7 @@ function vBilling() {
           <tbody>
             ${slice.map(r => {
               const isFw = r.isForwarder || String(r.embarque || '').toUpperCase() === 'FORWARDER';
-              const rowBg = isFw ? 'bg-amber-50/50 hover:bg-amber-100/60' : 'hover:bg-sky-50/40';
+              const rowBg = r.sinSaldoE1 ? 'bg-rose-50/60 hover:bg-rose-100/60' : isFw ? 'bg-amber-50/50 hover:bg-amber-100/60' : 'hover:bg-sky-50/40';
               return `<tr class="border-t ${rowBg}">
                 ${headers.map((_, idx) => {
                   const val = idx === embIdx ? r.embarque : r.cells[idx];
@@ -15093,7 +15187,9 @@ function vBilling() {
                     : esc(val ?? '');
                   let cellHtml = disp;
                   if (idx === embIdx) {
-                    cellHtml = isFw
+                    cellHtml = r.sinSaldoE1
+                      ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-300 font-bold text-[11px]" title="Facturado sin saldo en la compra E1: no está en la Matriz">SIN SALDO E1${isFw ? '' : ' · ' + disp}</span>`
+                      : isFw
                       ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-bold text-[11px]">FORWARDER</span>`
                       : `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-[11px]">${disp}</span>`;
                   } else if (idx === marSapIdx && val) {
@@ -15175,6 +15271,7 @@ function vBilling() {
   }
   $('btExportBtn').onclick = () => exportFilteredBillingExcel(currentFiltered, headers);
   $('btKpiFw').onclick = () => { bt.embarque = bt.embarque === '__FORWARDER__' ? '' : '__FORWARDER__'; bt.page = 1; vBilling(); };
+  if ($('btKpiSinSaldo')) $('btKpiSinSaldo').onclick = () => { bt.embarque = bt.embarque === '__SINSALDO__' ? '' : '__SINSALDO__'; bt.page = 1; vBilling(); };
   $('btKpiSap').onclick = () => { bt.sap = bt.sap === '__MISSING__' ? '' : '__MISSING__'; bt.page = 1; vBilling(); };
   view.querySelectorAll('[data-btsum]').forEach(tr => {
     tr.onclick = () => {
