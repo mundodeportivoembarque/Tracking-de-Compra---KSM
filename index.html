@@ -7302,6 +7302,39 @@ async function reapplyBillingHistoryForSeason(opts = {}) {
   await processBrandBilling(file, null, { reapply: true });
 }
 
+// Facturas pegadas dos veces en el mismo Excel: sus líneas (en orden del archivo, por bloques contiguos)
+// se pueden partir en dos mitades con exactamente el mismo contenido. Las líneas repetidas por cartón
+// (seguidas, dentro de un mismo bloque) no cuentan.
+function findInvoicesPastedTwice(rows, invOf) {
+  const sig = o => JSON.stringify(Object.values(o).map(v => v instanceof Date ? v.toISOString().slice(0, 10) : String(v ?? '').trim()));
+  const runs = new Map();
+  let prev = null;
+  rows.forEach((o, i) => {
+    const k = invOf(o);
+    if (!k) { prev = null; return; }
+    if (k !== prev) { if (!runs.has(k)) runs.set(k, []); runs.get(k).push([]); prev = k; }
+    runs.get(k)[runs.get(k).length - 1].push({ i, s: sig(o) });
+  });
+  const out = [];
+  for (const [inv, rs] of runs) {
+    if (rs.length < 2) continue;
+    const total = rs.reduce((a, x) => a + x.length, 0);
+    if (total % 2) continue;
+    let acc = 0;
+    for (let p = 1; p < rs.length; p++) {
+      acc += rs[p - 1].length;
+      if (acc * 2 < total) continue;
+      if (acc * 2 === total) {
+        const A = rs.slice(0, p).flat().map(x => x.s).sort().join('\n');
+        const B = rs.slice(p).flat().map(x => x.s).sort().join('\n');
+        if (A === B) out.push({ inv, dupIdx: rs.slice(p).flat().map(x => x.i) });
+      }
+      break;
+    }
+  }
+  return out;
+}
+
 async function processBrandBilling(file, ptsFile = null, opts = {}) {
   // opts.reapply: se está volviendo a aplicar el historial ya guardado (no se graba un lote nuevo ni se duplican alertas)
   const reapply = Boolean(opts.reapply);
@@ -7322,8 +7355,39 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     } else {
       targetSheet = wb.Sheets['Sheet1'] ? 'Sheet1' : (wb.Sheets['Hoja1'] ? 'Hoja1' : wb.SheetNames[0]);
     }
-    const raw = XLSX.utils.sheet_to_json(wb.Sheets[targetSheet], { defval: '', raw: true });
+    let raw = XLSX.utils.sheet_to_json(wb.Sheets[targetSheet], { defval: '', raw: true });
     if (!raw.length) throw new Error('No se encontraron filas en el archivo de facturación.');
+
+    // Control por CONTENIDO (no por nombre del archivo): la misma factura pegada dos veces dentro del Excel.
+    // Ojo: SAP repite líneas idénticas por cartón (mismo código/talla/cantidad, seguidas), eso es normal.
+    // Se marca solo cuando las líneas de una factura se pueden partir en dos bloques exactamente iguales.
+    if (!reapply) {
+      const pastedTwice = findInvoicesPastedTwice(raw, o => isReebok
+        ? String(getRowVal(o, ['No FACTURA ', 'No FACTURA', 'No Factura', 'Invoice Number', 'Factura']) ?? '').trim()
+        : String(getRowVal(o, ['Invoice Number', 'Factura', 'No FACTURA']) ?? '').trim());
+      if (pastedTwice.length) {
+        const qtyOf = o => parseNumLocaleSafe(isReebok
+          ? getRowVal(o, ['Final Delivery QTY TOTAL', 'Final Delivery QTY', 'Cantidad', 'QTY'])
+          : getRowVal(o, ['Delivery quantity', 'Delivery Quantity', 'Invoiced Quantity', 'Cantidad', 'QTY']));
+        const repIdx = new Set(pastedTwice.flatMap(x => x.dupIdx));
+        const repUnits = [...repIdx].reduce((a, i) => a + Math.max(0, qtyOf(raw[i])), 0);
+        busy();
+        const repChoice = await modal('⚠️ Factura repetida dentro del archivo',
+          `<div class="space-y-2 text-sm">
+            <div class="p-3 rounded-lg bg-rose-50 border-2 border-rose-300 text-rose-950">
+              En <b>${esc(file.name)}</b>, <b>${fn(pastedTwice.length)} factura(s)</b> aparecen <b>dos veces completas</b> (mismo contenido en dos bloques del archivo) · <b>${fn(repUnits)} u.</b> de más.
+              Parece que se pegaron dos veces.
+            </div>
+            <div class="max-h-32 overflow-y-auto text-[11px] font-mono bg-white p-1.5 rounded border">${pastedTwice.slice(0, 40).map(x => `Factura ${esc(x.inv)} · ${fn(x.dupIdx.length)} línea(s) · ${fn(x.dupIdx.reduce((a, i) => a + Math.max(0, qtyOf(raw[i])), 0))} u. repetidas`).join('<br>')}${pastedTwice.length > 40 ? `<br>… y ${fn(pastedTwice.length - 40)} más` : ''}</div>
+            <p class="text-xs text-slate-600"><b>Quitar la copia</b> procesa cada factura una sola vez (recomendado).</p>
+          </div>`,
+          [['Cancelar', 'c'], ['Procesar igual', 'all'], ['Quitar la copia', 'skip', 1]]);
+        if (repChoice !== 'skip' && repChoice !== 'all') return;
+        if (repChoice === 'skip') raw = raw.filter((_, i) => !repIdx.has(i));
+        busy(`Procesando Detalle de Facturación ${S.brand}…`);
+        await tick();
+      }
+    }
 
     const sizeLookup = buildTallaSapLookup();
     const revSizeLookup = buildReverseTallaLookup();
@@ -7335,7 +7399,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     const shippedEmbsByExactKey = new Map();
     const existingForwarderInvoices = new Set();
     allBrandRows.forEach(r => {
-      if ((st(r) === 'p' || st(r) === 'dep') && r['Factura']) { // lo que está en DEPCO también ya fue facturado
+      if ((st(r) === 'p' || st(r) === 'dep') && r['Factura']) { // E2–E6 y DEPCO: todo lo ya facturado (E6 = entregado al canal)
         const fNorm = norm(r['Factura']);
         const rEmbRaw = String(r['EMBARQUE'] || '').trim();
         const rEmbUp = rEmbRaw.toUpperCase();
@@ -7788,16 +7852,25 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
         await saveMeta();
         await reload();
         busy();
-        return modal(depRes && depRes.converted ? 'Facturación corregida' : 'Fechas de ingreso registradas',
+        return modal(depRes && depRes.converted ? 'Facturación corregida' : (duplicateInvoicesFound.size ? '⚠️ Facturación ya cargada' : 'Fechas de ingreso registradas'),
           `<div class="space-y-2 text-sm">
-            <p>Las facturas de este archivo ya estaban aplicadas en la Matriz (no se descontó nada nuevo de E1).</p>
+            <div class="p-3 rounded-lg bg-rose-50 border-2 border-rose-300 text-rose-950">⚠️ <b>Facturación ya cargada:</b> las ${fn(duplicateInvoicesFound.size)} factura(s) de este archivo (${fn(skippedAlreadyShippedUnits)} u.) ya estaban aplicadas en la Matriz según su contenido (factura + PT + código + talla + unidades). <b>No se descontó nada nuevo de E1.</b> Solo se actualizaron fechas de ingreso / tipo de origen.</div>
             ${tipoOrigenHtml(tipoOrigen, depRes)}
             ${reg ? fileArrivalsHtml(reg) : ''}
             ${reg ? `<p class="text-xs text-slate-500">${fn(nUpd)} línea(s) tomaron su fecha de ingreso al CD.</p>` : ''}
           </div>`);
       }
       if (duplicateInvoicesFound.size > 0) {
-        throw new Error(`Todas las facturas de este archivo (${fn(duplicateInvoicesFound.size)} facturas · ${fn(skippedAlreadyShippedUnits)} unid.) ya tenían embarque asignado en lo facturado (${[...skippedShippedEmbsSet].join(', ')}). No quedó ninguna factura pendiente por procesar.`);
+        busy();
+        return modal('⚠️ Facturación ya cargada',
+          `<div class="space-y-2 text-sm">
+            <div class="p-3 rounded-lg bg-rose-50 border-2 border-rose-300 text-rose-950">
+              <b>Todo el contenido de este archivo ya estaba aplicado en la Matriz</b>: ${fn(duplicateInvoicesFound.size)} factura(s) · ${fn(skippedAlreadyShippedUnits)} u.
+              El control compara el <b>contenido</b> (temporada + factura + PT + código + talla + unidades), no el nombre del archivo.
+            </div>
+            <p class="text-xs">No se descontó nada de E1. Ya estaban en: <b>${esc([...skippedShippedEmbsSet].slice(0, 10).join(', '))}</b>${skippedShippedEmbsSet.size > 10 ? '…' : ''}.</p>
+            <div class="max-h-28 overflow-y-auto text-[11px] font-mono bg-white p-1.5 rounded border">${[...duplicateInvoicesFound].slice(0, 40).map(esc).join(' · ')}${duplicateInvoicesFound.size > 40 ? ` … y ${fn(duplicateInvoicesFound.size - 40)} más` : ''}</div>
+          </div>`);
       }
       throw new Error('No se encontraron líneas facturadas válidas con Material y Cantidad > 0.');
     }
@@ -8423,8 +8496,10 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
          </div>`;
 
     const dupWarningHtml = duplicateInvoicesFound.size > 0
-      ? `<div class="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-950 text-xs">
-           🛡️ <b>Protección Anti-Duplicados Activa:</b> Se omitieron automáticamente <b>${fn(duplicateInvoicesFound.size)} factura(s)</b> (${fn(skippedAlreadyShippedUnits)} unid.) que ya tienen embarque asignado en lo facturado (<b>${esc([...skippedShippedEmbsSet].slice(0, 6).join(', '))}</b>). Solo se procesarán las <b>${fn(fileInvoices.size)} factura(s)</b> nuevas/revertidas.
+      ? `<div class="p-3 rounded-lg bg-rose-50 border-2 border-rose-300 text-rose-950 text-xs space-y-1">
+           <div class="font-bold text-rose-900">⚠️ Facturas ya cargadas antes: ${fn(duplicateInvoicesFound.size)} factura(s) · ${fn(skippedAlreadyShippedUnits)} u.</div>
+           <div>Su contenido (temporada + factura + PT + código + talla + unidades) ya está aplicado en la Matriz (<b>${esc([...skippedShippedEmbsSet].slice(0, 6).join(', '))}</b>${skippedShippedEmbsSet.size > 6 ? '…' : ''}). <b>No se volverán a descontar de E1.</b> Solo se procesan las <b>${fn(fileInvoices.size)} factura(s)</b> con unidades nuevas.</div>
+           <div class="max-h-16 overflow-y-auto text-[11px] font-mono bg-white/80 p-1 rounded border border-rose-200">${[...duplicateInvoicesFound].slice(0, 40).map(esc).join(' · ')}${duplicateInvoicesFound.size > 40 ? ` … y ${fn(duplicateInvoicesFound.size - 40)} más` : ''}</div>
          </div>`
       : (reconciledForwarderInvoices.size > 0
           ? `<div class="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs">
@@ -10334,6 +10409,19 @@ function getIntercoDocs() {
   return S.intercoDocs;
 }
 
+// Huella corta de un texto (para reconocer archivos repetidos por su contenido y no por su nombre)
+function contentHash(str) {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+}
+
 async function loadIntercompanyFile(file) {
   try {
     busy('Leyendo archivo intercompany…');
@@ -10395,7 +10483,13 @@ async function loadIntercompanyFile(file) {
       busy();
       return modal('Marca distinta', `El archivo es de <b>${esc(otherBrand)}</b> y la marca activa es <b>${esc(S.brand)}</b>. Cambia de marca en el menú lateral y vuelve a cargarlo.`);
     }
-    const dup = getIntercoDocs().find(d => d.brand === S.brand && d.docId === docId);
+    // Huella del CONTENIDO (código + talla + cantidad + bodega + embarque + concepto), sin importar el nombre del archivo
+    const contentSig = contentHash(lines.map(l => [l.codNorm || norm(l.material), l.talNorm, l.qty, l.bodega, l.embarque, l.conceptoRaw].join('|')).sort().join('\n'));
+    // Los intercompany aplicados antes de esta versión no tienen huella: se comparan por nombre o por mismo tipo + mismas unidades totales
+    const reqUnitsDup = lines.reduce((a, l) => a + l.qty, 0);
+    const dup = getIntercoDocs().find(d => d.brand === S.brand && (d.sig
+      ? d.sig === contentSig
+      : (d.docId === docId || (Math.abs(Number(d.requested || 0) - reqUnitsDup) < 0.001 && String(d.tipoDoc || 'INTERCOMPANY') === icTipoDoc))));
 
     // Pool de origen en lo facturado: TRANS / DEPSI (bodegas temporales) y MAYORISTA (PR03 o EMBARQUE "TRASLADO MAYOR").
     // Se ordena: primero el mismo embarque del archivo, luego lo facturado hace más tiempo.
@@ -10455,7 +10549,11 @@ async function loadIntercompanyFile(file) {
         <h3 class="text-lg font-semibold text-slate-900">${esc(icTipoDoc)} · cambio de canal final · ${esc(S.brand)}</h3>
         <p class="text-xs text-slate-500 mt-1">Archivo <b>${esc(file.name)}</b>. Origen según <b>BODEGA</b>: TRANS y DEPSI salen de su bodega; <b>PR03</b> y el EMBARQUE <b>TRASLADO MAYOR</b> salen de lo que está en canal final <b>MAYORISTA</b>. Primero se toma el <b>mismo embarque</b> del archivo y luego lo <b>facturado hace más tiempo</b>.</p>
         <div class="mt-2 flex flex-wrap items-center gap-2 text-xs"><label class="font-semibold" for="icFecha">Fecha del movimiento</label><input type="date" id="icFecha" class="border rounded px-2 py-1 text-xs bg-white" value="${esc(todayIsoLocal())}"><span class="text-slate-500">Define en qué mes cambia el concepto (seguimiento mensual del Cuadre).</span></div>
-        ${dup ? `<div class="mt-2 p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-900">⚠️ Este intercompany ya se aplicó el <b>${esc(fmtDateTimeEs(dup.appliedAt))}</b>. Aplicarlo de nuevo movería las unidades dos veces.</div>` : ''}
+        ${dup ? `<div class="mt-2 p-3 rounded-lg bg-rose-50 border-2 border-rose-300 text-xs text-rose-900 space-y-1.5">
+          <div class="font-bold">⚠️ Intercompany repetido: este contenido ya se aplicó el ${esc(fmtDateTimeEs(dup.appliedAt))}${dup.fileName && dup.fileName !== file.name ? ` con el archivo <b>${esc(dup.fileName)}</b>` : ''} (${fn(dup.units || 0)} u.).</div>
+          <div>Las mismas posiciones (código + talla + cantidad + bodega + concepto) ya se movieron. Aplicarlo otra vez movería las unidades dos veces.</div>
+          <label class="flex items-center gap-2 font-semibold"><input type="checkbox" id="icDupOk" class="accent-rose-700"> Es un movimiento distinto, aplicarlo igual</label>
+        </div>` : ''}
         <div class="grid grid-cols-3 gap-2 mt-3 text-xs">
           <div class="p-2.5 rounded-lg border bg-slate-50"><div class="text-[10px] uppercase font-bold text-slate-500">Unidades en el archivo</div><div class="text-lg font-bold">${fn(reqUnits)}</div></div>
           <div class="p-2.5 rounded-lg border bg-emerald-50 border-emerald-200"><div class="text-[10px] uppercase font-bold text-emerald-800">Se moverán a canal final</div><div class="text-lg font-bold">${fn(movedUnits)}</div></div>
@@ -10470,11 +10568,12 @@ async function loadIntercompanyFile(file) {
         ${priceDiffLines ? `<label class="mt-2 flex items-start gap-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950"><input type="checkbox" id="icUpdPrices" class="mt-0.5 accent-amber-700"><span><b>${fn(priceDiffLines)} posición(es)</b> traen un PVP distinto al PVP Final registrado. Marca para actualizar <b>PVP Final / P4 Final</b> con los del intercompany (generará alerta de reetiquetado si cambia).</span></label>` : ''}
         <div class="flex justify-end gap-2 mt-5">
           <button type="button" data-ic="c" class="btn">Cancelar</button>
-          <button type="button" data-ic="ok" class="btn btn-p" ${movedUnits ? '' : 'disabled'}>Aplicar intercompany</button>
+          <button type="button" data-ic="ok" id="icApplyBtn" class="btn btn-p" ${movedUnits && !dup ? '' : 'disabled'}>Aplicar intercompany</button>
         </div>
       </div>`;
       m.classList.remove('hidden');
       m.onclick = null;
+      if ($('icDupOk')) $('icDupOk').onchange = e => { $('icApplyBtn').disabled = !(movedUnits && e.target.checked); };
       if ($('icUnmXlsx')) $('icUnmXlsx').onclick = () => {
         const aoa2 = [['Código (MODELO)', 'Material SAP', 'Talla', 'Descripción', 'Bodega', 'Origen (canal)', 'Embarque', 'CONCEPTO (destino)', 'Cantidad solicitada', 'Disponible', 'Faltante', 'Comentario'],
           ...unmatched.map(u => [u.codigo, u.material, u.talla, u.descripcion, u.bodega, u.origen, u.embarque, u.conceptoRaw, u.qty, u.disponible, u.falta, u.obs])];
@@ -10534,7 +10633,7 @@ async function loadIntercompanyFile(file) {
       }
     }
     getIntercoDocs().unshift({
-      id: 'IC_' + Date.now(), brand: S.brand, docId, fileName: file.name, fecha: docFecha, creadoPor,
+      id: 'IC_' + Date.now(), brand: S.brand, docId, sig: contentSig, fileName: file.name, fecha: docFecha, creadoPor,
       units: movedUnits, requested: reqUnits, byCanal, byRoute, tipoDoc: icTipoDoc, unmatchedUnits: unmatched.reduce((a, u) => a + u.falta, 0), appliedAt: appliedAtIso
     });
     if (changed.size) await dbPut([...changed]);
