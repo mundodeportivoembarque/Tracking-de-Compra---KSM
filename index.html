@@ -3669,6 +3669,8 @@ function getTplFieldFromEntry(item, fieldKey, headerAliases = [], headerIdxByNam
   return '';
 }
 
+// Un EAN/UPC (8 a 14 dígitos) nunca es una talla
+const looksLikeEan = v => /^\d{8,14}$/.test(String(v ?? '').trim());
 function refreshBillingHistoryEnrichment(brand = S.brand) {
   const hist = getBrandBillingHistory(brand);
   if (!hist.length) return 0;
@@ -3710,18 +3712,22 @@ function refreshBillingHistoryEnrichment(brand = S.brand) {
       if (typeof batch.ptIdx === 'number' && batch.ptIdx > unifColIdx) batch.ptIdx--;
     }
 
-    const codIdx = isRbk ? 8 : 7;
-    const gridIdx = isRbk ? 9 : 8;
-    const talSapIdx = isRbk ? 19 : 15;
-    const idSapIdx = isRbk ? 20 : 16;
-    const marSapIdx = isRbk ? 21 : 17;
-    const eanSapIdx = isRbk ? 22 : 18;
-    const actIdx = isRbk ? 23 : 19;
-    const grpIdx = isRbk ? 24 : 20;
-    const catIdx = isRbk ? 26 : 22;
-    const genIdx = isRbk ? 27 : 23;
-    const tempIdx = isRbk ? 28 : 24;
-    const linIdx = isRbk ? 29 : 25;
+    // Posiciones por NOMBRE de columna (antes eran fijas y en Adidas tomaban el EAN como talla:
+    // la TALLA SAP quedaba reemplazada por el EAN y el cruce con la compra fallaba como "talla no comprada")
+    const H = batch.headers.map(h => norm(h));
+    const hIdx = (names, fb) => { for (const n of names) { const i = H.indexOf(norm(n)); if (i !== -1) return i; } return fb; };
+    const codIdx = hIdx(isRbk ? ['NEW Material'] : ['Material'], isRbk ? 8 : 7);
+    const gridIdx = hIdx(['Grid Value'], 9);
+    const talSapIdx = hIdx(['TALLA SAP'], isRbk ? 19 : 15);
+    const idSapIdx = hIdx(['ID SAP'], -1);
+    const marSapIdx = hIdx(['MAR SAP NUEVO'], -1);
+    const eanSapIdx = hIdx(['EAN SAP'], -1);
+    const actIdx = hIdx(['ACTIVIDAD'], -1);
+    const grpIdx = hIdx(['GRUPO'], -1);
+    const catIdx = hIdx(['CATEGORÍA'], -1);
+    const genIdx = hIdx(['GÉNERO'], -1);
+    const tempIdx = hIdx(['TEMPORADA'], -1);
+    const linIdx = hIdx(['LINEA'], -1);
 
     for (const r of batch.rows) {
       if (!Array.isArray(r.cells)) continue;
@@ -3745,6 +3751,10 @@ function refreshBillingHistoryEnrichment(brand = S.brand) {
       if (newTalSap && r.cells[talSapIdx] !== newTalSap) {
         r.cells[talSapIdx] = newTalSap;
         dirty = true;
+      } else if (!newTalSap && looksLikeEan(r.cells[talSapIdx])) {
+        // Reparar TALLA SAP dañada (quedó con el EAN por el error anterior)
+        r.cells[talSapIdx] = gridVal;
+        dirty = true;
       }
       const effectiveTalSap = String(r.cells[talSapIdx] || gridVal).trim();
 
@@ -3756,20 +3766,20 @@ function refreshBillingHistoryEnrichment(brand = S.brand) {
       }
 
       // 3. Actualizar CATEGORÍA (desde TIPO_VENTA de la Plantilla) y demás atributos
+      const setCell = (i, v) => { if (i !== -1 && v && r.cells[i] !== v) { r.cells[i] = v; dirty = true; } };
       if (tplItem) {
-        const tipoVenta = getTplFieldFromEntry(tplItem, 'categoria', ['tipoventa', 'categoria'], headerIdxByName);
-        if (tipoVenta && r.cells[catIdx] !== tipoVenta) { r.cells[catIdx] = tipoVenta; dirty = true; }
-        if (tplItem.actividad && r.cells[actIdx] !== tplItem.actividad) { r.cells[actIdx] = tplItem.actividad; dirty = true; }
-        if (tplItem.grupo && r.cells[grpIdx] !== tplItem.grupo) { r.cells[grpIdx] = tplItem.grupo; dirty = true; }
-        if (tplItem.genero && r.cells[genIdx] !== tplItem.genero) { r.cells[genIdx] = tplItem.genero; dirty = true; }
-        if (tplItem.linea && r.cells[linIdx] !== tplItem.linea) { r.cells[linIdx] = tplItem.linea; dirty = true; }
+        setCell(catIdx, getTplFieldFromEntry(tplItem, 'categoria', ['tipoventa', 'categoria'], headerIdxByName));
+        setCell(actIdx, tplItem.actividad);
+        setCell(grpIdx, tplItem.grupo);
+        setCell(genIdx, tplItem.genero);
+        setCell(linIdx, tplItem.linea);
       }
 
       // 4. Actualizar MAR SAP NUEVO y EAN SAP con la Talla SAP ya corregida
       const sapHit = lookupSapEanFromCatalog(brand, mat, effectiveTalSap);
       if (sapHit) {
-        if (sapHit.marSap && r.cells[marSapIdx] !== sapHit.marSap) { r.cells[marSapIdx] = sapHit.marSap; dirty = true; }
-        if (sapHit.eanSap && r.cells[eanSapIdx] !== sapHit.eanSap) { r.cells[eanSapIdx] = sapHit.eanSap; dirty = true; }
+        setCell(marSapIdx, sapHit.marSap);
+        setCell(eanSapIdx, sapHit.eanSap);
       }
 
       if (dirty) updatedCount++;
@@ -6986,6 +6996,8 @@ async function promptReviewPOChannelsModal(poSummaryList, filterMode = 'uncertai
    en memoria con esas líneas (con el embarque actual de cada una) y se procesa con la misma lógica
    de facturación, sin grabar un lote nuevo en el historial. */
 function billingHistoryLinesForSeason(brand, season) {
+  // Reparar tallas del historial antes de usarlo (TALLA SAP dañada con EAN)
+  if (refreshBillingHistoryEnrichment(brand) > 0) saveMeta().catch(() => {});
   const hist = getBrandBillingHistory(brand);
   const seasonN = norm(season);
   const seenOtherBatches = new Set();
@@ -7291,7 +7303,8 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
         : String(getRowVal(o, ['Purchase order no. (35 char)', 'Purchase order no.', 'Purchase Order', 'PO']) ?? '').trim();
 
       const gridVal = String(getRowVal(o, ['Grid Value', 'Talla marca', 'Talla Marca']) ?? '').trim();
-      const explicitSap = String(getRowVal(o, ['TALLA SAP', 'Talla SAP']) ?? '').trim();
+      const explicitSapRaw = String(getRowVal(o, ['TALLA SAP', 'Talla SAP']) ?? '').trim();
+      const explicitSap = looksLikeEan(explicitSapRaw) ? '' : explicitSapRaw; // un EAN nunca es talla
 
       const grossPrice = parseNum(getRowVal(o, ['Gross Price']));
       const netWithoutRound = parseNum(getRowVal(o, ['Net Without Round']));
@@ -13342,14 +13355,14 @@ function drawMx() {
   const totalCantidad = rows.reduce((acc, r) => acc + (Number(r['Cantidad']) || 0), 0);
   const totalValorNeto = rows.reduce((acc, r) => acc + (Number(r['Valor Neto']) || calcValorNeto(r)), 0);
   const pg = rows.slice((S.page - 1) * S.size, S.page * S.size);
-  const headers = ['Seg.', 'Detalle compra', 'Régimen', 'Código', 'Descripción', 'Color', 'Talla', 'Etapa', 'Ref. Compra', 'Canal Inicial', 'Canal Final', 'Cant.', 'FOB', 'Valor Neto', 'PVP', 'PVP Final', 'Factura', 'F. Factura', 'Embarque', 'F. Ingreso Emb.'];
+  const headers = ['Detalle compra', 'Régimen', 'Código', 'Descripción', 'Color', 'Talla', 'Etapa', 'Ref. Compra', 'Canal Inicial', 'Canal Final', 'Cant.', 'FOB', 'Valor Neto', 'PVP', 'PVP Final', 'Factura', 'F. Factura', 'Embarque', 'F. Ingreso Emb.'];
 
   $('tbl').innerHTML = `
     <div class="bg-white border rounded-lg overflow-auto" style="max-height:calc(100vh - 300px)">
       <table class="w-full text-sm">
         <thead>
           <tr class="text-left text-xs text-slate-600">
-            ${headers.map((h, i) => `<th class="px-3 py-2 whitespace-nowrap ${i >= 11 && i <= 15 ? 'text-right' : ''}">${h}</th>`).join('')}
+            ${headers.map((h, i) => `<th class="px-3 py-2 whitespace-nowrap ${i >= 10 && i <= 14 ? 'text-right' : ''}">${h}</th>`).join('')}
           </tr>
         </thead>
         <tbody>
@@ -13365,7 +13378,6 @@ function drawMx() {
               : 'bg-slate-100 text-slate-700 border-slate-200';
             return `
             <tr class="r-${st(r)} border-t border-white/60">
-              <td class="px-3 py-1.5">${esc(r['Seguimiento'])}</td>
               <td class="px-3 py-1.5 whitespace-nowrap"><span class="text-[11px] font-semibold px-2 py-0.5 rounded border ${detBadge}">${esc(r['Detalle compra'] || 'COMPRA CANAL')}</span></td>
               <td class="px-3 py-1.5 whitespace-nowrap"><span class="text-[10px] font-bold px-1.5 py-0.5 rounded ${String(r['Régimen'] || '').includes('DEPCO') ? 'bg-indigo-100 text-indigo-900 border border-indigo-200' : 'bg-slate-100 text-slate-600'}">${esc(r['Régimen'] || 'CONSUMO')}</span></td>
               <td class="px-3 py-1.5 font-medium"><button type="button" onclick="openSkuTrace('${esc(r['Código'])}')" class="text-indigo-900 font-bold hover:underline cursor-pointer text-left" title="Ver ciclo de vida completo de ${esc(r['Código'])}">${esc(r['Código'])}</button></td>
@@ -13386,12 +13398,12 @@ function drawMx() {
               <td class="px-3 py-1.5 font-semibold text-slate-700 whitespace-nowrap">${esc(r['EMBARQUE'] || '')}</td>
               <td class="px-3 py-1.5 whitespace-nowrap text-xs font-medium text-sky-900">${esc(r['Fecha de ingreso embarque'] || '')}</td>
             </tr>
-          `}).join('') || '<tr><td colspan="20" class="p-6 text-center text-slate-500">Sin resultados para estos filtros.</td></tr>'}
+          `}).join('') || '<tr><td colspan="19" class="p-6 text-center text-slate-500">Sin resultados para estos filtros.</td></tr>'}
         </tbody>
         ${rows.length ? `
         <tfoot>
           <tr class="font-semibold text-slate-800 text-sm">
-            <td colspan="11" class="px-3 py-2.5 text-right text-xs uppercase tracking-wider text-slate-500">Totales filtrados:</td>
+            <td colspan="10" class="px-3 py-2.5 text-right text-xs uppercase tracking-wider text-slate-500">Totales filtrados:</td>
             <td class="px-3 py-2.5 num font-bold text-slate-900 text-base">${fn(totalCantidad)}</td>
             <td class="px-3 py-2.5"></td>
             <td class="px-3 py-2.5 num font-bold text-indigo-950 text-base">${fmoney(totalValorNeto)}</td>
