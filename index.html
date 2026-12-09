@@ -1506,7 +1506,8 @@ async function reviewOcFinalVsTemplate(records, fileName) {
   for (const g of groups.values()) {
     const sorted = [...g.valsQty.entries()].sort((a, b) => b[1] - a[1]);
     const ocVal = sorted[0][0];
-    if (Math.abs(ocVal - g.tplVal) < 0.001) continue;
+    // Comparar a 2 decimales (centavos): 12.1666 vs 12.17 no es una diferencia real
+    if (Math.abs(Math.round(ocVal * 100) - Math.round(g.tplVal * 100)) < 1) continue;
     diffs.push({ ...g, ocVal, otherVals: sorted.slice(1).map(x => x[0]) });
   }
   if (!diffs.length && !notInTpl.size) return { applied: 0, alerts: 0 };
@@ -1654,11 +1655,15 @@ async function reviewOcFinalVsTemplate(records, fileName) {
     if (rejected.size) {
       const rejList = [...rejected.values()];
       alertCount += rejList.reduce((a, c) => a + c.fields.length, 0);
-      pushTplVersion(key, {
+      const alertVersion = pushTplVersion(key, {
         sourceType: 'oc-alert', source: 'Alerta OC Final (no aplicada)', fileName: fileName || '',
         summary: { alerts: rejList.reduce((a, c) => a + c.fields.length, 0) },
         changes: rejList.map(c => ({ ...c, type: 'alert' }))
       }, { isAlert: true });
+      // También queda en Para Producto (Alertas) para su seguimiento
+      const qtyByCod = new Map();
+      diffs.forEach(d => { if (d.key === key) qtyByCod.set(d.cod, Math.max(qtyByCod.get(d.cod) || 0, d.qty)); });
+      logOcPriceAlertToProduct(key, alertVersion, qtyByCod);
     }
   }
   await saveMeta();
@@ -4642,8 +4647,49 @@ const INGRESOS_TIENDAS_HEADERS = [
    - Registro persistente S.productAlerts con estado PENDIENTE / GESTIONADO (y RESUELTO automático si el SKU ya está en plantilla) */
 const PRODUCT_ALERT_TYPES = {
   COMPRA_EXTRA: { label: 'Compra extra sin saldo E1', short: 'Compra extra', color: 'amber' },
-  SIN_PLANTILLA: { label: 'SKU fuera de Plantilla de Presentación', short: 'Sin plantilla', color: 'rose' }
+  SIN_PLANTILLA: { label: 'SKU fuera de Plantilla de Presentación', short: 'Sin plantilla', color: 'rose' },
+  PRECIO_PLANTILLA: { label: 'Precio OC Final distinto a la Plantilla', short: 'Precio OC ≠ Plantilla', color: 'violet' }
 };
+
+// Alertas "Precio OC Final ≠ Plantilla" no aplicadas → seguimiento en Para Producto.
+// tplVersion: entrada del historial de la plantilla (sourceType 'oc-alert').
+function logOcPriceAlertToProduct(key, tplVersion, qtyByCod = new Map()) {
+  if (!tplVersion || tplVersion.productAlertId || !Array.isArray(tplVersion.changes) || !tplVersion.changes.length) return null;
+  const season = String(key).split('|')[1] || '';
+  const brand = String(key).split('|')[0] || S.brand;
+  const fl = f => f.field === 'fob' ? 'FOB' : (TPL_FIELD_LABEL[f.field] || f.label || f.field);
+  const skus = tplVersion.changes.map(c => ({
+    season, codigo: c.codigo || c.cod, cod: c.cod || norm(c.codigo), descripcion: c.descripcion || '', tplKey: key,
+    qty: Number(qtyByCod.get(c.cod)) || 0, value: 0,
+    fields: (c.fields || []).map(f => ({ field: f.field, before: Number(f.before) || 0, after: Number(f.after) || 0 })),
+    motivos: (c.fields || []).map(f => `${fl(f)}: plantilla ${(Number(f.before) || 0).toFixed(2)} → OC ${(Number(f.after) || 0).toFixed(2)}`)
+  }));
+  const rec = {
+    id: 'PALERT_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    type: 'PRECIO_PLANTILLA', brand, date: tplVersion.date || new Date().toISOString(),
+    source: 'OC Final de Producto (precio distinto a la plantilla)', fileName: tplVersion.fileName || '',
+    items: skus.map(s => ({ ...s, status: 'PENDIENTE', statusDate: '' })), lines: []
+  };
+  getProductAlerts().unshift(rec);
+  tplVersion.productAlertId = rec.id;
+  return rec;
+}
+// Las alertas de precio registradas antes de esta versión solo estaban en el historial de la plantilla: se pasan a Para Producto una vez
+function migrateOcPriceAlertsToProduct() {
+  let n = 0;
+  for (const [key, hist] of Object.entries(S.templateHistory || {})) {
+    if (!Array.isArray(hist)) continue;
+    for (const v of hist) if (v && v.sourceType === 'oc-alert' && !v.productAlertId && logOcPriceAlertToProduct(key, v)) n++;
+  }
+  return n;
+}
+// Se resuelve sola cuando la plantilla ya tiene los precios de la OC final
+function isOcPriceAlertResolvedInTpl(item) {
+  if (!item || !item.tplKey || !Array.isArray(item.fields) || !item.fields.length) return false;
+  const tplItem = (getTplData(item.tplKey).items || {})[item.cod || norm(item.codigo)];
+  if (!tplItem) return false;
+  return item.fields.every(f => Math.abs(Math.round((Number(tplItem[f.field]) || 0) * 100) - Math.round(f.after * 100)) < 1);
+}
 
 function getProductAlerts() {
   if (!Array.isArray(S.productAlerts)) S.productAlerts = [];
@@ -4847,6 +4893,7 @@ function isSkuInTemplate(brand, season, codigo, tplCache = new Map()) {
 function productAlertItemStatus(rec, item, tplCache) {
   if (item.status === 'GESTIONADO') return 'GESTIONADO';
   if (rec.type === 'SIN_PLANTILLA' && isSkuInTemplate(rec.brand, item.season, item.codigo, tplCache)) return 'RESUELTO';
+  if (rec.type === 'PRECIO_PLANTILLA' && (item.resueltaAt || isOcPriceAlertResolvedInTpl(item))) return 'RESUELTO';
   return 'PENDIENTE';
 }
 function countPendingProductAlerts(brand = S.brand) {
@@ -4871,7 +4918,8 @@ function countPendingProductAlerts(brand = S.brand) {
 const UNIFIED_ALERT_KINDS = {
   PVP: { label: 'Cambio de PVP', short: 'Cambio PVP', cls: 'bg-amber-100 text-amber-900 border-amber-300' },
   COMPRA_EXTRA: { label: 'Compra extra sin saldo E1', short: 'Compra extra', cls: 'bg-orange-100 text-orange-900 border-orange-300' },
-  SIN_PLANTILLA: { label: 'SKU sin plantilla', short: 'Sin plantilla', cls: 'bg-rose-100 text-rose-900 border-rose-300' }
+  SIN_PLANTILLA: { label: 'SKU sin plantilla', short: 'Sin plantilla', cls: 'bg-rose-100 text-rose-900 border-rose-300' },
+  PRECIO_PLANTILLA: { label: 'Precio OC Final distinto a la Plantilla', short: 'Precio OC ≠ Plantilla', cls: 'bg-violet-100 text-violet-900 border-violet-300' }
 };
 let priceAlertSaveTimer = null;
 function priceAlertKey(brand, season, cod, color) {
@@ -4965,8 +5013,15 @@ function getUnifiedAlerts(brand = S.brand) {
         it.history.push({ at: nowIso, action: 'Resuelta automáticamente: el SKU ya está en la plantilla con PVP' });
         autoChanged = true;
       }
+      // Precio OC ≠ Plantilla: queda resuelto cuando la plantilla ya tiene los precios de la OC final
+      if (rec.type === 'PRECIO_PLANTILLA' && !it.resueltaAt && isOcPriceAlertResolvedInTpl(it)) {
+        it.resueltaAt = nowIso;
+        it.history = it.history || [];
+        it.history.push({ at: nowIso, action: 'Resuelta automáticamente: la plantilla ya tiene los precios de la OC final' });
+        autoChanged = true;
+      }
       const gestionadaAt = it.status === 'GESTIONADO' ? (it.statusDate || it.gestionadaAt || '') : '';
-      const resueltaAt = it.resueltaAt || (rec.type === 'COMPRA_EXTRA' && gestionadaAt ? gestionadaAt : '');
+      const resueltaAt = it.resueltaAt || ((rec.type === 'COMPRA_EXTRA' || rec.type === 'PRECIO_PLANTILLA') && gestionadaAt ? gestionadaAt : '');
       out.push({
         kind: rec.type, id: rec.id + '|' + idx, season: it.season || '', codigo: it.codigo || '', color: '', descripcion: it.descripcion || '',
         qty: Number(it.qty) || 0, value: Number(it.value) || 0,
@@ -4987,7 +5042,7 @@ function getUnifiedAlerts(brand = S.brand) {
   return out;
 }
 function countOpenAlertsForBadge() {
-  try { syncPriceAlertState(); return getUnifiedAlerts(S.brand).filter(a => a.open).length; }
+  try { syncPriceAlertState(); if (migrateOcPriceAlertsToProduct()) saveMeta().catch(() => {}); return getUnifiedAlerts(S.brand).filter(a => a.open).length; }
   catch (e) { return 0; }
 }
 function setUnifiedAlertGestionada(a, on) {
@@ -4998,7 +5053,7 @@ function setUnifiedAlertGestionada(a, on) {
     if (on) { it.gestionadaAt = nowIso; it.resueltaAt = nowIso; it.autoResolved = false; it.history.push({ at: nowIso, action: 'Gestionada (resuelta al gestionarla)' }); }
     else { it.history.push({ at: nowIso, action: 'Reabierta manualmente' }); it.gestionadaAt = ''; it.resueltaAt = ''; it.sentAt = ''; }
   } else {
-    if (on) { it.status = 'GESTIONADO'; it.statusDate = nowIso; it.history.push({ at: nowIso, action: a.kind === 'COMPRA_EXTRA' ? 'Gestionada (resuelta al gestionarla)' : 'Gestionada' }); }
+    if (on) { it.status = 'GESTIONADO'; it.statusDate = nowIso; it.history.push({ at: nowIso, action: (a.kind === 'COMPRA_EXTRA' || a.kind === 'PRECIO_PLANTILLA') ? 'Gestionada (resuelta al gestionarla)' : 'Gestionada' }); }
     else { it.status = 'PENDIENTE'; it.statusDate = ''; it.resueltaAt = ''; it.sentAt = ''; it.history.push({ at: nowIso, action: 'Reabierta manualmente' }); }
   }
 }
@@ -5039,6 +5094,7 @@ function exportUnifiedAlertsExcel(list) {
 
 function vAlerts() {
   syncPriceAlertState();
+  if (migrateOcPriceAlertsToProduct()) saveMeta().catch(() => {});
   const af = S.alertsF || (S.alertsF = { kind: '', status: 'OPEN', season: '', q: '', from: '', to: '', page: 1 });
   const all = getUnifiedAlerts(S.brand);
   const open = all.filter(a => a.open);
@@ -5089,7 +5145,7 @@ function vAlerts() {
     <div class="panel-card p-4 mb-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2">
-          ${chip('', 'Todas')}${chip('PVP', 'Cambio de PVP')}${chip('COMPRA_EXTRA', 'Compras extra sin saldo E1')}${chip('SIN_PLANTILLA', 'SKUs sin plantilla')}
+          ${chip('', 'Todas')}${chip('PVP', 'Cambio de PVP')}${chip('PRECIO_PLANTILLA', 'Precio OC ≠ Plantilla')}${chip('COMPRA_EXTRA', 'Compras extra sin saldo E1')}${chip('SIN_PLANTILLA', 'SKUs sin plantilla')}
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" id="alSend" class="btn !bg-emerald-700 !text-white !border-emerald-700 !text-xs" title="Descarga el Excel de las alertas filtradas y registra la fecha de envío a Producto"><i data-lucide="send" class="w-4 h-4"></i> Enviar a Producto (Excel)</button>
