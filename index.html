@@ -10190,8 +10190,13 @@ async function vPrio() {
       const lv = k => sumBy(arr.filter(x => x.level === k), x => x.qty);
       const tip = `Rojo: ${fn(lv(3))} · Naranja: ${fn(lv(2))} · Amarillo: ${fn(lv(1))} · Normal: ${fn(lv(0))} · Sin fecha: ${fn(lv(-1))} — clic para ver el detalle`;
       const sel = pt.sub === sub && pt.season === s;
+      // Desglose por color dentro de la celda (antes solo mostraba el peor nivel y parecía que todo era de ese color)
+      const lvParts = [[3, 'Rojo', 'bg-red-500', 'text-red-800'], [2, 'Naranja', 'bg-orange-400', 'text-orange-800'], [1, 'Amarillo', 'bg-amber-300', 'text-amber-800'], [0, 'Normal', 'bg-emerald-400', 'text-emerald-800'], [-1, 'Sin fecha', 'bg-slate-300', 'text-slate-600']]
+        .map(([k, name, bar, txt]) => ({ k, name, bar, txt, q: lv(k) })).filter(p => p.q > 0);
+      const barHtml = `<div class="flex h-1.5 w-full rounded-full overflow-hidden bg-white/70 mt-1">${lvParts.map(p => `<div class="${p.bar}" style="width:${(p.q / u * 100).toFixed(2)}%"></div>`).join('')}</div>`;
+      const partsHtml = `<div class="mt-1 flex flex-col items-end gap-0.5 text-[10px] leading-tight">${lvParts.map(p => `<div class="flex w-full justify-between gap-2"><span class="font-semibold ${p.txt}">${p.name}</span><span class="num font-bold ${p.txt}">${fn(p.q)}</span></div>`).join('')}</div>`;
       return `<td class="px-1.5 py-1.5 text-center"><button type="button" data-prio-cell="${esc(sub)}|${esc(s)}" title="${esc(tip)}" class="w-full rounded-md border px-2 py-1.5 ${worstCls(worst)} ${sel ? 'ring-2 ring-slate-900' : ''} hover:brightness-95">
-        <div class="num font-extrabold text-sm">${fn(u)}</div><div class="text-[10px] font-semibold">${prioLevelInfo(worst).label}</div></button></td>`;
+        <div class="num font-extrabold text-sm text-right">${fn(u)}</div>${barHtml}${partsHtml}</button></td>`;
     }).join('');
     const totS = sumBy(arrS, x => x.qty);
     return `<tr class="border-t">
@@ -10247,7 +10252,7 @@ async function vPrio() {
     <div class="panel-card mb-4 overflow-hidden">
       <div class="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2">
         <span class="text-xs font-bold uppercase tracking-wide text-slate-700">Saldos de compra por temporada</span>
-        <span class="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">Color = peor prioridad de la celda:
+        <span class="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">Cada celda muestra cuánto hay de cada color · el fondo marca el peor:
           <span class="px-1.5 rounded border bg-red-100 border-red-300 text-red-900">Rojo</span>
           <span class="px-1.5 rounded border bg-orange-100 border-orange-300 text-orange-900">Naranja</span>
           <span class="px-1.5 rounded border bg-amber-100 border-amber-300 text-amber-900">Amarillo</span>
