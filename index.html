@@ -2074,6 +2074,7 @@ async function parseExcelFile(file, tipoCompra) {
   });
 
   const colAliases = {
+    'Talla': ['tallasap'],
     'Purchase order no. (35 char)': ['purchaseorderno35char', 'purchaseorderno', 'purchaseorder', 'po', 'ordencompra'],
     'Temporada': ['temporada', 'q', 'season', 'campana'],
     'Canal Inicial': ['canalinicial', 'canal', 'channel'],
@@ -2762,7 +2763,7 @@ async function loadOcPreliminar(file) {
       const temp = norm(getRowVal(o, ['Temporada', 'Season']));
       const cod = norm(getRowVal(o, ['Código', 'Codigo', 'SAP']));
       const col = norm(getRowVal(o, ['Color']));
-      const tal = normTalla(getRowVal(o, ['Talla']));
+      const tal = normTalla(getRowVal(o, ['TALLA SAP', 'Talla SAP', 'Talla']));
       const talM = normTalla(getRowVal(o, ['Talla marca', 'Talla Marca', 'TALLA MARCA'])) || tal;
       const qty = Number(String(getRowVal(o, ['Cantidad', 'QTY']) || 0).replace(',', '.')) || 0;
       const fact = String(getRowVal(o, ['Factura', 'No FACTURA', 'No FACTURA '])).trim();
@@ -2789,7 +2790,7 @@ async function loadOcPreliminar(file) {
         ? rawPrelimPool.filter(r => norm(r['Canal Inicial'] || resolverCanalInicial(r['Referencia compra'], 'Adidas')) === cIniPrelim)
         : rawPrelimPool;
       if (!pool.length || !pool.some(r => r['Cantidad'] > 0)) {
-        unmatched.push({ cod: getRowVal(o, ['Código', 'Codigo', 'SAP']), col: o['Color'], tal: o['Talla'], qty });
+        unmatched.push({ cod: getRowVal(o, ['Código', 'Codigo', 'SAP']), col: o['Color'], tal: tal || o['Talla'], qty });
         continue;
       }
       if (refFinal) {
@@ -2887,7 +2888,7 @@ const OC_FINAL_SIZE_CFG = {
   title: 'OC Final',
   codeAliases: ['Código', 'Codigo', 'SAP'],
   seasonAliases: ['Temporada', 'Season'],
-  sizeAliases: ['Talla', 'TALLA SAP', 'Talla SAP', 'Talla marca', 'Talla Marca', 'TALLA MARCA'],
+  sizeAliases: ['TALLA SAP', 'Talla SAP', 'Talla', 'Talla marca', 'Talla Marca', 'TALLA MARCA'],
   qtyAliases: ['Cantidad', 'QTY', 'LPN DETAIL SIZE VALUE'],
   descAliases: ['Descripción', 'DESCRIPCION', 'Material Description', 'DETALLE'],
   fields: OC_FINAL_PRICE_FIELDS,
@@ -3224,7 +3225,12 @@ async function loadOcFinalProducto(file, opts = {}) {
       const temp = norm(getRowVal(o, ['Temporada', 'Season']));
       const cod = norm(getRowVal(o, ['Código', 'Codigo', 'SAP']));
       const col = norm(getRowVal(o, ['Color']));
-      const tal = normTalla(getRowVal(o, ['Talla', 'TALLA SAP', 'Talla SAP']));
+      // Cruce por TALLA SAP primero (la Matriz guarda la talla SAP en "Talla"). La columna "Talla" de la OC final puede traer
+      // otra talla (ej. TU) y solo se usa si no viene TALLA SAP, o como último recurso.
+      const talSapCol = normTalla(getRowVal(o, ['TALLA SAP', 'Talla SAP']));
+      const talPlainCol = normTalla(getRowVal(o, ['Talla', 'TALLA']));
+      const tal = talSapCol || talPlainCol;
+      const talAlt = (talSapCol && talPlainCol && talPlainCol !== talSapCol) ? talPlainCol : '';
       const talM = normTalla(getRowVal(o, ['Talla marca', 'Talla Marca', 'TALLA MARCA'])) || tal;
       const qty = Number(String(getRowVal(o, ['Cantidad', 'QTY', 'LPN DETAIL SIZE VALUE']) || 0).replace(',', '.')) || 0;
       const fact = norm(getRowVal(o, ['Factura', 'No FACTURA', 'No FACTURA ']));
@@ -3274,7 +3280,10 @@ async function loadOcFinalProducto(file, opts = {}) {
         (fact && tal) ? p24SkuTalFactIndex.get(`${cod}|${tal}|${fact}`) : null,
         (fact && talM) ? p24SkuTalMFactIndex.get(`${cod}|${talM}|${fact}`) : null,
         tal ? p24FallbackIndex.get(`${cod}|${col}|${tal}`) : null,
-        talM ? p24FallbackTalMIndex.get(`${cod}|${col}|${talM}`) : null
+        talM ? p24FallbackTalMIndex.get(`${cod}|${col}|${talM}`) : null,
+        // Último recurso: la columna "Talla" de la OC cuando difiere de TALLA SAP
+        (talAlt && fact) ? p24FactIndex.get(`${cod}|${col}|${talAlt}|${fact}`) : null,
+        talAlt ? p24FallbackIndex.get(`${cod}|${col}|${talAlt}`) : null
       );
 
       // Puntuar cada candidato facturado combinando ID compuesto:
@@ -3314,7 +3323,7 @@ async function loadOcFinalProducto(file, opts = {}) {
       }
 
       if (!pool.length) {
-        unmatched.push({ cod: getRowVal(o, ['Código', 'Codigo', 'SAP']), col: o['Color'], tal: o['Talla'], qty });
+        unmatched.push({ cod: getRowVal(o, ['Código', 'Codigo', 'SAP']), col: o['Color'], tal: tal || o['Talla'], qty });
         continue;
       }
       let rem = qty;
@@ -6790,7 +6799,7 @@ async function loadTiendasFinalDistribution(file) {
 
     for (const o of raw) {
       const cod = norm(getRowVal(o, ['Código', 'Codigo', 'Item Description', 'Material', 'SAP']));
-      const tal = normTalla(getRowVal(o, ['Talla', 'TALLA SAP', 'Talla SAP']));
+      const tal = normTalla(getRowVal(o, ['TALLA SAP', 'Talla SAP', 'Talla']));
       const talM = normTalla(getRowVal(o, ['Talla marca', 'Item Size', 'Grid Value'])) || tal;
       const qty = parseNum(getRowVal(o, ['Cantidad', 'QTY', 'LPN Detail Size Value', 'Delivery Quantity']));
       const refTienda = String(getRowVal(o, ['Referencia compra', 'REFERENCIA COMPRA', 'Referencia compra final', 'CENTRO', 'TIENDA', 'Sucursal', 'Destino']) ?? '').trim().toUpperCase();
@@ -9275,6 +9284,9 @@ async function importJsonBackup(file) {
 // Compras grandes (ej. 250.000 filas): el Excel se divide en varias hojas del MISMO archivo,
 // se arma hoja por hoja (dejando respirar al navegador) y sin escribir celdas vacías para ahorrar memoria.
 const EXCEL_SHEET_MAX_ROWS = 50000;
+// Encabezados visibles en el Excel: "Talla" guarda la talla SAP (convertida con el maestro), se exporta como "Talla SAP".
+// Al volver a cargar el archivo, "Talla SAP" se reconoce como Talla (alias en parseExcelFile).
+const EXPORT_HEADER_LABELS = { 'Talla': 'Talla SAP' };
 async function exportExcelWithCols(rowsToExport, cols, sheetName, fileName) {
   try {
     busy('Generando archivo Excel…');
@@ -9290,7 +9302,7 @@ async function exportExcelWithCols(rowsToExport, cols, sheetName, fileName) {
       await tick();
       const from = s * EXCEL_SHEET_MAX_ROWS, to = Math.min(total, from + EXCEL_SHEET_MAX_ROWS);
       const aoa = new Array(to - from + 1);
-      aoa[0] = effectiveCols;
+      aoa[0] = effectiveCols.map(c => EXPORT_HEADER_LABELS[c] || c);
       for (let i = from; i < to; i++) {
         const r = rowsToExport[i];
         aoa[i - from + 1] = effectiveCols.map(c => { const v = r[c]; return (v === undefined || v === '') ? null : v; });
@@ -14410,14 +14422,15 @@ function drawMx() {
   const totalCantidad = rows.reduce((acc, r) => acc + (Number(r['Cantidad']) || 0), 0);
   const totalValorNeto = rows.reduce((acc, r) => acc + (Number(r['Valor Neto']) || calcValorNeto(r)), 0);
   const pg = rows.slice((S.page - 1) * S.size, S.page * S.size);
-  const headers = ['Detalle compra', 'Régimen', 'Código', 'Descripción', 'Color', 'Talla', 'Etapa', 'Ref. Compra', 'Canal Inicial', 'Canal Final', 'Cant.', 'FOB', 'Valor Neto', 'PVP', 'PVP Final', 'Factura', 'F. Factura', 'Embarque', 'F. Ingreso Emb.'];
+  // "Talla SAP" = talla convertida con el maestro (la que usa el sistema para cruzar); "Talla" = talla marca original del archivo
+  const headers = ['Detalle compra', 'Régimen', 'Código', 'Descripción', 'Color', 'Talla SAP', 'Talla', 'Etapa', 'Ref. Compra', 'Canal Inicial', 'Canal Final', 'Cant.', 'FOB', 'Valor Neto', 'PVP', 'PVP Final', 'Factura', 'F. Factura', 'Embarque', 'F. Ingreso Emb.'];
 
   $('tbl').innerHTML = `
     <div class="bg-white border rounded-lg overflow-auto" style="max-height:calc(100vh - 300px)">
       <table class="w-full text-sm">
         <thead>
           <tr class="text-left text-xs text-slate-600">
-            ${headers.map((h, i) => `<th class="px-3 py-2 whitespace-nowrap ${i >= 10 && i <= 14 ? 'text-right' : ''}">${h}</th>`).join('')}
+            ${headers.map((h, i) => `<th class="px-3 py-2 whitespace-nowrap ${i >= 11 && i <= 15 ? 'text-right' : ''}" ${h === 'Talla SAP' ? 'title="Talla convertida con el maestro de Tallas SAP (se usa para los cruces)"' : h === 'Talla' ? 'title="Talla marca original del archivo"' : ''}>${h}</th>`).join('')}
           </tr>
         </thead>
         <tbody>
@@ -14438,7 +14451,8 @@ function drawMx() {
               <td class="px-3 py-1.5 font-medium"><button type="button" onclick="openSkuTrace('${esc(r['Código'])}')" class="text-indigo-900 font-bold hover:underline cursor-pointer text-left" title="Ver ciclo de vida completo de ${esc(r['Código'])}">${esc(r['Código'])}</button></td>
               <td class="px-3 py-1.5 max-w-[14rem] truncate" title="${esc(r['Descripción'])}">${esc(r['Descripción'])}</td>
               <td class="px-3 py-1.5">${esc(r['Color'])}</td>
-              <td class="px-3 py-1.5">${esc(r['Talla'])}</td>
+              <td class="px-3 py-1.5 font-semibold text-sky-900 bg-sky-50/40">${esc(r['Talla'])}</td>
+              <td class="px-3 py-1.5 text-slate-600">${esc(r['Talla marca'] || r['Talla'])}</td>
               <td class="px-3 py-1.5 whitespace-nowrap">${esc(String(r['Etapa']).split('-')[0])}</td>
               <td class="px-3 py-1.5 text-xs text-slate-500">${esc(r['Referencia compra'])}</td>
               <td class="px-3 py-1.5 font-medium">${esc(r['Canal Inicial'] || '')}</td>
@@ -14458,7 +14472,7 @@ function drawMx() {
         ${rows.length ? `
         <tfoot>
           <tr class="font-semibold text-slate-800 text-sm">
-            <td colspan="10" class="px-3 py-2.5 text-right text-xs uppercase tracking-wider text-slate-500">Totales filtrados:</td>
+            <td colspan="11" class="px-3 py-2.5 text-right text-xs uppercase tracking-wider text-slate-500">Totales filtrados:</td>
             <td class="px-3 py-2.5 num font-bold text-slate-900 text-base">${fn(totalCantidad)}</td>
             <td class="px-3 py-2.5"></td>
             <td class="px-3 py-2.5 num font-bold text-indigo-950 text-base">${fmoney(totalValorNeto)}</td>
