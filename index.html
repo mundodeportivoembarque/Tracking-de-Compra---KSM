@@ -503,12 +503,38 @@ function stageCodeFor(r) {
   if (sub === 'DEPSI') return E5DP;
   return e6CodeOf(r);
 }
+// Palabra antigua de E6 (versiones previas): solo se usa para migrar datos guardados al nombre del estándar
+const LEGACY_E6_WORD = ['NACION', 'ALIZADO'].join('');
+const LEGACY_E6_OBS = new RegExp(LEGACY_E6_WORD + ' DE DEPCO', 'gi');
 // Graba en la línea el código vigente. Devuelve true si cambió.
 function applyStageCode(r) {
   if (!r || typeof r !== 'object') return false;
+  let changed = false;
+  if (typeof r['OBS'] === 'string' && r['OBS'].toUpperCase().includes(LEGACY_E6_WORD)) {
+    r['OBS'] = r['OBS'].replace(LEGACY_E6_OBS, 'ENTREGADO AL CANAL DESDE DEPCO'); changed = true;
+  }
   const next = stageCodeFor(r);
-  if (r['Etapa'] !== next) { r['Etapa'] = next; return true; }
-  return false;
+  if (r['Etapa'] !== next) { r['Etapa'] = next; changed = true; }
+  return changed;
+}
+// Migra los valores guardados con el nombre antiguo de E6 (inventario DEPCO y cierres de mes). Devuelve true si cambió algo.
+function migrateLegacyE6Names() {
+  let changed = false;
+  for (const batch of (S.depcoLpnHistory || [])) {
+    for (const it of (batch && batch.items) || []) {
+      if (it.statusDepco === LEGACY_E6_WORD) { it.statusDepco = 'ENTREGADO'; changed = true; }
+      const oldQty = LEGACY_E6_WORD.toLowerCase() + 'Qty', oldFecha = LEGACY_E6_WORD.toLowerCase() + 'Fecha';
+      if (oldQty in it) { it.entregadoQty = it[oldQty]; delete it[oldQty]; changed = true; }
+      if (oldFecha in it) { it.entregadoFecha = it[oldFecha]; delete it[oldFecha]; changed = true; }
+    }
+  }
+  for (const list of Object.values(S.monthCloses || {})) {
+    for (const c of (Array.isArray(list) ? list : [])) {
+      const stg = c && c.tot && c.tot.stages;
+      if (stg && stg[LEGACY_E6_WORD]) { stg.ENTREGADO = stg[LEGACY_E6_WORD]; delete stg[LEGACY_E6_WORD]; changed = true; }
+    }
+  }
+  return changed;
 }
 // Compatibilidad: antes ajustaba P24 / P30; ahora recalcula el código del estándar
 function fixForwarderStage(r) { return applyStageCode(r); }
@@ -6096,7 +6122,7 @@ async function processDepcoConsolidatedOc(file) {
         items: depcoOnlyItems.map(it => ({
           ...it,
           statusDepco: 'EN DEPCO',
-          nacionalizadoQty: 0
+          entregadoQty: 0
         }))
       });
     }
@@ -6187,7 +6213,7 @@ async function processDepcoConsolidatedOc(file) {
   }
 }
 
-/* ============ NACIONALIZACIÓN PARCIAL DESDE INVENTARIO DEPCO (E4 → E3/E5/E6 + INGRESOS TIENDAS) ============ */
+/* ============ ENTREGA AL CANAL PARCIAL DESDE INVENTARIO DEPCO (E4 → E3/E5/E6 + INGRESOS TIENDAS) ============ */
 /* ============ PASO 3 DEPCO: OC FINAL DEPCO (LPN + TIENDAS) ============
    Une la OC (LPN) - CONSOLIDADO guardada en S.depcoConsolidatedBatches con la distribución final de Tiendas (facturado):
    - Solo líneas IMPORTAR (las NO IMPORTAR se quedan en DEPCO y se excluyen)
@@ -6404,14 +6430,14 @@ async function promptDownloadFinalDepcoOc(preselectEmb = '') {
   await drawSummary();
 }
 
-async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
+async function entregarCanalDesdeDepco(selectedIds, embarqueFilter = '') {
   const hist = S.depcoLpnHistory || [];
   const targets = [];
   for (const batch of hist) {
     for (let idx = 0; idx < batch.items.length; idx++) {
       const it = batch.items[idx];
       const uid = `${batch.id}::${idx}`;
-      if (selectedIds.has(uid) && it.statusDepco !== 'NACIONALIZADO') {
+      if (selectedIds.has(uid) && it.statusDepco !== 'ENTREGADO') {
         targets.push({ batch, it, uid });
       }
     }
@@ -6427,14 +6453,14 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
          <div>
            <label class="block text-xs font-semibold text-slate-700 mb-1">Canal Final de Destino</label>
-           <select id="selDepcoNacCanal" class="border rounded px-2.5 py-1.5 text-sm w-full bg-white font-semibold">
+           <select id="selDepcoEntCanal" class="border rounded px-2.5 py-1.5 text-sm w-full bg-white font-semibold">
              <option value="__ORIGINAL__">Mantener Canal Factura original</option>
              ${channels.map(c => `<option value="${c}">${c}</option>`).join('')}
            </select>
          </div>
          <div>
            <label class="block text-xs font-semibold text-slate-700 mb-1">Fecha de ingreso a CD</label>
-           <input type="date" id="inpDepcoNacFecha" class="border rounded px-2.5 py-1.5 text-sm w-full bg-white" value="${new Date().toISOString().slice(0, 10)}">
+           <input type="date" id="inpDepcoEntFecha" class="border rounded px-2.5 py-1.5 text-sm w-full bg-white" value="${new Date().toISOString().slice(0, 10)}">
          </div>
        </div>
        <label class="flex items-center gap-2 text-xs cursor-pointer pt-1">
@@ -6446,11 +6472,11 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
   );
   if (ch !== 'ok') return;
 
-  const chosenCanal = $('selDepcoNacCanal') ? $('selDepcoNacCanal').value : '__ORIGINAL__';
-  const fechaNac = $('inpDepcoNacFecha') ? $('inpDepcoNacFecha').value.trim() : '';
+  const chosenCanal = $('selDepcoEntCanal') ? $('selDepcoEntCanal').value : '__ORIGINAL__';
+  const fechaEntrega = $('inpDepcoEntFecha') ? $('inpDepcoEntFecha').value.trim() : '';
   const genTiendas = $('chkDepcoGenTiendas') ? $('chkDepcoGenTiendas').checked : true;
 
-  await autoBackupBefore('NACIONALIZAR DESDE DEPCO');
+  await autoBackupBefore('ENTREGAR AL CANAL DESDE DEPCO');
   busy('Entregando al canal desde E4…');
   await tick();
 
@@ -6464,9 +6490,9 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
 
   for (const { it } of targets) {
     const finalDest = chosenCanal === '__ORIGINAL__' ? (it.canalFactura || 'TIENDAS') : chosenCanal;
-    it.statusDepco = 'NACIONALIZADO';
+    it.statusDepco = 'ENTREGADO';
     it.canalFinal = finalDest;
-    it.nacionalizadoFecha = fechaNac;
+    it.entregadoFecha = fechaEntrega;
 
     if (finalDest === 'TIENDAS') {
       tiendasItemsForExport.push({ ...it, canalFinal: 'TIENDAS' });
@@ -6494,8 +6520,8 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
         baseRow['Etapa'] = EP;
         baseRow['Régimen'] = 'DEPCO PARCIAL';
         baseRow['Canal Final'] = finalDest;
-        if (fechaNac) baseRow['Fecha de ingreso embarque'] = fechaNac;
-        baseRow['OBS'] = `NACIONALIZADO DE DEPCO (${it.lpnId || ''})`.trim();
+        if (fechaEntrega) baseRow['Fecha de ingreso embarque'] = fechaEntrega;
+        baseRow['OBS'] = `ENTREGADO AL CANAL DESDE DEPCO (${it.lpnId || ''})`.trim();
         changed.add(baseRow);
       } else {
         const splitRow = { ...baseRow };
@@ -6504,8 +6530,8 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
         splitRow['Etapa'] = EP;
         splitRow['Régimen'] = 'DEPCO PARCIAL';
         splitRow['Canal Final'] = finalDest;
-        if (fechaNac) splitRow['Fecha de ingreso embarque'] = fechaNac;
-        splitRow['OBS'] = `NACIONALIZADO DE DEPCO (${it.lpnId || ''})`.trim();
+        if (fechaEntrega) splitRow['Fecha de ingreso embarque'] = fechaEntrega;
+        splitRow['OBS'] = `ENTREGADO AL CANAL DESDE DEPCO (${it.lpnId || ''})`.trim();
         splitRow['Valor Neto'] = calcValorNeto(splitRow);
 
         baseRow['Cantidad'] = avail - rem;
@@ -6523,7 +6549,7 @@ async function nacionalizarDesdeDepco(selectedIds, embarqueFilter = '') {
     const { tplBySeason, globalTplItems } = getBrandTplCatalogMap('Adidas');
     const refreshedAdidas = await getAllBrandRows('Adidas');
     const buildRes = buildIngresosTiendasConsolidatedRows(tiendasItemsForExport, refreshedAdidas, embNameForExport, sizeLookup, tplBySeason, globalTplItems);
-    const monthIdx = fechaNac ? parseInt(fechaNac.split('-')[1], 10) : (new Date().getMonth() + 1);
+    const monthIdx = fechaEntrega ? parseInt(fechaEntrega.split('-')[1], 10) : (new Date().getMonth() + 1);
     const mName = MESES_ES[(monthIdx >= 1 && monthIdx <= 12 ? monthIdx : 1) - 1].toUpperCase();
     const nextSeq = (S.tiendasConsolHistory || []).filter(h => String(h.month || '').toUpperCase() === mName).length + 1;
     const tUnits = tiendasItemsForExport.reduce((a, x) => a + Number(x.qty || 0), 0);
@@ -6731,7 +6757,7 @@ async function processDepcoInstruction(file) {
     // Marcar los cartones del inventario DEPCO como liberados
     const relKey = new Set(plan.filter(p => p.take.length).map(p => `${p.it.lpnId}|${p.it.codNorm}|${normTalla(p.it.tallaSap)}`));
     for (const b of (S.depcoLpnHistory || [])) for (const it of (b.items || [])) {
-      if (relKey.has(`${it.lpnId}|${norm(it.codigo)}|${normTalla(it.tallaSap)}`)) { it.statusDepco = 'NACIONALIZADO'; it.instruccionRef = ref; it.nacionalizadoFecha = fechaIng; }
+      if (relKey.has(`${it.lpnId}|${norm(it.codigo)}|${normTalla(it.tallaSap)}`)) { it.statusDepco = 'ENTREGADO'; it.instruccionRef = ref; it.entregadoFecha = fechaIng; }
     }
     // Ingresos Tiendas (opcional)
     let tiendasU = 0;
@@ -9246,6 +9272,7 @@ async function importJsonBackup(file) {
         S.brand = data.active.brand;
         S.season = data.active.season;
       }
+      migrateLegacyE6Names();
       await saveMeta();
       await reload();
       busy();
@@ -9874,7 +9901,7 @@ function goNavGroup(key) {
   render();
 }
 /* ============ SUBETAPAS DE LO FACTURADO + PRIORIDADES POR ANTIGÜEDAD ============
-   Ciclo: PENDIENTE (E1) · DROP · FORWARDER · EN TRÁNSITO · DEPCO · TRANS · DEPSI · NACIONALIZADO (con / sin canal final)
+   Ciclo: PENDIENTE (E1) · DROP · FORWARDER · EN TRÁNSITO · DEPCO · TRANS · DEPSI · ENTREGADO (con / sin canal final)
    - La subetapa se CALCULA (no se guarda): no cambia ninguna etapa existente (E1–E7).
    - EN TRÁNSITO depende del estado del embarque (S.shipmentStatus: manual hoy, Calendario/Firebase después).
      Un embarque sin estado registrado se considera arribado (comportamiento anterior).
@@ -9884,7 +9911,7 @@ function goNavGroup(key) {
 const NON_FINAL_CHANNELS = new Set(['TRANS', 'DEPSI', 'DEPCO']);
 /* Modelo de 8 etapas (definido con Planificación):
    E1 Pendiente · E2 Forwarder · E3 En tránsito · E4 Depósito · E5-TR Trans · E5-DP Depsi · E6 Entregado al canal · E7 Drop.
-   Lo que arribó al CD sin Canal Final cuenta como Nacionalizado + alerta "falta cargar OC final" (en la realidad siempre tiene canal). */
+   E6 solo existe con OC final (Canal Final real). Lo que arribó según el Calendario sin OC final sigue en E3 + alerta "falta cargar OC final". */
 const SUBETAPAS = {
   PENDIENTE: { label: 'E1 · Pendiente por facturar', short: 'E1 Pendiente', dot: 'bg-slate-400' },
   FORWARDER: { label: 'E2 · Facturado, en forwarder', short: 'E2 Forwarder', dot: 'bg-amber-500' },
@@ -9892,7 +9919,7 @@ const SUBETAPAS = {
   DEPCO: { label: 'E4 · En depósito comercial', short: 'E4 Depósito', dot: 'bg-indigo-600' },
   TRANS: { label: 'E5-TR · Trans', short: 'E5-TR Trans', dot: 'bg-orange-500' },
   DEPSI: { label: 'E5-DP · Depsi', short: 'E5-DP Depsi', dot: 'bg-violet-500' },
-  NACIONALIZADO: { label: 'E6 · Entregado al canal', short: 'E6 Entregado', dot: 'bg-emerald-500' },
+  ENTREGADO: { label: 'E6 · Entregado al canal', short: 'E6 Entregado', dot: 'bg-emerald-500' },
   DROP: { label: 'E7 · Cancelado por la marca', short: 'E7 Drop', dot: 'bg-rose-400' }
 };
 // Subetapas donde aplica la prioridad (producto facturado que todavía no llegó a su canal final real)
@@ -9921,7 +9948,7 @@ function getShipmentStatus(brand, emb) {
    Lee medeport/embarques del Calendario-Embarques-V2 vía REST (sin librerías):
    { nombre, marca: ADIDAS|REEBOK|ADI_RBK, tipo, estadoArribo: 'YA ARRIBÓ' (vacío = EN TRÁNSITO), fechaArriboCD, customDates.ingreso_cd,
      fechaInstruccion, fechaArriboDepco }  (las dos últimas alimentan la línea de vida de Trazabilidad SKU)
-   - YA ARRIBÓ → ARRIBADO (= nacionalizado) con su fecha de ingreso al CD
+   - YA ARRIBÓ → ARRIBADO con su fecha de ingreso al CD (pasa a E6 cuando tiene OC final)
    - Sin 'YA ARRIBÓ' → EN TRÁNSITO
    - El Calendario manda: reemplaza el estado manual de ese embarque. Embarques que no existen en el Calendario conservan su estado manual. */
 const CALENDAR_FIREBASE_URL = 'https://embarques-mdp-7c49b-default-rtdb.firebaseio.com/medeport/embarques.json';
@@ -10005,7 +10032,7 @@ function hasRealFinalChannel(r) {
   return Boolean(cf) && !NON_FINAL_CHANNELS.has(cf);
 }
 /* Subetapa interna ↔ estándar: PENDIENTE=E1 · FORWARDER=E2 · TRANSITO=E3 (C consumo / D depósito) · DEPCO=E4 (ya arribó)
-   TRANS=E5-TR · DEPSI=E5-DP · NACIONALIZADO=E6 · DROP=E7 */
+   TRANS=E5-TR · DEPSI=E5-DP · ENTREGADO=E6 · DROP=E7 */
 function getRowSubEtapa(r, brand) {
   const s = st(r);
   if (s === 'o') return 'PENDIENTE';
@@ -10020,11 +10047,17 @@ function getRowSubEtapa(r, brand) {
   if (cf === 'DEPCO') return 'DEPCO';
   if (cf === 'TRANS') return 'TRANS';
   if (cf === 'DEPSI') return 'DEPSI';
-  return 'NACIONALIZADO'; // si no tiene Canal Final → isMissingFinalChannel() lo marca como alerta
+  // E6 solo con OC final cargada (Canal Final real). Sin OC final sigue en E3 tránsito a consumo + alerta "falta cargar OC final"
+  if (!cf) return 'TRANSITO';
+  return 'ENTREGADO';
 }
-// Arribó al CD (nacionalizado) pero sin Canal Final: falta cargar la OC final de Producto
+// El embarque ya arribó (Calendario) pero la línea no tiene Canal Final: falta cargar la OC final de Producto (no cuenta en E6)
 function isMissingFinalChannel(r, brand) {
-  return getRowSubEtapa(r, brand) === 'NACIONALIZADO' && !normalizarCanal(r['Canal Final']);
+  if (st(r) !== 'p' || normalizarCanal(r['Canal Final'])) return false;
+  const emb = String(r['EMBARQUE'] || '').trim();
+  if (isForwarderEmb(emb)) return false;
+  const ss = getShipmentStatus(brand || r.brand || brandOfRow(r), emb);
+  return !(ss && ss.estado === 'EN TRANSITO');
 }
 function missingFinalChannelSummary(rows, brand) {
   const byEmb = new Map();
@@ -10045,7 +10078,7 @@ function missingOcFinalAlertHtml(sum) {
   return `<div class="mb-4 p-3 rounded-lg bg-red-50 border border-red-300 text-xs text-red-950 flex flex-wrap items-center justify-between gap-2">
     <div>⚠️ <b>Falta cargar la OC final de Producto:</b> ${fn(sum.units)} u. (${fmoney(sum.fob)}) de embarques que ya arribaron al CD no tienen <b>Canal Final</b> en el tracking.
       <div class="mt-1 flex flex-wrap gap-1">${embs.slice(0, 12).map(([e, q]) => `<span class="px-1.5 py-0.5 rounded bg-white border border-red-200 font-semibold">${esc(e)}: ${fn(q)} u.</span>`).join('')}${embs.length > 12 ? `<span class="text-red-700">y ${fn(embs.length - 12)} más</span>` : ''}</div>
-      <div class="mt-1 text-[11px] text-red-800">Cuentan como ingresado al CD, pero el canal final y el fill rate a canal no se pueden confirmar hasta subir la OC.</div>
+      <div class="mt-1 text-[11px] text-red-800">Siguen en <b>E3 · En tránsito</b> y no cuentan en <b>E6 Entregado al canal</b> ni en el fill rate a canal final hasta que subas su OC final.</div>
     </div>
     <button type="button" class="btn !bg-red-700 !text-white !border-red-700 !text-xs shrink-0" onclick="$('fOcFinal').click()">Cargar OC Final</button>
   </div>`;
@@ -10999,7 +11032,7 @@ function intercoTargetChannel(conceptoRaw) {
 /* ============ CUADRE DE SALDOS (reemplaza el cuadre manual en Excel) ============
    Identidad por temporada y SKU:
      COMPRA REGISTRADA = E1 Pendiente + E2 Forwarder + E3 En tránsito + E4 Depósito + E5-TR Trans + E5-DP Depsi + E6 Entregado + E7 Drop
-     (arribado sin canal final = Nacionalizado + alerta "falta cargar OC final")
+     (arribado sin OC final = sigue en E3 + alerta "falta cargar OC final")
    - "Compra registrada" sale del LIBRO DE COMPRA (S.purchaseLedger[Marca|Temporada]): se alimenta solo al cargar la compra
      inicial, anexos y compras extra (y resta al borrar compras extra). Temporadas antiguas (p. ej. FW26) se abren con una
      APERTURA que toma los saldos del día como punto de partida.
@@ -11007,7 +11040,7 @@ function intercoTargetChannel(conceptoRaw) {
    - Además compara lo FACTURADO POR LA MARCA (Detalle de Facturación) contra lo registrado en el tracking para las mismas
      facturas: la diferencia positiva es mercadería facturada sin saldo de compra (compra extra pendiente / sobre-envío).
    - CIERRE DE MES: guarda una foto por subetapa y por SKU para comparar contra el mes siguiente. */
-const CUADRE_STAGES = ['PENDIENTE', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NACIONALIZADO', 'DROP'];
+const CUADRE_STAGES = ['PENDIENTE', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'ENTREGADO', 'DROP'];
 
 function getLedger(key) {
   if (!S.purchaseLedger || typeof S.purchaseLedger !== 'object') S.purchaseLedger = {};
@@ -11120,7 +11153,7 @@ async function computeCuadre(brand, season) {
     if (!byCanal.has(cl)) byCanal.set(cl, Object.fromEntries(CUADRE_STAGES.map(k => [k, 0])));
     byCanal.get(cl)[sub] += q;
     if (PRIO_SUBETAPAS.includes(sub)) byAlert[computeRowPriority(r, today).level] += q;
-    if (sub === 'NACIONALIZADO' || sub === 'TRANS' || sub === 'DEPSI') {
+    if (sub === 'ENTREGADO' || sub === 'TRANS' || sub === 'DEPSI') {
       const d = fdate(r['Fecha de ingreso embarque']);
       if (/^\d{4}-\d{2}/.test(d)) {
         const m = d.slice(0, 7);
@@ -11338,7 +11371,7 @@ async function vCuadre() {
     const prev = closes[i + 1];
     const ct2 = c.tot || {};
     const st2 = k => (ct2.stages && ct2.stages[k] ? ct2.stages[k].u : 0);
-    const nac = st2('NACIONALIZADO'), pend = st2('PENDIENTE');
+    const e6 = st2('ENTREGADO'), pend = st2('PENDIENTE');
     const delta = (a, b) => { if (b === null) return ''; const d = a - b; return d ? `<span class="text-[10px] ${d > 0 ? 'text-emerald-700' : 'text-rose-700'}">${d > 0 ? '+' : ''}${fn(d)}</span>` : '<span class="text-[10px] text-slate-400">=</span>'; };
     const pst = k => prev && prev.tot && prev.tot.stages && prev.tot.stages[k] ? prev.tot.stages[k].u : (prev ? 0 : null);
     return `<tr data-cq-close="${esc(c.id)}" class="border-t cursor-pointer hover:bg-slate-50">
@@ -11347,7 +11380,7 @@ async function vCuadre() {
       <td class="px-2.5 py-1.5 num">${fn(ct2.compra || 0)}</td>
       <td class="px-2.5 py-1.5 num">${fn(ct2.total || 0)}</td>
       <td class="px-2.5 py-1.5 num">${fn(pend)} ${delta(pend, pst('PENDIENTE'))}</td>
-      <td class="px-2.5 py-1.5 num">${fn(nac)} ${delta(nac, pst('NACIONALIZADO'))}</td>
+      <td class="px-2.5 py-1.5 num">${fn(e6)} ${delta(e6, pst('ENTREGADO'))}</td>
       <td class="px-2.5 py-1.5 num">${fn(ct2.diffSkus || 0)}</td>
       <td class="px-2.5 py-1.5 text-indigo-700 text-[11px] font-semibold whitespace-nowrap">Comparar con hoy →</td>
     </tr>`;
@@ -11702,10 +11735,10 @@ function getDashInitialChannelGroup(r) {
 }
 
 /* Subetapas del Dashboard = las mismas 8 etapas del Cuadre de Saldos y Prioridades (getRowSubEtapa):
-   10a · fw (E2) · transito (E3) · depco · trans · depsi · nac · drop. Compra canal / extra es un filtro, no una etapa. */
-const DASH_SUB_FROM_SUBETAPA = { PENDIENTE: '10a', NACIONALIZADO: 'nac', TRANS: 'trans', DEPSI: 'depsi', TRANSITO: 'transito', FORWARDER: 'fw', DEPCO: 'depco', DROP: 'drop' };
-const DASH_ARRIVED_SUBS = new Set(['nac', 'trans', 'depsi']);                  // ya arribó al CD (nacionalizado)
-const DASH_BILLED_NO_FINAL = ['fw', 'transito', 'depco', 'trans', 'depsi'];     // facturado sin canal final real
+   10a (E1) · fw (E2) · transito (E3) · depco (E4) · trans (E5-TR) · depsi (E5-DP) · e6 (E6) · drop (E7). Compra canal / extra es un filtro, no una etapa. */
+const DASH_SUB_FROM_SUBETAPA = { PENDIENTE: '10a', ENTREGADO: 'e6', TRANS: 'trans', DEPSI: 'depsi', TRANSITO: 'transito', FORWARDER: 'fw', DEPCO: 'depco', DROP: 'drop' };
+const DASH_ARRIVED_SUBS = new Set(['e6', 'trans', 'depsi']);                  // ya ingresó al CD con OC final (E6) o en bodega temporal (E5)
+const DASH_BILLED_SUBS = ['fw', 'transito', 'depco', 'trans', 'depsi', 'e6'];   // facturado por la marca (E2 a E6)
 function getDashSubStage(r) {
   return DASH_SUB_FROM_SUBETAPA[getRowSubEtapa(r, r.brand || S.brand)] || 'drop';
 }
@@ -11741,7 +11774,7 @@ function getDashSubAtCutoff(r, sub, cutoffYear, cutoffMonth) {
       const emb = String(r['EMBARQUE'] || '').trim().toUpperCase();
       return (!emb || emb === 'FORWARDER') ? 'fw' : 'transito';
     }
-    if (sub === 'nac' && Array.isArray(r.movimientos)) {
+    if (sub === 'e6' && Array.isArray(r.movimientos)) {
       // Primer movimiento posterior al cierre: si salió de TRANS/DEPSI, al cierre seguía en esa bodega (MAYORISTA→concepto sigue E6)
       const firstAfter = r.movimientos.find(m => m && m.tipo === 'INTERCOMPANY' && m.fecha && after(m.fecha));
       if (firstAfter && (firstAfter.de === 'TRANS' || firstAfter.de === 'DEPSI')) return firstAfter.de === 'DEPSI' ? 'depsi' : 'trans';
@@ -12056,12 +12089,17 @@ function exportDashSummaryExcel() {
       s.label, s.desc, s.units, Math.round(s.fob * 100) / 100, s.pctUnitsStr, s.pctFobStr
     ])
   ];
-  const crossHeader = first => [first, 'Total Comprado (Unid.)', 'Total Comprado ($)', 'E6 Entregado al canal (Unid.)', 'E6 Entregado al canal ($)',
-    'Facturado sin canal final (Unid.)', 'Facturado sin canal final ($)', 'E2 Forwarder (Unid.)', 'E3 En tránsito (Unid.)', 'DEPCO (Unid.)', 'TRANS (Unid.)', 'DEPSI (Unid.)',
-    'Pendiente E1 (Unid.)', 'Pendiente E1 ($)', 'DROP (Unid.)', 'DROP ($)'];
-  const crossRow = g => [g.name, g.totU, Math.round(g.totF * 100) / 100, g.nacU, Math.round(g.nacF * 100) / 100,
-    g.factSinU, Math.round(g.factSinF * 100) / 100, g.fwU, g.transitoU, g.depU, g.transU, g.depsiU,
-    g.s10U, Math.round(g.s10F * 100) / 100, g.dropU, Math.round(g.dropF * 100) / 100];
+  const crossHeader = first => [first, 'Unidades compradas', 'Compra ($)', 'E2–E6 Facturado por la marca (Unid.)', 'E2–E6 Facturado por la marca ($)',
+    'E2 Facturado en forwarder (Unid.)', 'E3 En tránsito (Unid.)', 'E4 En depósito comercial (Unid.)', 'E5-TR Trans (Unid.)', 'E5-DP Depsi (Unid.)',
+    'E6 Entregado al canal (Unid.)', 'E6 Entregado al canal ($)',
+    'E1 Pendiente por facturar (Unid.)', 'E1 Pendiente por facturar ($)', 'E7 Cancelado por la marca (Unid.)', 'E7 Cancelado por la marca ($)',
+    'Fill rate facturado (Unid.)', 'Fill rate a canal final (Unid.)'];
+  const pctOf = (a, b) => b ? Math.round(a / b * 1000) / 10 : 0;
+  const crossRow = g => [g.name, g.totU, Math.round(g.totF * 100) / 100, g.factU, Math.round(g.factF * 100) / 100,
+    g.fwU, g.transitoU, g.depU, g.transU, g.depsiU,
+    g.e6U, Math.round(g.e6F * 100) / 100,
+    g.s10U, Math.round(g.s10F * 100) / 100, g.dropU, Math.round(g.dropF * 100) / 100,
+    pctOf(g.factU, g.totU), pctOf(g.e6U, g.totU)];
   const aoaCanalGroups = [crossHeader('Agrupación Canal Inicial'), ...canalGroupBreakdown.map(crossRow)];
   const aoaGroups = [crossHeader('Grupo'), ...groupBreakdown.map(crossRow)];
   const aoaCanals = [crossHeader('Canal'), ...canalBreakdown.map(crossRow)];
@@ -12214,7 +12252,7 @@ async function vDash() {
   df.canalMode = 'effective'; // el selector de modo de canal se retiró del Dashboard (rediseño aprobado)
   if (!['cgrp', 'grp', 'cini'].includes(df.avanceBy)) df.avanceBy = 'cgrp';
   // Filtros de etapa de la versión anterior (p24_emb, p24_fw…) ya no existen: se limpian
-  const VALID_DASH_ETAPAS = ['', 'fact_sin_canal', 'bodegas', '10a', 'fw', 'transito', 'depco', 'trans', 'depsi', 'nac', 'drop'];
+  const VALID_DASH_ETAPAS = ['', 'facturado', 'bodegas','10a', 'fw', 'transito', 'depco', 'trans', 'depsi', 'e6', 'drop'];
   if (!VALID_DASH_ETAPAS.includes(df.etapa || '')) df.etapa = '';
   if (df.canalGroup === 'FRANQUICIA') df.canalGroup = 'TIENDAS FRANQUICIA'; // nombres del catálogo de canales
   if (df.canalGroup === 'WHOLESALE') df.canalGroup = 'MAYORISTA';
@@ -12285,7 +12323,7 @@ async function vDash() {
     }
 
     if (df.etapa) {
-      if (df.etapa === 'fact_sin_canal') { if (!DASH_BILLED_NO_FINAL.includes(effSub)) continue; }
+      if (df.etapa === 'facturado') { if (!DASH_BILLED_SUBS.includes(effSub)) continue; }
       else if (df.etapa === 'bodegas') { if (effSub !== 'trans' && effSub !== 'depsi') continue; }
       else if (effSub !== df.etapa) continue;
     }
@@ -12298,7 +12336,7 @@ async function vDash() {
   let priceAlerts = 0, priceAlertUnits = 0;
 
   // Acumuladores por subetapa (mismas del Cuadre de Saldos)
-  const DASH_SUB_KEYS = ['10a', 'fw', 'transito', 'depco', 'trans', 'depsi', 'nac', 'drop'];
+  const DASH_SUB_KEYS = ['10a', 'fw', 'transito', 'depco', 'trans', 'depsi', 'e6', 'drop'];
   const subStats = Object.fromEntries(DASH_SUB_KEYS.map(k => [k, { units: 0, fob: 0 }]));
   const sumSubs = (keys, f) => keys.reduce((a, k) => a + subStats[k][f], 0);
 
@@ -12309,14 +12347,14 @@ async function vDash() {
   const cIniMap = new Map();
   const addCross =(map, key, sub, q, vn) => {
     if (!map.has(key)) {
-      map.set(key, { name: key, totU: 0, totF: 0, nacU: 0, nacF: 0, factSinU: 0, factSinF: 0, s10U: 0, s10F: 0, dropU: 0, dropF: 0,
+      map.set(key, { name: key, totU: 0, totF: 0, e6U: 0, e6F: 0, factU: 0, factF: 0, s10U: 0, s10F: 0, dropU: 0, dropF: 0,
         fwU: 0, transitoU: 0, depU: 0, transU: 0, depsiU: 0 });
     }
     const it = map.get(key);
     it.totU += q; it.totF += vn;
-    if (sub === 'nac') { it.nacU += q; it.nacF += vn; }
-    else if (DASH_BILLED_NO_FINAL.includes(sub)) {
-      it.factSinU += q; it.factSinF += vn;
+    if (DASH_BILLED_SUBS.includes(sub)) { it.factU += q; it.factF += vn; }
+    if (sub === 'e6') { it.e6U += q; it.e6F += vn; }
+    else if (DASH_BILLED_SUBS.includes(sub)) {
       if (sub === 'fw') it.fwU += q;
       else if (sub === 'transito') it.transitoU += q;
       else if (sub === 'depco') it.depU += q;
@@ -12354,25 +12392,29 @@ async function vDash() {
     addCross(cIniMap, getDashRowCanal(r, 'initial'), effSub, q, vn);
   }
 
-  // Fill rate a canal final real (la tarjeta del lado muestra lo que está en E4 depósito comercial)
-  const nacUnits = subStats.nac.units, fobNac = subStats.nac.fob;
+  // Fill rate a canal final (E6 / compra) y fill rate facturado por la marca (E2–E6 / compra), en unidades y en dólares
+  const e6Units = subStats.e6.units, fobE6 = subStats.e6.fob;
   const o = subStats['10a'].units, fobO = subStats['10a'].fob;
   const d = subStats.drop.units, fobD = subStats.drop.fob;
-  const factSinU = sumSubs(DASH_BILLED_NO_FINAL, 'units'), factSinF = sumSubs(DASH_BILLED_NO_FINAL, 'fob');
-  const fr = t ? (nacUnits / t * 100).toFixed(1) : '0.0';
-  const frMoney = fobT ? (fobNac / fobT * 100).toFixed(1) : '0.0';
+  const factU = sumSubs(DASH_BILLED_SUBS, 'units'), factF = sumSubs(DASH_BILLED_SUBS, 'fob');
+  const fr = t ? (e6Units / t * 100).toFixed(1) : '0.0';
+  const frMoney = fobT ? (fobE6 / fobT * 100).toFixed(1) : '0.0';
+  const frFact = t ? (factU / t * 100).toFixed(1) : '0.0';
+  const frFactMoney = fobT ? (factF / fobT * 100).toFixed(1) : '0.0';
   const hasActiveFilters = Boolean(df.grupo || df.canalGroup || df.canal || df.etapa || df.detalle || df.month || df.year);
 
   const DASH_STAGE_DEFS = [
     { key: '10a', color: '#94a3b8', dot: 'bg-slate-400', badgeCls: 'bg-slate-50 text-slate-800 border-slate-200', label: 'E1 · Pendiente por facturar', desc: 'Comprado, la marca aún no factura (compra canal + compra extra)' },
     { key: 'fw', color: '#f59e0b', dot: 'bg-amber-500', badgeCls: 'bg-amber-50 text-amber-900 border-amber-200', label: 'E2 · Facturado, en forwarder', desc: 'Facturado por la marca, en bodega de Panamá sin embarque' },
-    { key: 'transito', color: '#0ea5e9', dot: 'bg-sky-500', badgeCls: 'bg-sky-50 text-sky-900 border-sky-200', label: 'E3 · En tránsito', desc: 'Con embarque asignado, aún no arriba (Calendario). E3-C a consumo · E3-D a depósito comercial' },
+    { key: 'transito', color: '#0ea5e9', dot: 'bg-sky-500', badgeCls: 'bg-sky-50 text-sky-900 border-sky-200', label: 'E3 · En tránsito', desc: 'Con embarque asignado, aún no arriba (Calendario) o arribó sin OC final cargada. E3-C a consumo · E3-D a depósito comercial' },
     { key: 'depco', color: '#4f46e5', dot: 'bg-indigo-600', badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200', label: 'E4 · En depósito comercial', desc: 'Arribó al depósito aduanero, pendiente de Instrucción DEPCO' },
     { key: 'trans', color: '#f97316', dot: 'bg-orange-500', badgeCls: 'bg-orange-50 text-orange-900 border-orange-200', label: 'E5-TR · Trans', desc: 'Ingresó al CD en bodega temporal; sale con archivo intercompany' },
     { key: 'depsi', color: '#8b5cf6', dot: 'bg-violet-500', badgeCls: 'bg-violet-50 text-violet-900 border-violet-200', label: 'E5-DP · Depsi', desc: 'Ingresó al CD en depósito simple; sale con archivo intercompany' },
-    { key: 'nac', color: '#16a34a', dot: 'bg-emerald-600', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200', label: 'E6 · Entregado al canal', desc: 'Arribó al CD (Calendario: YA ARRIBÓ) y está asignado a su canal final real (tienda, Key Account o mayorista), listo para la venta. Incluye lo que salió de TRANS/DEPSI con intercompany.' },
+    { key: 'e6', color: '#16a34a', dot: 'bg-emerald-600', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200', label: 'E6 · Entregado al canal', desc: 'Con OC final cargada: asignado a su canal final real (tienda, Key Account o mayorista), listo para la venta. Incluye lo que salió de TRANS/DEPSI con intercompany. Sin OC final no hay unidades en E6.' },
     { key: 'drop', color: '#be123c', dot: 'bg-rose-700', badgeCls: 'bg-rose-50 text-rose-900 border-rose-200', label: 'E7 · Cancelado por la marca', desc: 'Unidades que la marca no entregará' }
   ];
+  const dashEtapaLabel = k => (DASH_STAGE_DEFS.find(x => x.key === k) || {}).label
+    || (k === 'facturado' ? 'E2–E6 · Facturado por la marca' : k === 'bodegas' ? 'E5 · Trans + Depsi' : k);
   const stageTableItems = DASH_STAGE_DEFS.map(def => ({ ...def, units: subStats[def.key].units, fob: subStats[def.key].fob })).map(item => ({
     ...item,
     pctUnits: t > 0 ? (item.units / t) * 100 : 0,
@@ -12381,7 +12423,6 @@ async function vDash() {
     pctFobStr: fobT > 0 ? ((item.fob / fobT) * 100).toFixed(1) + '%' : '0.0%'
   }));
 
-  const saldoActivoUnits = factSinU, saldoActivoFob = factSinF;
 
   const groupOrder = ['KEY ACCOUNT', 'TIENDAS FRANQUICIA', 'MAYORISTA', 'MARKETING', 'PROVEEDOR', 'OTROS / SIN CANAL'];
   const canalGroupBreakdown = [...cGrpMap.values()].sort((a, b) => {
@@ -12403,7 +12444,7 @@ async function vDash() {
     df.grupo ? `Grupo: ${df.grupo}` : 'Todos los grupos',
     df.canalGroup ? `Agrup. Canal Inicial: ${df.canalGroup}` : 'Todas las agrupaciones',
     df.canal ? `Canal (${df.canalMode === 'initial' ? 'Inicial' : df.canalMode === 'final' ? 'Final' : 'Efectivo'}): ${df.canal}` : 'Todos los canales',
-    df.etapa ? `Etapa: ${(DASH_STAGE_DEFS.find(x => x.key === df.etapa) || {}).label || (df.etapa === 'fact_sin_canal' ? 'Facturado sin canal final' : df.etapa === 'bodegas' ? 'TRANS + DEPSI' : df.etapa)}` : 'Todas las etapas',
+    df.etapa ? `Etapa: ${dashEtapaLabel(df.etapa)}` : 'Todas las etapas',
     df.detalle ? `Detalle: ${df.detalle}` : 'Compra canal + extra'
   ].join(' · ');
 
@@ -12532,13 +12573,13 @@ async function vDash() {
 
   const fmtGapVal = v => chartMetric === 'fob' ? fmoney(Math.abs(v)) : `${fn(Math.abs(v))} unid.`;
 
-  // Embudo único por etapa: E1 → facturado sin canal final (5 subetapas) → nacionalizado → DROP
+  // Embudo único por etapa: E1 → E2 → E3 → E4 → E5-TR → E5-DP → E6 → E7
   const stageByKey = Object.fromEntries(stageTableItems.map(i => [i.key, i]));
-  const funnelRow = (item, opts = {}) => {
+  const funnelRow = (item) => {
     const isSelected = df.etapa === item.key;
     return `
-      <tr class="border-t cursor-pointer transition ${isSelected ? 'bg-indigo-50/80 font-semibold' : (opts.sub ? 'bg-amber-50/30 hover:bg-amber-50' : 'hover:bg-slate-50')}" onclick="S.dashF.etapa = (S.dashF.etapa === '${item.key}' ? '' : '${item.key}'); vDash();" title="Clic para filtrar el Dashboard por esta etapa">
-        <td class="px-4 py-2 whitespace-nowrap ${opts.sub ? 'pl-9' : ''}">
+      <tr class="border-t cursor-pointer transition ${isSelected ? 'bg-indigo-50/80 font-semibold' : 'hover:bg-slate-50'}" onclick="S.dashF.etapa = (S.dashF.etapa === '${item.key}' ? '' : '${item.key}'); vDash();" title="Clic para filtrar el Dashboard por esta etapa">
+        <td class="px-4 py-2 whitespace-nowrap">
           <span class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-md border text-xs font-bold ${item.badgeCls}">
             <span class="w-2 h-2 rounded-full ${item.dot}"></span>${esc(item.label)}
           </span>
@@ -12550,26 +12591,54 @@ async function vDash() {
         <td class="px-4 py-2 num text-xs font-semibold text-slate-600">${item.pctFobStr}</td>
       </tr>`;
   };
-  const factSinSel = df.etapa === 'fact_sin_canal';
-  const funnelHtml = [
-    funnelRow(stageByKey['10a']),
-    `<tr class="border-t cursor-pointer ${factSinSel ? 'bg-indigo-50/80' : 'bg-amber-50/70 hover:bg-amber-100/70'}" onclick="S.dashF.etapa = (S.dashF.etapa === 'fact_sin_canal' ? '' : 'fact_sin_canal'); vDash();" title="Clic para filtrar todo lo facturado sin canal final">
-       <td class="px-4 py-2 whitespace-nowrap"><span class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-md border text-xs font-extrabold bg-amber-100 text-amber-950 border-amber-300"><i data-lucide="chevron-down" class="w-3.5 h-3.5"></i>Facturado sin canal final</span></td>
-       <td class="px-4 py-2 text-xs text-amber-900 font-semibold">Inventario inmovilizado: ya facturado por la marca y aún sin canal final real</td>
-       <td class="px-4 py-2 num font-extrabold text-amber-950">${fn(factSinU)}</td>
-       <td class="px-4 py-2 num text-xs font-bold text-amber-900">${t ? (factSinU / t * 100).toFixed(1) : '0.0'}%</td>
-       <td class="px-4 py-2 num font-mono font-extrabold text-amber-950">${fmoney(factSinF)}</td>
-       <td class="px-4 py-2 num text-xs font-bold text-amber-900">${fobT ? (factSinF / fobT * 100).toFixed(1) : '0.0'}%</td>
-     </tr>`,
-    ...DASH_BILLED_NO_FINAL.map(k => funnelRow(stageByKey[k], { sub: true })),
-    funnelRow(stageByKey.nac),
-    funnelRow(stageByKey.drop)
+  const funnelHtml = DASH_STAGE_DEFS.map(s => funnelRow(stageByKey[s.key])).join('');
+
+  // Tarjetas por etapa (Resumen): cada una filtra el Dashboard al hacer clic
+  const pctStr = (a, b) => b ? (a / b * 100).toFixed(1) + '%' : '0.0%';
+  const stageCard = (key, label, units, fob, sub, accent, extraHtml = '') => {
+    const sel = key && df.etapa === key;
+    const click = key ? `onclick="S.dashF.etapa = (S.dashF.etapa === '${key}' ? '' : '${key}'); vDash();" title="Clic para filtrar el Resumen por esta etapa"` : '';
+    return `<div class="flex flex-col gap-2">
+      <div class="kpi-card flex flex-col justify-between border-l-4 ${accent} ${key ? 'cursor-pointer hover:shadow-md transition' : ''} ${sel ? 'ring-2 ring-indigo-500' : ''}" ${click}>
+        <div>
+          <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 leading-tight min-h-[2.2em]">${label}</div>
+          <div class="text-2xl font-extrabold text-slate-900 mt-1.5 num">${fn(units)}</div>
+          <div class="text-[11px] text-slate-500 mt-0.5">${sub}</div>
+        </div>
+        <div class="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+          <span class="text-slate-400 font-medium">Valor FOB</span>
+          <span class="font-mono font-semibold text-slate-800 num">${fmoney(fob)}</span>
+        </div>
+      </div>
+      ${extraHtml}
+    </div>`;
+  };
+  const fillRateBox = (title, pu, pf, cls) => `<div class="rounded-lg border px-3 py-2 ${cls}">
+      <div class="text-[10px] font-extrabold uppercase tracking-wider">${title}</div>
+      <div class="flex items-end justify-between gap-2 mt-1">
+        <div><div class="text-lg font-extrabold num leading-none">${pu}%</div><div class="text-[10px] opacity-80">unidades</div></div>
+        <div class="text-right"><div class="text-lg font-extrabold num leading-none">${pf}%</div><div class="text-[10px] opacity-80">dólares</div></div>
+      </div>
+    </div>`;
+  const e5U = subStats.trans.units + subStats.depsi.units, e5F = subStats.trans.fob + subStats.depsi.fob;
+  const stageCardsHtml = [
+    stageCard('', 'Unidades compradas', t, fobT, selMonthNum > 0 ? esc(monthLabelStr) : 'Total temporada', 'border-l-slate-700'),
+    stageCard('facturado', 'E2–E6 · Unidades facturadas por la marca', factU, factF, pctStr(factU, t) + ' de la compra', 'border-l-sky-700',
+      fillRateBox('Fill rate facturado por la marca', frFact, frFactMoney, 'bg-sky-50 border-sky-200 text-sky-950')),
+    stageCard('fw', 'E2 · Facturado en forwarder', subStats.fw.units, subStats.fw.fob, pctStr(subStats.fw.units, t) + ' de la compra', 'border-l-amber-500'),
+    stageCard('transito', 'E3 · En tránsito', subStats.transito.units, subStats.transito.fob, pctStr(subStats.transito.units, t) + ' de la compra', 'border-l-sky-500'),
+    stageCard('depco', 'E4 · En depósito comercial', subStats.depco.units, subStats.depco.fob, pctStr(subStats.depco.units, t) + ' · pendiente de Instrucción DEPCO', 'border-l-indigo-600'),
+    stageCard('e6', 'E6 · Entregado al canal final', e6Units, fobE6, pctStr(e6Units, t) + ' de la compra', 'border-l-emerald-600',
+      fillRateBox('Fill rate a canal final', fr, frMoney, 'bg-emerald-50 border-emerald-200 text-emerald-950')),
+    stageCard('bodegas', 'E5 · Trans – Depsi', e5U, e5F, `TR ${fn(subStats.trans.units)} · DP ${fn(subStats.depsi.units)}`, 'border-l-orange-500'),
+    stageCard('drop', 'E7 · Cancelado por la marca (drops)', d, fobD, pctStr(d, t) + ' de la compra', 'border-l-rose-600'),
+    stageCard('10a', 'E1 · Pendiente por facturar', o, fobO, pctStr(o, t) + ' · compromiso de pago', 'border-l-slate-400')
   ].join('');
 
   // Avance por agrupación de canal inicial / grupo / canal inicial, ordenado de menor a mayor fill rate
   const AVANCE_OPTS = { cgrp: { label: 'Agrup. canal inicial', map: cGrpMap, field: 'canalGroup' }, grp: { label: 'Grupo de producto', map: grpMap, field: 'grupo' }, cini: { label: 'Canal inicial', map: cIniMap, field: '' } };
   const avOpt = AVANCE_OPTS[df.avanceBy];
-  const avanceRows = [...avOpt.map.values()].map(x => ({ ...x, fill: x.totU ? x.nacU / x.totU * 100 : 0 }))
+  const avanceRows = [...avOpt.map.values()].map(x => ({ ...x, fill: x.totU ? x.e6U / x.totU * 100 : 0 }))
     .sort((a, b) => a.fill - b.fill || b.totU - a.totU);
   const avanceHtml = avanceRows.map(x => {
     const clickable = !!avOpt.field;
@@ -12579,15 +12648,15 @@ async function vDash() {
     return `<tr class="border-t ${clickable ? 'cursor-pointer' : ''} ${selected ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" ${onclick}>
       <td class="px-3 py-2 font-bold text-slate-900 whitespace-nowrap">${esc(x.name)}</td>
       <td class="px-3 py-2 num font-bold">${fn(x.totU)}</td>
-      <td class="px-3 py-2 num text-emerald-800 font-semibold">${fn(x.nacU)}</td>
-      <td class="px-3 py-2 num text-orange-700 font-semibold">${fn(x.factSinU)}</td>
+      <td class="px-3 py-2 num text-sky-800 font-semibold">${fn(x.factU)}</td>
+      <td class="px-3 py-2 num text-emerald-800 font-semibold">${fn(x.e6U)}</td>
       <td class="px-3 py-2 num text-amber-800">${fn(x.s10U)}</td>
       <td class="px-3 py-2 num text-rose-800">${fn(x.dropU)}</td>
       <td class="px-3 py-2 w-44"><div class="flex items-center gap-2"><div class="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden"><div class="h-full ${fillCls}" style="width:${Math.min(100, x.fill).toFixed(1)}%"></div></div><span class="num font-bold text-slate-900 w-12 text-right">${x.fill.toFixed(1)}%</span></div></td>
     </tr>`;
   }).join('') || '<tr><td colspan="7" class="p-6 text-center text-slate-400">Sin datos.</td></tr>';
 
-  const stageChipLabel = df.etapa ? ((DASH_STAGE_DEFS.find(x => x.key === df.etapa) || {}).label || (df.etapa === 'fact_sin_canal' ? 'Facturado sin canal final' : df.etapa === 'bodegas' ? 'TRANS + DEPSI' : df.etapa)) : '';
+  const stageChipLabel = df.etapa ? dashEtapaLabel(df.etapa) : '';
   const fmtChartCell = v => v > 0 ? (chartMetric === 'fob' ? '$' + Math.round(v).toLocaleString('es') : fn(v)) : '—';
 
   $('view').innerHTML = `
@@ -12665,13 +12734,9 @@ async function vDash() {
     </div>
 
     <!-- KPIs principales -->
-    <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
-      ${kpi('Unidades compradas', fn(t), selMonthNum > 0 ? monthLabelStr : 'Total temporada', '', fobT)}
-      ${kpi('E6 Entregado al canal', fn(nacUnits), 'Arribado al CD y en su canal final real', 'border-l-4 border-l-green-600', fobNac)}
-      ${kpi('Fill rate a canal final', fr + '%', 'FOB: ' + frMoney + '% · solo canal final real', 'emerald')}
-      ${kpi('E4 En depósito comercial', fn(subStats.depco.units), (t ? (subStats.depco.units / t * 100).toFixed(1) : '0.0') + '% de la compra · pendiente de Instrucción DEPCO', 'border-l-4 border-l-indigo-600', subStats.depco.fob)}
-      ${kpi('Pendiente por facturar (E1)', fn(o), 'Compromiso de pago', 'border-l-4 border-l-amber-500', fobO)}
-      ${kpi('DROP', fn(d), 'No entregado por la marca', 'border-l-4 border-l-red-600', fobD)}
+    ${missingOcFinalAlertHtml(missingFinalChannelSummary(S.rows, S.brand))}
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-5 items-start">
+      ${stageCardsHtml}
     </div>
 
     <!-- Embudo único por etapa -->
@@ -12728,11 +12793,11 @@ async function vDash() {
             <tr class="bg-slate-50 text-slate-600 border-b">
               <th class="px-3 py-2 text-left font-semibold">${esc(avOpt.label)}</th>
               <th class="px-3 py-2 text-right font-semibold">Compra (u.)</th>
-              <th class="px-3 py-2 text-right font-semibold text-emerald-800">Nac. canal final</th>
-              <th class="px-3 py-2 text-right font-semibold text-orange-700" title="Forwarder + En tránsito + DEPCO + TRANS + DEPSI">Fact. sin canal</th>
-              <th class="px-3 py-2 text-right font-semibold text-amber-800">E1</th>
-              <th class="px-3 py-2 text-right font-semibold text-rose-800">DROP</th>
-              <th class="px-3 py-2 text-right font-semibold">Fill rate</th>
+              <th class="px-3 py-2 text-right font-semibold text-sky-800" title="E2 + E3 + E4 + E5 + E6">E2–E6 Facturado</th>
+              <th class="px-3 py-2 text-right font-semibold text-emerald-800">E6 Entregado al canal</th>
+              <th class="px-3 py-2 text-right font-semibold text-amber-800">E1 Pendiente</th>
+              <th class="px-3 py-2 text-right font-semibold text-rose-800">E7 Cancelado</th>
+              <th class="px-3 py-2 text-right font-semibold">Fill rate canal final</th>
             </tr>
           </thead>
           <tbody>${avanceHtml}</tbody>
@@ -12912,7 +12977,7 @@ function openSkuTrace(codStr) {
 /* ============ TRAZABILIDAD SKU · LÍNEA DE VIDA DEL PRODUCTO ============
    Por cada línea (partición) del tracking arma su recorrido completo con fechas reales:
      Compra (libro de compra) → Facturado (fecha de factura) → Instrucción de embarque (Calendario)
-     → Arribo a DEPCO (Calendario, si aplica) → Arribo al CD = nacionalizado (Calendario / OC final)
+     → Arribo a DEPCO (Calendario, si aplica) → Arribo al CD = E6 entregado al canal (Calendario / OC final)
      → Ingreso a bodega TRANS/DEPSI (= arribo al CD) → Ingreso a canal final (intercompany, o el arribo si llegó directo)
    Días entre pasos y, sobre todo, días de FACTURA → CANAL FINAL: tiempo que el dinero pagado a la marca
    está inmovilizado antes de poder venderse (flujo de caja e inventario).
@@ -12934,7 +12999,7 @@ const TRACE_MONTH_EVENTS = [
   { key: 'instruccion', label: 'Instrucción de embarque' },
   { key: 'compra', label: 'Comprado' }
 ];
-const TRACE_SUB_ORDER = ['PENDIENTE', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'NACIONALIZADO', 'DROP'];
+const TRACE_SUB_ORDER = ['PENDIENTE', 'FORWARDER', 'TRANSITO', 'DEPCO', 'TRANS', 'DEPSI', 'ENTREGADO', 'DROP'];
 const traceDay = v => { const s = fdate(v); return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : ''; };
 const traceFmt = iso => iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '—';
 const traceDiff = (a, b) => (a && b ? daysBetweenIso(a, b) : null);
@@ -13014,7 +13079,7 @@ function buildRowLifeLine(r, ctx) {
       d.instruccion = traceDay(ss.fechaInstruccion);
       d.depco = traceDay(ss.fechaArriboDepco);
     }
-    const arrived = stage === 'p' && ['TRANS', 'DEPSI', 'NACIONALIZADO'].includes(sub);
+    const arrived = stage === 'p' && ['TRANS', 'DEPSI', 'ENTREGADO'].includes(sub);
     if (arrived) d.arribo = traceDay(r['Fecha de ingreso embarque']) || (ss ? traceDay(ss.fechaArribo) : '');
     if (stage === 'dep' && !d.depco) d.depco = traceDay(r['Fecha de ingreso embarque']);
   }
@@ -13121,7 +13186,7 @@ function traceExportRows(groups) {
 const TRACE_EXPORT_HEADER = ['Temporada', 'Código', 'Descripción', 'Detalle compra', 'Etapa actual', 'Tallas', 'Unidades', 'FOB ($)',
   'Canal inicial', 'Factura', 'Embarque', 'Bodega temporal', 'Canal final', 'Vía',
   ...TRACE_STEPS.map(s => `F. ${s.label}`),
-  'Días compra→factura', 'Días factura→arribo CD', 'Días arribo→canal final', 'Días factura→canal final', 'Días en bodega', 'Días facturado sin canal (a hoy)',
+  'Días compra→factura', 'Días factura→arribo CD', 'Días arribo→canal final', 'Días factura→canal final', 'Días en bodega', 'Días desde la factura sin llegar a E6 (a hoy)',
   'Prioridad', 'PVP plantilla original', 'PVP plantilla vigente', 'PVP línea', 'PVP Final', 'Cambio de precio'];
 
 function exportSkuTraceExcel(skuCode, groups, sizeMatrix, priceHist) {
@@ -13232,7 +13297,7 @@ function renderTraceSku(view, header, bindCommon, sourceRows, ctx, T) {
     const ci = l.canalIni || 'SIN CANAL';
     canalIniMap.set(ci, (canalIniMap.get(ci) || 0) + l.qty);
     if (l.sub !== 'PENDIENTE' && l.sub !== 'DROP') {
-      const dest = l.canal || (l.sub === 'NACIONALIZADO' ? 'Sin canal final (falta OC final)' : (SUBETAPAS[l.sub] || {}).short || l.sub);
+      const dest = l.canal || (l.sub === 'ENTREGADO' ? 'Sin canal final (falta OC final)' : (SUBETAPAS[l.sub] || {}).short || l.sub);
       canalFinMap.set(dest, (canalFinMap.get(dest) || 0) + l.qty);
     }
     const tal = l.talla;
@@ -13357,11 +13422,10 @@ function renderTraceSku(view, header, bindCommon, sourceRows, ctx, T) {
       </div>
     </div>
 
-    <div class="grid gap-3 grid-cols-2 md:grid-cols-4 mb-4">
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-3 mb-4">
       ${kpi('Comprado total', fn(uTot), 'Todas las etapas', 'border-l-4 border-l-slate-700', fTot)}
-      ${kpi('E6 Entregado al canal', fn(bySub.NACIONALIZADO.u), `${pct(bySub.NACIONALIZADO.u)}% listo para la venta`, 'border-l-4 border-l-green-600', bySub.NACIONALIZADO.f)}
+      ${kpi('E6 Entregado al canal', fn(bySub.ENTREGADO.u), `${pct(bySub.ENTREGADO.u)}% listo para la venta`, 'border-l-4 border-l-green-600', bySub.ENTREGADO.f)}
       ${kpi('Días factura → canal final', avgFactCanal === null ? '—' : fn(avgFactCanal) + ' d', doneU ? `Promedio de ${fn(doneU)} u. que ya llegaron a su canal` : 'Aún no llega nada a canal final', 'border-l-4 border-l-indigo-600')}
-      ${kpi('Facturado sin canal final', fn(stuckU), avgStuck === null ? 'Nada inmovilizado' : `Promedio ${fn(avgStuck)} días desde la factura`, 'border-l-4 border-l-orange-500', stuckF)}
     </div>
 
     <div class="panel-card p-3 mb-4">
@@ -13388,7 +13452,7 @@ function renderTraceSku(view, header, bindCommon, sourceRows, ctx, T) {
               </div>
               <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
                 ${g.days.facturaCanal !== null ? `Factura → canal final ${traceDaysBadge(g.days.facturaCanal, 90)}` : ''}
-                ${g.days.facturaHoy !== null ? `Facturado hace ${traceDaysBadge(g.days.facturaHoy)} sin canal final` : ''}
+                ${g.days.facturaHoy !== null ? `Facturado hace ${traceDaysBadge(g.days.facturaHoy)}` : ''}
                 ${g.days.enBodega !== null ? `· En bodega ${traceDaysBadge(g.days.enBodega, 30)}` : ''}
               </div>
             </div>
@@ -13536,11 +13600,10 @@ function renderTraceMonth(view, header, bindCommon, sourceRows, ctx, T) {
       </button>
     </div>
 
-    <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-5 mb-4">
+    <div class="grid gap-3 grid-cols-2 md:grid-cols-4 mb-4">
       ${kpi(`${evDef.label} · ${monthLabel}`, fn(sumU), `${fn(skus)} SKU(s)`, 'border-l-4 border-l-slate-700', sumF)}
       ${kpi('Días factura → arribo CD', avgFA === null ? '—' : fn(avgFA) + ' d', doneAU ? `Promedio de ${fn(doneAU)} u.` : 'Sin arribos aún', 'border-l-4 border-l-sky-500')}
       ${kpi('Días factura → canal final', avgFC === null ? '—' : fn(avgFC) + ' d', doneU ? `Promedio de ${fn(doneU)} u. ya en su canal` : 'Nada en canal final aún', 'border-l-4 border-l-indigo-600')}
-      ${kpi('Siguen sin canal final', fn(stuckU), sumU ? `${(stuckU / sumU * 100).toFixed(1)}% de estas unidades` : '', 'border-l-4 border-l-orange-500', stuckF)}
       ${kpi('Alertas de lo detenido', `${fn(prioU[3])} / ${fn(prioU[2])} / ${fn(prioU[1])}`, 'Unidades Rojo / Naranja / Amarillo', 'border-l-4 border-l-red-600')}
     </div>
 
@@ -13555,7 +13618,7 @@ function renderTraceMonth(view, header, bindCommon, sourceRows, ctx, T) {
             <th class="px-2.5 py-2">Código</th><th class="px-2.5 py-2">Temp.</th><th class="px-2.5 py-2">Etapa actual</th><th class="px-2.5 py-2 text-right">Unid.</th>
             <th class="px-2.5 py-2">Factura</th><th class="px-2.5 py-2">Embarque</th>
             ${TRACE_STEPS.map(s => `<th class="px-2.5 py-2 whitespace-nowrap ${s.key === ev ? 'bg-indigo-100 text-indigo-900' : ''}">${esc(s.short)}</th>`).join('')}
-            <th class="px-2.5 py-2">Canal final</th><th class="px-2.5 py-2 text-right whitespace-nowrap">Fact.→canal</th><th class="px-2.5 py-2 text-right whitespace-nowrap">Sin canal</th><th class="px-2.5 py-2">PVP</th>
+            <th class="px-2.5 py-2">Canal final</th><th class="px-2.5 py-2 text-right whitespace-nowrap">Fact.→canal</th><th class="px-2.5 py-2 text-right whitespace-nowrap" title="Días desde la factura de lo que aún no llega a E6">Días desde factura</th><th class="px-2.5 py-2">PVP</th>
           </tr></thead>
           <tbody>
             ${shown.map(g => `<tr class="border-t hover:bg-slate-50">
@@ -13611,15 +13674,15 @@ function parseYearMonth(dateStr) {
 /* ---------- INGRESOS POR MES (resumen operativo) ----------
    Cada línea va al mes de UNA fecha real según su etapa (sin respaldos silenciosos):
    - Base "Ingreso":
-       Nac. en Canal Final / TRANS / DEPSI → fecha de ingreso al CD (OC final / Calendario)
-       DEPCO → fecha de arribo a DEPCO (Calendario) o de ingreso registrada (no está nacionalizado)
+       E6 Entregado al canal / TRANS / DEPSI → fecha de ingreso al CD (OC final / Calendario)
+       DEPCO → fecha de arribo a DEPCO (Calendario) o de ingreso registrada (aún no entregado al canal)
        E3 En tránsito → fecha ESTIMADA de arribo al CD (Calendario)
        E2 Forwarder → sin fecha de ingreso (no tiene embarque)
    - Base "Facturación": todo lo facturado por su fecha de factura.
    - E1 (pendiente por facturar) no tiene fecha de ingreso ni de factura: se muestra aparte, nunca en un mes.
      (Antes se ubicaba con "Fecha de entrega", que la plantilla sobrescribe con su FECHA DE ENTREGA). */
 const CORP_STAGE_COLS = [
-  { key: 'NACIONALIZADO', label: 'E6 Entregado', reg: 'CONSUMO', cls: 'text-emerald-800' },
+  { key: 'ENTREGADO', label: 'E6 Entregado', reg: 'CONSUMO', cls: 'text-emerald-800' },
   { key: 'TRANS', label: 'E5-TR Trans', reg: 'CONSUMO', cls: 'text-orange-700' },
   { key: 'DEPSI', label: 'E5-DP Depsi', reg: 'CONSUMO', cls: 'text-violet-700' },
   { key: 'DEPCO', label: 'E4 Depósito', reg: 'DEPCO', cls: 'text-indigo-800' },
@@ -13628,7 +13691,7 @@ const CORP_STAGE_COLS = [
 ];
 const CORP_ETAPA_FILTERS = [
   { key: '', label: 'Todas las etapas facturadas' },
-  { key: 'ingresado', label: 'Ingresado al CD (Canal Final + TRANS + DEPSI)', subs: ['NACIONALIZADO', 'TRANS', 'DEPSI'] },
+  { key: 'ingresado', label: 'Ingresado al CD (Canal Final + TRANS + DEPSI)', subs: ['ENTREGADO', 'TRANS', 'DEPSI'] },
   { key: 'bodegas', label: 'Bodegas temporales (TRANS + DEPSI)', subs: ['TRANS', 'DEPSI'] },
   { key: 'sin_ingresar', label: 'Facturado sin ingresar (E2 + E3 + E4)', subs: ['FORWARDER', 'TRANSITO', 'DEPCO'] },
   ...CORP_STAGE_COLS.map(c => ({ key: c.key, label: (SUBETAPAS[c.key] || {}).label || c.label, subs: [c.key] }))
@@ -13638,7 +13701,7 @@ function corpRowDate(r, sub, base, brand) {
   if (base === 'factura') return { date: traceDay(r['Fecha de factura']), est: false, origen: 'Fecha de factura' };
   const emb = String(r['EMBARQUE'] || '').trim();
   const ss = emb && !isForwarderEmb(emb) ? getShipmentStatus(brand, emb) : null;
-  if (sub === 'NACIONALIZADO' || sub === 'TRANS' || sub === 'DEPSI') {
+  if (sub === 'ENTREGADO' || sub === 'TRANS' || sub === 'DEPSI') {
     const d = traceDay(r['Fecha de ingreso embarque']);
     if (d) return { date: d, est: false, origen: 'Fecha de ingreso embarque' };
     return { date: ss ? traceDay(ss.fechaArribo) : '', est: false, origen: 'Calendario (arribo CD)' };
@@ -13649,7 +13712,7 @@ function corpRowDate(r, sub, base, brand) {
     return { date: traceDay(r['Fecha de ingreso embarque']), est: false, origen: 'Fecha de ingreso embarque' };
   }
   // Estándar: no se muestran meses futuros. Lo que sigue viajando no entra a ningún mes hasta que el Calendario lo marque arribado.
-  if (sub === 'TRANSITO') return { date: '', est: false, origen: 'En tránsito: aún no arriba (Calendario)' };
+  if (sub === 'TRANSITO') return { date: '', est: false, origen: isMissingFinalChannel(r, brand) ? 'E3: arribó según el Calendario, falta cargar la OC final' : 'En tránsito: aún no arriba (Calendario)' };
   return { date: '', est: false, origen: '' };
 }
 
@@ -13825,7 +13888,7 @@ async function vCorp() {
   rowsSummary.forEach(m => CORP_STAGE_COLS.forEach(c => { tot[c.key].u += m.bySub[c.key].u; tot[c.key].f += m.bySub[c.key].f; }));
   const totU = rowsSummary.reduce((a, m) => a + m.totU, 0), totF = rowsSummary.reduce((a, m) => a + m.totF, 0);
   const sumKeys = (keys, f) => keys.reduce((a, k) => a + tot[k][f], 0);
-  const ingU = sumKeys(['NACIONALIZADO', 'TRANS', 'DEPSI'], 'u'), ingF = sumKeys(['NACIONALIZADO', 'TRANS', 'DEPSI'], 'f');
+  const ingU = sumKeys(['ENTREGADO', 'TRANS', 'DEPSI'], 'u'), ingF = sumKeys(['ENTREGADO', 'TRANS', 'DEPSI'], 'f');
   const noDate = months[0];
   const noDateReasons = new Map();
   for (const l of noDate.lines) noDateReasons.set(l.subLabel, (noDateReasons.get(l.subLabel) || 0) + l.qty);
@@ -13849,7 +13912,7 @@ async function vCorp() {
       : `<div class="num font-bold ${cls}">${fn(v.u)}</div><div class="num text-[10px] text-slate-500">${fmoney(v.f)}</div>`)
     : '<span class="text-slate-300">—</span>';
   // Columnas agrupadas: Ingresado (canal final, TRANS, DEPSI + subtotal) vs No ingresado (DEPCO, tránsito, forwarder)
-  const ING_KEYS = ['NACIONALIZADO', 'TRANS', 'DEPSI'];
+  const ING_KEYS = ['ENTREGADO', 'TRANS', 'DEPSI'];
   const ingCols = cols.filter(c => ING_KEYS.includes(c.key));
   const noCols = cols.filter(c => !ING_KEYS.includes(c.key));
   const subIng = m => ingCols.reduce((a, c) => ({ u: a.u + m.bySub[c.key].u, f: a.f + m.bySub[c.key].f }), { u: 0, f: 0 });
@@ -14014,7 +14077,7 @@ async function vCorp() {
    "Más filtros" y "Exportar filtrado" (las exportaciones de la base y de las OCs no cambian). */
 const MX_SUB_CHIPS = [
   ['PENDIENTE', 'E1 Pendiente'], ['FORWARDER', 'E2 Forwarder'], ['TRANSITO', 'E3 Tránsito'], ['DEPCO', 'E4 Depósito'],
-  ['TRANS', 'E5-TR Trans'], ['DEPSI', 'E5-DP Depsi'], ['NACIONALIZADO', 'E6 Entregado'], ['DROP', 'E7 Drop']
+  ['TRANS', 'E5-TR Trans'], ['DEPSI', 'E5-DP Depsi'], ['ENTREGADO', 'E6 Entregado'], ['DROP', 'E7 Drop']
 ];
 function mxFilteredRows() {
   const f = S.f, q = String(f.q || '').toLowerCase();
@@ -14298,7 +14361,7 @@ async function vDepco() {
     });
   }
 
-  const pendingItems = flatItems.filter(x => x.statusDepco !== 'NACIONALIZADO');
+  const pendingItems = flatItems.filter(x => x.statusDepco !== 'ENTREGADO');
   const totalDepcoUnits = pendingItems.reduce((a, x) => a + Number(x.qty || 0), 0);
   const totalDepcoFob = pendingItems.reduce((a, x) => a + (Number(x.fobMarca || 0) * Number(x.qty || 0)), 0);
   const uniqueLpns = new Set(pendingItems.map(x => x.lpnId).filter(Boolean)).size;
@@ -14349,7 +14412,7 @@ async function vDepco() {
     totU += q;
     if (row.meta && row.meta.instruccion !== 'NO IMPORTAR') impU += q;
   }
-  const nacFromDepco = flatItems.reduce((a, x) => a + (x.statusDepco === 'NACIONALIZADO' ? Number(x.qty || 0) : Number(x.nacionalizadoQty || 0)), 0);
+  const entregadoDesdeDepco = flatItems.reduce((a, x) => a + (x.statusDepco === 'ENTREGADO' ? Number(x.qty || 0) : Number(x.entregadoQty || 0)), 0);
   const oldest = embList.filter(e => e.days !== null && e.units > 0)[0];
   const prioBadge = lv => lv >= 3 ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-600 text-white">Rojo</span>'
     : lv === 2 ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-orange-500 text-white">Naranja</span>'
@@ -14400,7 +14463,7 @@ async function vDepco() {
     <div class="grid gap-3 grid-cols-2 xl:grid-cols-4 mb-4">
       ${kpi('Saldo en DEPCO', fn(depUnits), `${fn(embList.filter(e => e.units > 0).length)} embarque(s) · ${fn(uniqueLpns)} cartones LPN`, 'border-l-4 border-l-indigo-600', depFob)}
       ${kpi('% a importar', totU ? (impU / totU * 100).toFixed(1) + '%' : '—', totU ? `${fn(impU)} de ${fn(totU)} u. de las respuestas cargadas` : 'Sin respuestas cargadas', 'border-l-4 border-l-sky-600')}
-      ${kpi('Entregado al canal desde DEPCO', fn(nacFromDepco), 'Unidades que salieron del depósito a su canal final', 'border-l-4 border-l-emerald-600')}
+      ${kpi('Entregado al canal desde DEPCO', fn(entregadoDesdeDepco), 'Unidades que salieron del depósito a su canal final', 'border-l-4 border-l-emerald-600')}
       ${kpi('Antigüedad', oldest ? fn(oldest.days) + ' días' : '—', oldest ? `${esc(oldest.name)} · arribo DEPCO ${esc(oldest.arr)}` : 'Sin fecha de arribo DEPCO del Calendario', 'border-l-4 border-l-red-600')}
     </div>
 
@@ -14450,7 +14513,7 @@ async function vDepco() {
         <select id="dpEstado" class="border rounded px-2.5 py-1.5 text-sm bg-white font-medium">
           <option value="">Todos los estados</option>
           <option value="EN DEPCO" ${dt.estado === 'EN DEPCO' ? 'selected' : ''}>En DEPCO</option>
-          <option value="NACIONALIZADO" ${dt.estado === 'NACIONALIZADO' ? 'selected' : ''}>Entregado al canal</option>
+          <option value="ENTREGADO" ${dt.estado === 'ENTREGADO' ? 'selected' : ''}>Entregado al canal</option>
         </select>
         <select id="dpEmb" class="border rounded px-2.5 py-1.5 text-sm bg-white font-medium">
           <option value="">Todos los embarques (${embarquesList.length})</option>
@@ -14464,7 +14527,7 @@ async function vDepco() {
           <option value="">Todos los canales factura</option>
           ${canalesList.map(c => `<option value="${esc(c)}" ${dt.canalFact === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
         </select>
-        <button type="button" id="btnDepcoNacSelected" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 ml-auto !text-xs disabled:opacity-50" disabled>
+        <button type="button" id="btnDepcoEntSelected" class="btn !bg-emerald-700 !text-white !border-emerald-700 hover:!bg-emerald-800 ml-auto !text-xs disabled:opacity-50" disabled>
           <i data-lucide="check-circle-2" class="w-4 h-4"></i> Entregar al canal (<span id="dpSelCount">0</span>)
         </button>
       </div>
@@ -14511,7 +14574,7 @@ async function vDepco() {
 
   const selectedUids = new Set();
   const updateSelBtn = () => {
-    const btn = $('btnDepcoNacSelected');
+    const btn = $('btnDepcoEntSelected');
     const lbl = $('dpSelCount');
     if (lbl) lbl.textContent = fn(selectedUids.size);
     if (btn) btn.disabled = selectedUids.size === 0;
@@ -14523,7 +14586,7 @@ async function vDepco() {
       if (dt.embarque && it.embarque !== dt.embarque) return false;
       if (dt.factura && it.invoices !== dt.factura) return false;
       if (dt.canalFact && it.canalFactura !== dt.canalFact) return false;
-      if (dt.estado && (it.statusDepco === 'NACIONALIZADO' ? 'NACIONALIZADO' : 'EN DEPCO') !== dt.estado) return false;
+      if (dt.estado && (it.statusDepco === 'ENTREGADO' ? 'ENTREGADO' : 'EN DEPCO') !== dt.estado) return false;
       if (q) {
         const hay = `${it.lpnId} ${it.codigo} ${it.descripcion} ${it.sap} ${it.ean} ${it.invoices} ${it.embarque}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -14559,15 +14622,15 @@ async function vDepco() {
           </thead>
           <tbody>
             ${slice.map(it => {
-              const isNac = it.statusDepco === 'NACIONALIZADO';
+              const isEntregado = it.statusDepco === 'ENTREGADO';
               const checked = selectedUids.has(it.uid) ? 'checked' : '';
               return `
-              <tr class="border-t ${isNac ? 'bg-emerald-50/40 text-slate-500' : 'hover:bg-indigo-50/40'}">
+              <tr class="border-t ${isEntregado ? 'bg-emerald-50/40 text-slate-500' : 'hover:bg-indigo-50/40'}">
                 <td class="px-2.5 py-1.5 text-center">
-                  ${isNac ? '✓' : `<input type="checkbox" class="dp-row-chk w-3.5 h-3.5 accent-indigo-700" data-uid="${esc(it.uid)}" ${checked}>`}
+                  ${isEntregado ? '✓' : `<input type="checkbox" class="dp-row-chk w-3.5 h-3.5 accent-indigo-700" data-uid="${esc(it.uid)}" ${checked}>`}
                 </td>
                 <td class="px-2.5 py-1.5 whitespace-nowrap">
-                  ${isNac
+                  ${isEntregado
                     ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-[10px]">ENTREGADO AL CANAL</span>`
                     : `<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-300 font-bold text-[10px]">EN DEPCO</span>`}
                 </td>
@@ -14638,7 +14701,7 @@ async function vDepco() {
     dpTimer = setTimeout(drawDepcoTable, 150);
   };
   ['dpSearch', 'dpEstado', 'dpEmb', 'dpFact', 'dpCanal'].forEach(id => $(id).oninput = onDpFilter);
-  $('btnDepcoNacSelected').onclick = () => nacionalizarDesdeDepco(selectedUids, dt.embarque);
+  $('btnDepcoEntSelected').onclick = () => entregarCanalDesdeDepco(selectedUids, dt.embarque);
 
   icons();
   drawDepcoTable();
@@ -16598,6 +16661,7 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
       S.brand = act.brand;
       S.season = act.season;
     }
+    if (migrateLegacyE6Names()) await saveMeta(); // nombres antiguos de E6 → "Entregado al canal"
     await reload();
     // Sincronización automática y silenciosa con el Calendario de Embarques (si no hay internet, no interrumpe nada)
     syncShipmentStatusFromCalendar({ silent: true }).catch(() => {});
