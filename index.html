@@ -11742,6 +11742,182 @@ const DASH_BILLED_SUBS = ['fw', 'transito', 'depco', 'trans', 'depsi', 'e6'];   
 function getDashSubStage(r) {
   return DASH_SUB_FROM_SUBETAPA[getRowSubEtapa(r, r.brand || S.brand)] || 'drop';
 }
+
+/* ---------- Panel "Avance" del Resumen: análisis interactivo (sus filtros afectan SOLO a esta tabla) ----------
+   Ver por (dimensión) · filtros Grupo / Actividad / Género / Concepto · ordenar · clic en una fila = detalle del siguiente nivel.
+   Cada fila: Compra = E1 pendiente + E2–E6 facturado + E7 cancelado, en unidades y dólares, con fill rate facturado y a canal final. */
+let lastDashAvanceRows = [];
+let lastDashAvanceList = [];
+const avTxt = v => String(v || '').trim().toUpperCase();
+const AVANCE_DIMS = {
+  cgrp: { label: 'Agrup. canal inicial', key: r => getDashInitialChannelGroup(r), next: 'concepto' },
+  concepto: { label: 'Concepto', key: r => trackingCanalLabel(r), next: 'sku' },
+  grp: { label: 'Grupo', key: r => normalizarGrupo(r['Grupo']) || 'SIN GRUPO', next: 'act' },
+  act: { label: 'Actividad', key: r => avTxt(r['Actividad']) || 'SIN ACTIVIDAD', next: 'gen' },
+  gen: { label: 'Género', key: r => avTxt(r['Género']) || 'SIN GÉNERO', next: 'sku' },
+  cini: { label: 'Canal inicial', key: r => getDashRowCanal(r, 'initial'), next: 'concepto' },
+  sku: { label: 'SKU', key: r => avTxt(r['Código']) || 'SIN CÓDIGO', next: '' }
+};
+const AVANCE_VIEW_DIMS = ['cgrp', 'concepto', 'grp', 'act', 'gen', 'cini'];
+const AVANCE_FILTER_DIMS = ['grp', 'act', 'gen', 'concepto'];
+const AVANCE_SORTS = { fr_canal: 'Menor fill rate canal final', fr_fact: 'Menor fill rate facturado', e1: 'Mayor pendiente E1', compra: 'Mayor compra' };
+function avanceState() {
+  const df = S.dashF || (S.dashF = {});
+  if (!AVANCE_DIMS[df.avanceBy]) df.avanceBy = 'cgrp';
+  if (!df.avF || typeof df.avF !== 'object') df.avF = {};
+  if (!Array.isArray(df.avPath)) df.avPath = [];
+  if (!AVANCE_SORTS[df.avSort]) df.avSort = 'fr_canal';
+  return df;
+}
+function avanceNewAcc(name) { return { name, desc: '', cu: 0, cf: 0, e1u: 0, e1f: 0, fau: 0, faf: 0, e6u: 0, e6f: 0, e7u: 0, e7f: 0 }; }
+function avanceAdd(a, r, sub) {
+  const q = Number(r['Cantidad'] || 0), v = Number(r['Valor Neto'] || calcValorNeto(r));
+  a.cu += q; a.cf += v;
+  if (sub === '10a') { a.e1u += q; a.e1f += v; }
+  else if (sub === 'drop') { a.e7u += q; a.e7f += v; }
+  if (DASH_BILLED_SUBS.includes(sub)) { a.fau += q; a.faf += v; }
+  if (sub === 'e6') { a.e6u += q; a.e6f += v; }
+}
+function buildDashAvanceHtml() {
+  const df = avanceState();
+  const dimKey = df.avanceBy, dim = AVANCE_DIMS[dimKey];
+  const pct = (a, b) => b ? a / b * 100 : 0;
+  const base = lastDashAvanceRows.filter(({ r }) => df.avPath.every(p => AVANCE_DIMS[p.dim] && AVANCE_DIMS[p.dim].key(r) === p.val));
+  const passF = (r, except) => AVANCE_FILTER_DIMS.every(k => k === except || !df.avF[k] || AVANCE_DIMS[k].key(r) === df.avF[k]);
+  // Opciones de cada filtro en cascada (respetan los demás filtros elegidos)
+  const opts = {};
+  for (const k of AVANCE_FILTER_DIMS) {
+    const s = new Set();
+    for (const { r } of base) if (passF(r, k)) s.add(AVANCE_DIMS[k].key(r));
+    opts[k] = [...s].sort();
+    if (df.avF[k] && !s.has(df.avF[k])) df.avF[k] = '';
+  }
+  const map = new Map(), tot = avanceNewAcc('Total');
+  for (const { r, effSub } of base) {
+    if (!passF(r)) continue;
+    const k = dim.key(r);
+    if (!map.has(k)) { const a = avanceNewAcc(k); if (dimKey === 'sku') a.desc = String(r['Descripción'] || '').trim(); map.set(k, a); }
+    avanceAdd(map.get(k), r, effSub);
+    avanceAdd(tot, r, effSub);
+  }
+  const list = [...map.values()].map(a => ({ ...a, frFu: pct(a.fau, a.cu), frFf: pct(a.faf, a.cf), frCu: pct(a.e6u, a.cu), frCf: pct(a.e6f, a.cf) }));
+  const sorters = {
+    fr_canal: (a, b) => a.frCu - b.frCu || b.cu - a.cu,
+    fr_fact: (a, b) => a.frFu - b.frFu || b.cu - a.cu,
+    e1: (a, b) => b.e1u - a.e1u || b.cu - a.cu,
+    compra: (a, b) => b.cu - a.cu
+  };
+  list.sort(sorters[df.avSort]);
+  lastDashAvanceList = list;
+  const MAX = 300, shown = list.slice(0, MAX);
+
+  const cell = (u, f, cls = '') => `<td class="px-3 py-2 text-right align-top ${cls}"><div class="num font-bold">${fn(u)}</div><div class="text-[10px] font-mono text-slate-500">${fmoney(f)}</div></td>`;
+  const frCell = (pu, pf, bar, txt) => {
+    const line = (p, lbl) => `<div class="flex items-center gap-1.5"><span class="text-[10px] text-slate-500 w-9">${lbl}</span><div class="flex-1 h-1.5 rounded-full bg-slate-100 overflow-hidden"><div class="h-full ${bar}" style="width:${Math.min(100, p).toFixed(1)}%"></div></div><span class="num font-bold w-11 text-right ${txt}">${p.toFixed(1)}%</span></div>`;
+    return `<td class="px-3 py-2 align-top w-48"><div class="space-y-1">${line(pu, 'Unid.')}${line(pf, 'Dólares')}</div></td>`;
+  };
+  const rowHtml = (a, i, isTot) => {
+    const click = !isTot && dim.next ? `onclick="avanceDrill(${i})" title="Ver el detalle por ${esc(AVANCE_DIMS[dim.next].label.toLowerCase())}"` : '';
+    return `<tr class="border-t ${isTot ? 'bg-slate-100 font-extrabold border-t-2 border-slate-300' : (dim.next ? 'cursor-pointer hover:bg-indigo-50/60' : 'hover:bg-slate-50')}" ${click}>
+      <td class="px-3 py-2 align-top whitespace-nowrap"><div class="font-bold text-slate-900">${esc(a.name)}${!isTot && dim.next ? ' <span class="text-indigo-400 text-[10px]">›</span>' : ''}</div>${a.desc ? `<div class="text-[10px] text-slate-500 truncate max-w-[220px]">${esc(a.desc)}</div>` : ''}</td>
+      ${cell(a.cu, a.cf)}
+      <td class="px-3 py-2 text-right align-top text-amber-800"><div class="num font-bold">${fn(a.e1u)}</div><div class="text-[10px]">${pct(a.e1u, a.cu).toFixed(1)}% · <span class="font-mono">${fmoney(a.e1f)}</span></div></td>
+      ${cell(a.fau, a.faf, 'text-sky-800')}
+      ${frCell(a.frFu, a.frFf, 'bg-sky-600', 'text-sky-800')}
+      ${cell(a.e6u, a.e6f, 'text-emerald-800')}
+      ${frCell(a.frCu, a.frCf, 'bg-emerald-600', 'text-emerald-800')}
+      ${cell(a.e7u, a.e7f, 'text-rose-800')}
+    </tr>`;
+  };
+  const totRow = { ...tot, frFu: pct(tot.fau, tot.cu), frFf: pct(tot.faf, tot.cf), frCu: pct(tot.e6u, tot.cu), frCf: pct(tot.e6f, tot.cf) };
+  const anyFilter = df.avPath.length || AVANCE_FILTER_DIMS.some(k => df.avF[k]);
+  const crumbs = df.avPath.length ? `<div class="flex flex-wrap items-center gap-1 text-xs mb-3">
+      <button type="button" class="px-2 py-0.5 rounded border bg-white hover:bg-slate-50 font-semibold" onclick="avanceBack(0)">Todo</button>
+      ${df.avPath.map((p, i) => `<span class="text-slate-400">›</span><button type="button" class="px-2 py-0.5 rounded border ${i === df.avPath.length - 1 ? 'bg-indigo-50 border-indigo-300 text-indigo-900' : 'bg-white hover:bg-slate-50'} font-semibold" onclick="avanceBack(${i + 1})" title="${esc(AVANCE_DIMS[p.dim].label)}">${esc(p.val)}</button>`).join('')}
+      <span class="text-slate-400">›</span><span class="text-slate-500">por ${esc(dim.label.toLowerCase())}</span>
+    </div>` : '';
+  const sel = (k, allLbl) => `<select class="border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs bg-white font-semibold max-w-[220px] ${df.avF[k] ? '!border-indigo-500 !bg-indigo-50 text-indigo-900' : 'text-slate-700'}" onchange="S.dashF.avF.${k} = this.value; renderDashAvance();">
+      <option value="">${allLbl}</option>${opts[k].map(v => `<option value="${esc(v)}" ${df.avF[k] === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`;
+
+  return `
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+      <div>
+        <div class="text-sm font-bold text-slate-900">Avance por ${esc(dim.label.toLowerCase())}</div>
+        <div class="text-xs text-slate-500 mt-0.5">Estos filtros solo afectan a esta tabla${dim.next ? ' · clic en una fila para ver su detalle' : ''}</div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-bold text-slate-500">Ver por</span>
+        <div class="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-xs font-bold">
+          ${AVANCE_VIEW_DIMS.map(k => `<button type="button" class="px-2.5 py-1 rounded-md transition ${dimKey === k ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'}" onclick="S.dashF.avanceBy='${k}'; renderDashAvance();">${esc(AVANCE_DIMS[k].label)}</button>`).join('')}
+        </div>
+      </div>
+    </div>
+    <div class="flex flex-wrap items-center gap-2 mb-3">
+      ${sel('grp', 'Grupo: todos')}
+      ${sel('act', 'Actividad: todas')}
+      ${sel('gen', 'Género: todos')}
+      ${sel('concepto', 'Concepto: todos')}
+      <select class="border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs bg-white font-semibold text-slate-700" onchange="S.dashF.avSort = this.value; renderDashAvance();">
+        ${Object.entries(AVANCE_SORTS).map(([k, v]) => `<option value="${k}" ${df.avSort === k ? 'selected' : ''}>Ordenar: ${esc(v)}</option>`).join('')}
+      </select>
+      ${anyFilter ? `<button type="button" class="btn !py-1.5 !px-3 !text-xs !bg-rose-50 !text-rose-700 !border-rose-200" onclick="S.dashF.avF = {}; S.dashF.avPath = []; renderDashAvance();">Limpiar filtros de la tabla</button>` : ''}
+      <button type="button" class="btn !py-1.5 !px-3 !text-xs ml-auto" onclick="exportDashAvanceExcel()"><i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i> Exportar tabla</button>
+    </div>
+    ${crumbs}
+    <div class="overflow-x-auto border rounded-lg max-h-[520px]">
+      <table class="w-full text-xs border-collapse min-w-[980px]">
+        <thead class="sticky top-0 z-10">
+          <tr class="bg-slate-50 text-slate-600 border-b">
+            <th class="px-3 py-2 text-left font-semibold">${esc(dim.label)}</th>
+            <th class="px-3 py-2 text-right font-semibold">Compra</th>
+            <th class="px-3 py-2 text-right font-semibold text-amber-800">E1 Pendiente por facturar</th>
+            <th class="px-3 py-2 text-right font-semibold text-sky-800" title="E2 + E3 + E4 + E5 + E6">E2–E6 Facturado</th>
+            <th class="px-3 py-2 text-left font-semibold text-sky-800">Fill rate facturado</th>
+            <th class="px-3 py-2 text-right font-semibold text-emerald-800">E6 Entregado al canal</th>
+            <th class="px-3 py-2 text-left font-semibold text-emerald-800">Fill rate canal final</th>
+            <th class="px-3 py-2 text-right font-semibold text-rose-800">E7 Cancelado</th>
+          </tr>
+        </thead>
+        <tbody>${shown.map((a, i) => rowHtml(a, i, false)).join('') || '<tr><td colspan="8" class="p-6 text-center text-slate-400">Sin datos con estos filtros.</td></tr>'}</tbody>
+        ${list.length ? `<tfoot>${rowHtml(totRow, -1, true)}</tfoot>` : ''}
+      </table>
+    </div>
+    ${list.length > MAX ? `<div class="text-[11px] text-slate-500 mt-2">Mostrando ${fn(MAX)} de ${fn(list.length)} filas · usa "Exportar tabla" para ver todo.</div>` : ''}`;
+}
+function renderDashAvance() {
+  const el = $('dashAvance');
+  if (!el) return;
+  el.innerHTML = buildDashAvanceHtml();
+  if (window.lucide) lucide.createIcons();
+}
+function avanceDrill(i) {
+  const df = avanceState(), a = lastDashAvanceList[i], dim = AVANCE_DIMS[df.avanceBy];
+  if (!a || !dim.next) return;
+  df.avPath.push({ dim: df.avanceBy, val: a.name });
+  df.avanceBy = dim.next;
+  renderDashAvance();
+}
+function avanceBack(level) {
+  const df = avanceState();
+  if (level < df.avPath.length) { df.avanceBy = df.avPath[level].dim; df.avPath = df.avPath.slice(0, level); }
+  renderDashAvance();
+}
+function exportDashAvanceExcel() {
+  const df = avanceState(), dim = AVANCE_DIMS[df.avanceBy];
+  const r2 = v => Math.round(v * 100) / 100, r1 = v => Math.round(v * 10) / 10;
+  const filt = [...df.avPath.map(p => `${AVANCE_DIMS[p.dim].label}: ${p.val}`), ...AVANCE_FILTER_DIMS.filter(k => df.avF[k]).map(k => `${AVANCE_DIMS[k].label}: ${df.avF[k]}`)].join(' · ') || 'Sin filtros de tabla';
+  const aoa = [
+    [`AVANCE POR ${dim.label.toUpperCase()} · ${S.brand.toUpperCase()} ${S.season}`], [`Filtros: ${filt}`], [],
+    [dim.label, ...(df.avanceBy === 'sku' ? ['Descripción'] : []), 'Compra (Unid.)', 'Compra ($)', 'E1 Pendiente por facturar (Unid.)', 'E1 Pendiente por facturar ($)',
+      'E2–E6 Facturado (Unid.)', 'E2–E6 Facturado ($)', 'Fill rate facturado Unid. (%)', 'Fill rate facturado $ (%)',
+      'E6 Entregado al canal (Unid.)', 'E6 Entregado al canal ($)', 'Fill rate canal final Unid. (%)', 'Fill rate canal final $ (%)',
+      'E7 Cancelado (Unid.)', 'E7 Cancelado ($)'],
+    ...lastDashAvanceList.map(a => [a.name, ...(df.avanceBy === 'sku' ? [a.desc] : []), a.cu, r2(a.cf), a.e1u, r2(a.e1f), a.fau, r2(a.faf), r1(a.frFu), r1(a.frFf), a.e6u, r2(a.e6f), r1(a.frCu), r1(a.frCf), a.e7u, r2(a.e7f)])
+  ];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Avance');
+  writeModernExcelFile(wb, `AVANCE_${dim.label.replace(/[^A-Za-z]+/g, '_').toUpperCase()}_${S.brand}_${S.season}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
 // Fecha real de arribo al CD: la de la línea, o la del Calendario si la línea aún no la tiene
 function getDashArrivalDate(r) {
   if (r['Fecha de ingreso embarque']) return r['Fecha de ingreso embarque'];
@@ -12262,7 +12438,7 @@ async function vDash() {
   const df = S.dashF || (S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', year: '', month: '', cutoffMode: 'cumulative' });
   if (!df.cutoffMode) df.cutoffMode = 'cumulative';
   df.canalMode = 'effective'; // el selector de modo de canal se retiró del Dashboard (rediseño aprobado)
-  if (!['cgrp', 'grp', 'cini'].includes(df.avanceBy)) df.avanceBy = 'cgrp';
+  avanceState();
   // Filtros de etapa de la versión anterior (p24_emb, p24_fw…) ya no existen: se limpian
   const VALID_DASH_ETAPAS = ['', 'facturado', 'bodegas','10a', 'fw', 'transito', 'depco', 'trans', 'depsi', 'e6', 'drop'];
   if (!VALID_DASH_ETAPAS.includes(df.etapa || '')) df.etapa = '';
@@ -12653,26 +12829,8 @@ async function vDash() {
     stageCard('10a', 'E1 · Pendiente por facturar', o, fobO, pctStr(o, t) + ' · compromiso de pago', 'border-l-slate-400')
   ].join('');
 
-  // Avance por agrupación de canal inicial / grupo / canal inicial, ordenado de menor a mayor fill rate
-  const AVANCE_OPTS = { cgrp: { label: 'Agrup. canal inicial', map: cGrpMap, field: 'canalGroup' }, grp: { label: 'Grupo de producto', map: grpMap, field: 'grupo' }, cini: { label: 'Canal inicial', map: cIniMap, field: '' } };
-  const avOpt = AVANCE_OPTS[df.avanceBy];
-  const avanceRows = [...avOpt.map.values()].map(x => ({ ...x, fill: x.totU ? x.e6U / x.totU * 100 : 0 }))
-    .sort((a, b) => a.fill - b.fill || b.totU - a.totU);
-  const avanceHtml = avanceRows.map(x => {
-    const clickable = !!avOpt.field;
-    const selected = clickable && df[avOpt.field] === x.name;
-    const fillCls = x.fill >= 80 ? 'bg-emerald-500' : x.fill >= 50 ? 'bg-amber-400' : 'bg-rose-500';
-    const onclick = clickable ? `onclick="S.dashF.${avOpt.field} = (S.dashF.${avOpt.field} === '${esc(x.name)}' ? '' : '${esc(x.name)}'); ${avOpt.field === 'canalGroup' ? "S.dashF.canal = '';" : ''} vDash();"` : '';
-    return `<tr class="border-t ${clickable ? 'cursor-pointer' : ''} ${selected ? 'bg-indigo-50 font-bold' : 'hover:bg-slate-50'}" ${onclick}>
-      <td class="px-3 py-2 font-bold text-slate-900 whitespace-nowrap">${esc(x.name)}</td>
-      <td class="px-3 py-2 num font-bold">${fn(x.totU)}</td>
-      <td class="px-3 py-2 num text-sky-800 font-semibold">${fn(x.factU)}</td>
-      <td class="px-3 py-2 num text-emerald-800 font-semibold">${fn(x.e6U)}</td>
-      <td class="px-3 py-2 num text-amber-800">${fn(x.s10U)}</td>
-      <td class="px-3 py-2 num text-rose-800">${fn(x.dropU)}</td>
-      <td class="px-3 py-2 w-44"><div class="flex items-center gap-2"><div class="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden"><div class="h-full ${fillCls}" style="width:${Math.min(100, x.fill).toFixed(1)}%"></div></div><span class="num font-bold text-slate-900 w-12 text-right">${x.fill.toFixed(1)}%</span></div></td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="7" class="p-6 text-center text-slate-400">Sin datos.</td></tr>';
+  // Panel de avance: usa las filas del Resumen (filtros de arriba) y aplica encima sus propios filtros
+  lastDashAvanceRows = evaluatedRows;
 
   const stageChipLabel = df.etapa ? dashEtapaLabel(df.etapa) : '';
   const fmtChartCell = v => v > 0 ? (chartMetric === 'fob' ? '$' + Math.round(v).toLocaleString('es') : fn(v)) : '—';
@@ -12794,34 +12952,8 @@ async function vDash() {
       </div>
     </div>
 
-    <!-- Avance (fill rate) por agrupación / grupo / canal, de menor a mayor -->
-    <div class="panel-card p-5 mt-5">
-      <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-        <div>
-          <div class="text-sm font-bold text-slate-900">Avance por ${esc(avOpt.label.toLowerCase())}</div>
-          <div class="text-xs text-slate-500 mt-0.5">Ordenado de menor a mayor fill rate a canal final (lo más atrasado arriba)${avOpt.field ? ' · clic para filtrar' : ''}</div>
-        </div>
-        <div class="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-xs font-bold">
-          ${Object.entries(AVANCE_OPTS).map(([k, v]) => `<button type="button" class="px-3 py-1 rounded-md transition ${df.avanceBy === k ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'}" onclick="S.dashF.avanceBy='${k}'; vDash();">${esc(v.label)}</button>`).join('')}
-        </div>
-      </div>
-      <div class="overflow-x-auto border rounded-lg max-h-96">
-        <table class="w-full text-xs border-collapse">
-          <thead class="sticky top-0">
-            <tr class="bg-slate-50 text-slate-600 border-b">
-              <th class="px-3 py-2 text-left font-semibold">${esc(avOpt.label)}</th>
-              <th class="px-3 py-2 text-right font-semibold">Compra (u.)</th>
-              <th class="px-3 py-2 text-right font-semibold text-sky-800" title="E2 + E3 + E4 + E5 + E6">E2–E6 Facturado</th>
-              <th class="px-3 py-2 text-right font-semibold text-emerald-800">E6 Entregado al canal</th>
-              <th class="px-3 py-2 text-right font-semibold text-amber-800">E1 Pendiente</th>
-              <th class="px-3 py-2 text-right font-semibold text-rose-800">E7 Cancelado</th>
-              <th class="px-3 py-2 text-right font-semibold">Fill rate canal final</th>
-            </tr>
-          </thead>
-          <tbody>${avanceHtml}</tbody>
-        </table>
-      </div>
-    </div>
+    <!-- Avance: panel interactivo con sus propios filtros (solo afectan a esta tabla) -->
+    <div class="panel-card p-5 mt-5" id="dashAvance">${buildDashAvanceHtml()}</div>
 
     <!-- Gráficos: Facturación de Marca vs Ingresos Reales -->
     <div class="panel-card p-5 mt-5">
@@ -12978,7 +13110,7 @@ async function vDash() {
   }
   if ($('btnResetDashFilters')) {
     $('btnResetDashFilters').onclick = () => {
-      S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', detalle: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: S.dashF.chartMetric || 'units', chartYear: '', avanceBy: S.dashF.avanceBy || 'cgrp' };
+      S.dashF = { grupo: '', canalGroup: '', canal: '', canalMode: 'effective', etapa: '', detalle: '', year: '', month: '', cutoffMode: 'cumulative', chartMetric: S.dashF.chartMetric || 'units', chartYear: '', avanceBy: S.dashF.avanceBy || 'cgrp', avF: S.dashF.avF || {}, avPath: S.dashF.avPath || [], avSort: S.dashF.avSort || 'fr_canal' };
       vDash();
     };
   }
