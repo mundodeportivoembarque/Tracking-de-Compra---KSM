@@ -2630,7 +2630,7 @@ async function promptOcType() {
                <span class="flex items-center gap-2"><i data-lucide="warehouse" class="w-4 h-4 text-purple-700"></i> 7. Procesar OC (LPN) - CONSOLIDADO de Producto + Ingresos Tiendas</span>
                <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-200 text-purple-900">Paso 2 · DEPCO</span>
              </div>
-             <div class="text-xs text-slate-600 mt-1">Separa <b>IMPORTAR</b> (pasa a <b>facturado</b> con canales y precios finales) vs. <b>NO IMPORTAR / DEPCO</b> (queda en inventario <b>DEPCO</b>) y genera automáticamente <b>INGRESOS TIENDAS CONSOLIDADO</b>.</div>
+             <div class="text-xs text-slate-600 mt-1">Separa <b>IMPORTAR</b> (pasa a <b>facturado (E2–E6)</b> con canales y precios finales) vs. <b>NO IMPORTAR / DEPCO</b> (queda en inventario <b>DEPCO</b>) y genera automáticamente <b>INGRESOS TIENDAS CONSOLIDADO</b>.</div>
            </button>
          </div>
        </div>` : ''}
@@ -2640,7 +2640,7 @@ async function promptOcType() {
              <span class="flex items-center gap-2"><i data-lucide="store" class="w-4 h-4 text-emerald-700"></i> Cargar Distribución Final de Tiendas (Referencia Compra por Centro)</span>
              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-200 text-emerald-900">Tiendas · Centros</span>
            </div>
-           <div class="text-xs text-slate-600 mt-1">Actualiza la columna <b>Referencia compra</b> en <b>facturado</b> con la tienda/centro destino final (ej. <code>CONDADO</code>, <code>SCALA</code>, <code>QUICENTRO</code>, <code>SOL</code>, <code>WEB ADIDAS TIENDAS</code>) para saber exactamente en qué tienda está cada SKU.</div>
+           <div class="text-xs text-slate-600 mt-1">Actualiza la columna <b>Referencia compra</b> en <b>facturado (E2–E6)</b> con la tienda/centro destino final (ej. <code>CONDADO</code>, <code>SCALA</code>, <code>QUICENTRO</code>, <code>SOL</code>, <code>WEB ADIDAS TIENDAS</code>) para saber exactamente en qué tienda está cada SKU.</div>
          </button>
          <button id="btnChooseInterco" class="w-full text-left p-3 mt-2 border-2 border-orange-200 bg-orange-50/40 rounded-lg hover:border-orange-600 hover:bg-orange-50 transition">
            <div class="font-semibold text-orange-950 flex items-center justify-between gap-2">
@@ -2851,7 +2851,7 @@ async function loadOcPreliminar(file) {
       .join('');
     const ch = await modal(
       'Confirmar cruce preliminar',
-      `<p>Se descontaron con éxito <b>${fn(matchedUnits)} unidades</b> en ${fn(matchedLines)} líneas que pasan a <b>facturado</b>:</p>
+      `<p>Se descontaron con éxito <b>${fn(matchedUnits)} unidades</b> en ${fn(matchedLines)} líneas que pasan a <b>facturado (E2–E6)</b>:</p>
        <div class="my-2">${breakdown || '<span class="text-xs text-slate-400">Sin unidades cruzadas</span>'}</div>
        <p class="text-xs text-slate-500 mt-1">El saldo E1 ha quedado liberado en sus respectivas temporadas.</p>
        ${unmatched.length ? `<p class="text-amber-600 mt-2 text-xs"><b>${unmatched.length} filas</b> no encontraron saldo disponible en ninguna temporada de ${S.brand}.</p>` : ''}`,
@@ -2864,7 +2864,7 @@ async function loadOcPreliminar(file) {
     if (added.length) await dbAdd(added);
     await reload();
     busy();
-    modal('OC Preliminar Cargada', `Se pasaron ${fn(matchedUnits)} unidades a <b>facturado</b>.`);
+    modal('OC Preliminar Cargada', `Se pasaron ${fn(matchedUnits)} unidades a <b>facturado (E2–E6)</b>.`);
   } catch(e) {
     busy();
     modal('Error en cruce preliminar', esc(e.message || e));
@@ -3431,7 +3431,7 @@ async function loadOcFinalProducto(file, opts = {}) {
     if (priceChangedSkus.size > 0) {
       const goAlert = await modal(
         'OC Final Aplicada · Acción Requerida',
-        `Se actualizaron los embarques, canales finales, FOB y precios para <b>${fn(updatedUnits)} unidades</b> en <b>facturado</b>.<br><br>
+        `Se actualizaron los embarques, canales finales, FOB y precios para <b>${fn(updatedUnits)} unidades</b> en <b>facturado (E2–E6)</b>.<br><br>
         <div class="p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs">
           <b>Aviso de Reetiquetado:</b> Hay <b>${fn(priceChangedSkus.size)} códigos</b> (<b>${fn(priceChangedUnits)} unidades</b>) con cambio entre PVP Inicial y PVP Final.
         </div>`,
@@ -3443,7 +3443,7 @@ async function loadOcFinalProducto(file, opts = {}) {
         render();
       }
     } else {
-      modal('OC Final Aplicada', `Se actualizaron los embarques, canales finales, FOB y precios para ${fn(updatedUnits)} unidades en <b>facturado</b>.`);
+      modal('OC Final Aplicada', `Se actualizaron los embarques, canales finales, FOB y precios para ${fn(updatedUnits)} unidades en <b>facturado (E2–E6)</b>.`);
     }
   } catch(e) {
     busy();
@@ -4268,7 +4268,7 @@ async function assignPtsToForwarder(ptsFile) {
     const detectedEmbs = [...new Set(ptsMap.values())];
     const defaultEmbName = detectedEmbs[0] || '';
 
-    // Clasificar TODAS las líneas facturadas (incluye DEPCO) con esos PTs según su embarque actual
+    // Clasificar TODAS las líneas facturadas (E2–E6 y DEPCO) con esos PTs según su embarque actual
     const fwRows = [], otherEmbRows = [], sameEmbRows = [];
     const ptsInMatriz = new Set();
     const otherByEmb = new Map(); // embarque actual -> { u, pts:Set, arrived }
@@ -6577,7 +6577,7 @@ async function entregarCanalDesdeDepco(selectedIds, embarqueFilter = '') {
 
   modal(
     'Entrega al canal desde DEPCO completada',
-    `Se pasaron <b>${fn(totalUnits)} unidades</b> desde <b>DEPCO</b> a <b>facturado</b>.${tiendasExportedCount > 0 ? `<br><br>📥 Se descargó automáticamente el archivo <b>INGRESOS TIENDAS CONSOLIDADO</b> por <b>${fn(tiendasExportedCount)} unidades</b>.` : ''}`
+    `Se pasaron <b>${fn(totalUnits)} unidades</b> desde <b>DEPCO</b> a <b>facturado (E2–E6)</b>.${tiendasExportedCount > 0 ? `<br><br>📥 Se descargó automáticamente el archivo <b>INGRESOS TIENDAS CONSOLIDADO</b> por <b>${fn(tiendasExportedCount)} unidades</b>.` : ''}`
   );
 }
 
@@ -6807,7 +6807,7 @@ async function loadTiendasFinalDistribution(file) {
 
     if (!p24TiendasRows.length) {
       busy();
-      return modal('Sin registros de TIENDAS en lo facturado', `No se encontraron líneas de <b>TIENDAS</b> en etapa <b>facturado</b> para ${S.brand}.`);
+      return modal('Sin registros de TIENDAS en lo facturado', `No se encontraron líneas de <b>TIENDAS</b> en etapa <b>facturado (E2–E6)</b> para ${S.brand}.`);
     }
 
     // Reiniciar marcas previas de distribución de tiendas para los embarques/facturas presentes en el archivo
@@ -6919,7 +6919,7 @@ async function loadTiendasFinalDistribution(file) {
     const ch = await modal(
       'Confirmar Distribución Final de Tiendas',
       `<div class="space-y-3 text-slate-700">
-         <p>Se actualizará la columna <b>Referencia compra</b> en <b>facturado</b> para <b>${fn(assignedUnits)} unidades</b> con su tienda/centro destino final:</p>
+         <p>Se actualizará la columna <b>Referencia compra</b> en <b>facturado (E2–E6)</b> para <b>${fn(assignedUnits)} unidades</b> con su tienda/centro destino final:</p>
          <div class="p-3 rounded-lg bg-slate-50 border text-xs max-h-44 overflow-y-auto">${storeBadges}</div>
          ${unmatched.length ? `<p class="text-xs text-amber-700"><b>${fn(unmatched.length)} filas</b> no encontraron saldo de TIENDAS en lo facturado para ese SKU/talla/embarque.</p>` : ''}
        </div>`,
@@ -6936,7 +6936,7 @@ async function loadTiendasFinalDistribution(file) {
     busy();
 
 
-    modal('Distribución de Tiendas Aplicada', `Se actualizó <b>Referencia compra</b> con la tienda destino final para <b>${fn(assignedUnits)} unidades</b> en <b>facturado</b>.`);
+    modal('Distribución de Tiendas Aplicada', `Se actualizó <b>Referencia compra</b> con la tienda destino final para <b>${fn(assignedUnits)} unidades</b> en <b>facturado (E2–E6)</b>.`);
   } catch (e) {
     busy();
     modal('Error al cargar distribución de Tiendas', esc(e.message || e));
@@ -7497,7 +7497,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     const shippedEmbsByExactKey = new Map();
     const existingForwarderInvoices = new Set();
     allBrandRows.forEach(r => {
-      if ((st(r) === 'p' || st(r) === 'dep') && r['Factura']) { // facturado y DEPCO: todo lo ya facturado (E6 = entregado al canal)
+      if ((st(r) === 'p' || st(r) === 'dep') && r['Factura']) { // E2–E6 y DEPCO: todo lo ya facturado (E6 = entregado al canal)
         const fNorm = norm(r['Factura']);
         const rEmbRaw = String(r['EMBARQUE'] || '').trim();
         const rEmbUp = rEmbRaw.toUpperCase();
@@ -8826,7 +8826,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     } else {
       const postChoice = await modal(
         'Facturación Aplicada con Éxito',
-        `Se descontaron <b>${fn(matchedUnits)} unidades</b> de <b>E1</b> y pasaron a <b>facturado</b>.<br>
+        `Se descontaron <b>${fn(matchedUnits)} unidades</b> de <b>E1</b> y pasaron a <b>facturado (E2–E6)</b>.<br>
          ${poChanges.length ? `<span class="text-xs text-violet-800">• ${fn(poChangeUnits)} u. cambiaron al PO de la factura (${fn(poChangeGroups.size)} cambio(s) de PO).</span><br>` : ''}
          ${depRes ? `<span class="text-xs text-indigo-800">• ${fn(depRes.converted)} u. quedaron en <b>DEPCO</b> (E3-D / E4) por TIPO DE ORIGEN${depRes.conCanal ? `; ${fn(depRes.conCanal)} u. ya tenían canal final y no se tocaron` : ''}.</span><br>` : ''}
          <span class="text-xs text-slate-600">• Puedes visualizar las ${fn(S.lastBillingPreview.headers.length)} columnas transformadas (incluyendo filtros de <b>FORWARDER</b>) o descargar el Excel maestro.</span>`,
@@ -9371,7 +9371,7 @@ async function openShipmentOcExportModal() {
   busy();
 
   if (!p24All.length) {
-    return modal('Sin embarques en lo facturado', `No se encontraron unidades descontadas en <b>facturado</b> en las temporadas de <b>${esc(S.brand)}</b>.`);
+    return modal('Sin embarques en lo facturado', `No se encontraron unidades descontadas en <b>facturado (E2–E6)</b> en las temporadas de <b>${esc(S.brand)}</b>.`);
   }
 
   const embMap = new Map();
@@ -9394,7 +9394,7 @@ async function openShipmentOcExportModal() {
   const ch = await modal(
     `Exportar OC por Embarque para Producto · ${esc(S.brand)}`,
     `<div class="space-y-3 text-slate-700">
-       <p class="text-xs text-slate-600">Descarga las líneas descontadas en <b>facturado</b> de un embarque (ej. <code>PANAMA 74</code>) para enviárselas a Producto y que asignen <b>Canales Finales</b> y <b>Precios Finales</b>.</p>
+       <p class="text-xs text-slate-600">Descarga las líneas descontadas en <b>facturado (E2–E6)</b> de un embarque (ej. <code>PANAMA 74</code>) para enviárselas a Producto y que asignen <b>Canales Finales</b> y <b>Precios Finales</b>.</p>
        <div>
          <label class="block text-xs font-semibold text-slate-700 mb-1">Embarque (facturado)</label>
          <select id="selExpEmbName" class="border rounded-lg px-3 py-2 text-sm w-full bg-white font-bold text-slate-900">
@@ -9463,7 +9463,7 @@ async function promptExcelExport() {
        </button>
        <button id="btnExpOcShip" class="w-full text-left p-3.5 border-2 border-indigo-200 bg-indigo-50/40 rounded-lg hover:border-indigo-600 hover:bg-indigo-50 transition">
          <div class="font-semibold text-indigo-950 flex items-center gap-2"><i data-lucide="ship" class="w-4 h-4 text-indigo-700"></i> 3. OC por Embarque para Producto (facturado · Consolidar Temporadas)</div>
-         <div class="text-xs text-slate-600 mt-1">Exporta lo descontado en <b>facturado</b> por embarque (ej. <code>PANAMA 74</code>) uniendo automáticamente varias temporadas (ej. <b>FW26 + SS27</b>) para enviar a Producto.</div>
+         <div class="text-xs text-slate-600 mt-1">Exporta lo descontado en <b>facturado (E2–E6)</b> por embarque (ej. <code>PANAMA 74</code>) uniendo automáticamente varias temporadas (ej. <b>FW26 + SS27</b>) para enviar a Producto.</div>
        </button>
        ${String(S.brand).toUpperCase().includes('ADI') ? `
        <button id="btnExpDepcoFinal" class="w-full text-left p-3.5 border-2 border-emerald-200 bg-emerald-50/40 rounded-lg hover:border-emerald-700 hover:bg-emerald-50 transition">
@@ -12089,7 +12089,7 @@ function exportDashSummaryExcel() {
       s.label, s.desc, s.units, Math.round(s.fob * 100) / 100, s.pctUnitsStr, s.pctFobStr
     ])
   ];
-  const crossHeader = first => [first, 'Unidades compradas', 'Compra ($)', 'Unidades facturadas por la marca', 'Facturado por la marca ($)',
+  const crossHeader = first => [first, 'Unidades compradas', 'Compra ($)', 'E2–E6 Facturado por la marca (Unid.)', 'E2–E6 Facturado por la marca ($)',
     'E2 Facturado en forwarder (Unid.)', 'E3 En tránsito (Unid.)', 'E4 En depósito comercial (Unid.)', 'E5-TR Trans (Unid.)', 'E5-DP Depsi (Unid.)',
     'E6 Entregado al canal (Unid.)', 'E6 Entregado al canal ($)',
     'E1 Pendiente por facturar (Unid.)', 'E1 Pendiente por facturar ($)', 'E7 Cancelado por la marca (Unid.)', 'E7 Cancelado por la marca ($)',
@@ -12404,7 +12404,7 @@ async function vDash() {
     addCross(cIniMap, getDashRowCanal(r, 'initial'), effSub, q, vn);
   }
 
-  // Fill rate a canal final (E6 / compra) y fill rate facturado por la marca (facturado / compra), en unidades y en dólares
+  // Fill rate a canal final (E6 / compra) y fill rate facturado por la marca (E2–E6 / compra), en unidades y en dólares
   const e6Units = subStats.e6.units, fobE6 = subStats.e6.fob;
   const o = subStats['10a'].units, fobO = subStats['10a'].fob;
   const d = subStats.drop.units, fobD = subStats.drop.fob;
@@ -12426,7 +12426,7 @@ async function vDash() {
     { key: 'drop', color: '#be123c', dot: 'bg-rose-700', badgeCls: 'bg-rose-50 text-rose-900 border-rose-200', label: 'E7 · Cancelado por la marca', desc: 'Unidades que la marca no entregará' }
   ];
   const dashEtapaLabel = k => (DASH_STAGE_DEFS.find(x => x.key === k) || {}).label
-    || (k === 'facturado' ? 'Facturado por la marca' : k === 'bodegas' ? 'E5 · Trans + Depsi' : k);
+    || (k === 'facturado' ? 'E2–E6 · Facturado por la marca' : k === 'bodegas' ? 'E5 · Trans + Depsi' : k);
   const stageTableItems = DASH_STAGE_DEFS.map(def => ({ ...def, units: subStats[def.key].units, fob: subStats[def.key].fob })).map(item => ({
     ...item,
     pctUnits: t > 0 ? (item.units / t) * 100 : 0,
@@ -12615,11 +12615,14 @@ async function vDash() {
         <div>
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 leading-tight min-h-[2.2em]">${label}</div>
           <div class="text-2xl font-extrabold text-slate-900 mt-1.5 num">${fn(units)}</div>
-          ${fillHtml || `<div class="text-[11px] text-slate-500 mt-0.5">${sub}</div>`}
+          <div class="text-[11px] text-slate-500 mt-0.5">${sub}</div>
         </div>
-        <div class="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-          <span class="text-slate-400 font-medium">Valor FOB</span>
-          <span class="font-mono font-semibold text-slate-800 num">${fmoney(fob)}</span>
+        <div>
+          <div class="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+            <span class="text-slate-400 font-medium">Valor FOB</span>
+            <span class="font-mono font-semibold text-slate-800 num">${fmoney(fob)}</span>
+          </div>
+          ${fillHtml}
         </div>
       </div>`;
   };
@@ -12629,7 +12632,7 @@ async function vDash() {
         <div class="flex items-baseline justify-between text-[11px]"><span class="text-slate-500">${lbl}</span><span class="font-extrabold num ${txtCls}">${p}%</span></div>
         <div class="h-1.5 rounded-full bg-slate-100 overflow-hidden mt-0.5"><div class="h-full ${barCls}" style="width:${Math.min(100, Number(p) || 0)}%"></div></div>
       </div>`;
-    return `<div class="mt-2 space-y-1.5">
+    return `<div class="mt-2 pt-2 border-t border-slate-100 space-y-1.5">
         <div class="text-[10px] font-extrabold uppercase tracking-wider ${txtCls}">${title}</div>
         ${bar(pu, 'Unidades')}
         ${bar(pf, 'Dólares')}
@@ -12638,12 +12641,12 @@ async function vDash() {
   const e5U = subStats.trans.units + subStats.depsi.units, e5F = subStats.trans.fob + subStats.depsi.fob;
   const stageCardsHtml = [
     stageCard('', 'Unidades compradas', t, fobT, selMonthNum > 0 ? esc(monthLabelStr) : 'Total temporada', 'border-l-slate-700'),
-    stageCard('facturado', 'Unidades facturadas por la marca', factU, factF, '', 'border-l-sky-700',
+    stageCard('facturado', 'E2–E6 · Unidades facturadas por la marca', factU, factF, pctStr(factU, t) + ' de la compra', 'border-l-sky-700',
       fillRateInCard('Fill rate facturado', frFact, frFactMoney, 'bg-sky-600', 'text-sky-800')),
     stageCard('fw', 'E2 · Facturado en forwarder', subStats.fw.units, subStats.fw.fob, pctStr(subStats.fw.units, t) + ' de la compra', 'border-l-amber-500'),
     stageCard('transito', 'E3 · En tránsito', subStats.transito.units, subStats.transito.fob, pctStr(subStats.transito.units, t) + ' de la compra', 'border-l-sky-500'),
     stageCard('depco', 'E4 · En depósito comercial', subStats.depco.units, subStats.depco.fob, pctStr(subStats.depco.units, t) + ' · pendiente de Instrucción DEPCO', 'border-l-indigo-600'),
-    stageCard('e6', 'E6 · Entregado al canal final', e6Units, fobE6, '', 'border-l-emerald-600',
+    stageCard('e6', 'E6 · Entregado al canal final', e6Units, fobE6, pctStr(e6Units, t) + ' de la compra', 'border-l-emerald-600',
       fillRateInCard('Fill rate a canal final', fr, frMoney, 'bg-emerald-600', 'text-emerald-800')),
     stageCard('bodegas', 'E5 · Trans – Depsi', e5U, e5F, `TR ${fn(subStats.trans.units)} · DP ${fn(subStats.depsi.units)}`, 'border-l-orange-500'),
     stageCard('drop', 'E7 · Cancelado por la marca (drops)', d, fobD, pctStr(d, t) + ' de la compra', 'border-l-rose-600'),
@@ -12808,7 +12811,7 @@ async function vDash() {
             <tr class="bg-slate-50 text-slate-600 border-b">
               <th class="px-3 py-2 text-left font-semibold">${esc(avOpt.label)}</th>
               <th class="px-3 py-2 text-right font-semibold">Compra (u.)</th>
-              <th class="px-3 py-2 text-right font-semibold text-sky-800" title="E2 + E3 + E4 + E5 + E6">Facturado por la marca</th>
+              <th class="px-3 py-2 text-right font-semibold text-sky-800" title="E2 + E3 + E4 + E5 + E6">E2–E6 Facturado</th>
               <th class="px-3 py-2 text-right font-semibold text-emerald-800">E6 Entregado al canal</th>
               <th class="px-3 py-2 text-right font-semibold text-amber-800">E1 Pendiente</th>
               <th class="px-3 py-2 text-right font-semibold text-rose-800">E7 Cancelado</th>
@@ -14738,7 +14741,7 @@ function exportFilteredBillingExcel(filteredRows, headers) {
 }
 
 
-/* ============ BORRAR UN DETALLE DE FACTURACIÓN CARGADO (Y OPCIONALMENTE REVERTIR SU IMPACTO EN facturado → E1) ============ */
+/* ============ BORRAR UN DETALLE DE FACTURACIÓN CARGADO (Y OPCIONALMENTE REVERTIR SU IMPACTO EN E2–E6 → E1) ============ */
 async function promptDeleteBillingBatch() {
   const hist = getBrandBillingHistory(S.brand);
   if (!hist.length) {
@@ -14778,7 +14781,7 @@ async function promptDeleteBillingBatch() {
        <div class="space-y-2 max-h-64 overflow-y-auto pr-1">${listHtml}</div>
        <label class="flex items-start gap-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950 cursor-pointer">
          <input type="checkbox" id="chkRevertP24OnBillDelete" class="mt-0.5 accent-amber-700" checked>
-         <span><b>También revertir las facturas de este detalle en la base de seguimiento (facturado → E1)</b> para devolver sus unidades a saldo E1 disponible.</span>
+         <span><b>También revertir las facturas de este detalle en la base de seguimiento (E2–E6 → E1)</b> para devolver sus unidades a saldo E1 disponible.</span>
        </label>
      </div>`,
     [['Cancelar', 'c'], ['Eliminar Detalle', 'del', 'danger']]
@@ -15095,7 +15098,7 @@ function vBilling() {
   view.innerHTML = `
     ${isFallbackMode ? `
     <div class="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs mb-3 flex flex-wrap items-center justify-between gap-2">
-      <span>Mostrando las <b>${fn(unifiedRows.length)} líneas facturadas</b> de <b>${S.brand} ${esc(S.season)}</b> con todas sus columnas (${headers.length} cols). Al subir un nuevo archivo en <i>Cargar Detalle de Facturación</i> se mostrará el formato completo SAP de ${esc(S.brand)}.</span>
+      <span>Mostrando las <b>${fn(unifiedRows.length)} líneas facturadas (E2–E6)</b> de <b>${S.brand} ${esc(S.season)}</b> con todas sus columnas (${headers.length} cols). Al subir un nuevo archivo en <i>Cargar Detalle de Facturación</i> se mostrará el formato completo SAP de ${esc(S.brand)}.</span>
     </div>` : ''}
 
     <div class="grid gap-3 grid-cols-2 ${sinSaldoRows.length ? 'xl:grid-cols-5' : 'xl:grid-cols-4'} mb-3">
