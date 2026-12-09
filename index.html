@@ -10032,6 +10032,44 @@ function missingOcFinalAlertHtml(sum) {
     <button type="button" class="btn !bg-red-700 !text-white !border-red-700 !text-xs shrink-0" onclick="$('fOcFinal').click()">Cargar OC Final</button>
   </div>`;
 }
+// Líneas del Detalle de facturación (temporada activa) que no entraron a la Matriz por no tener saldo en E1.
+// Mismo criterio que la tarjeta "Sin saldo en E1" de la pestaña Detalle de facturación.
+function billedWithoutE1Summary(brand = S.brand, season = S.season) {
+  const res = { units: 0, fob: 0, lines: 0, pts: new Set(), invoices: new Set() };
+  const hist = getBrandBillingHistory(brand);
+  if (!hist.length) return res;
+  const isReebok = String(brand).toUpperCase().includes('REEBOK');
+  const qtyIdx = isReebok ? 11 : 10, netValIdx = isReebok ? 16 : 12, tempIdx = isReebok ? 28 : 24;
+  const keys = new Set();
+  for (const mr of S.rows) {
+    const fam = st(mr);
+    if ((fam === 'p' || fam === 'dep' || fam === 'd') && mr['Factura']) keys.add(`${norm(mr['Factura'])}|${normalizePtId(mr['Delivery'])}|${norm(mr['Código'])}`);
+  }
+  const seasonN = norm(season);
+  for (const b of hist) {
+    if (!b || !Array.isArray(b.rows)) continue;
+    for (const r of b.rows) {
+      if (!Array.isArray(r.cells) || norm(r.cells[tempIdx]) !== seasonN) continue;
+      const k = `${norm(r.cells[b.factIdx])}|${normalizePtId(r.ptKey || r.cells[b.ptIdx])}|${norm(r.cells[b.codIdx])}`;
+      if (keys.has(k)) continue;
+      res.units += Number(r.cells[qtyIdx]) || 0;
+      res.fob += Number(r.cells[netValIdx]) || 0;
+      res.lines++;
+      const pt = normalizePtId(r.ptKey || r.cells[b.ptIdx]); if (pt) res.pts.add(pt);
+      const inv = String(r.cells[b.factIdx] || '').trim(); if (inv) res.invoices.add(inv);
+    }
+  }
+  return res;
+}
+function billedWithoutE1AlertHtml(sum) {
+  if (!sum || !sum.units) return '';
+  return `<div class="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-300 text-xs text-rose-950 flex flex-wrap items-center justify-between gap-2">
+    <div>⛔ <b>Facturado por la marca sin saldo en E1:</b> ${fn(sum.units)} u. (${fmoney(sum.fob)}) · ${fn(sum.invoices.size)} factura(s) · ${fn(sum.pts.size)} PT(s).
+      <div class="mt-1 text-[11px] text-rose-800">Están en el <b>Detalle de facturación</b> pero no en la Matriz (su Purchase order no tenía compra en E1), por eso <b>no se cuentan en estas tarjetas</b>. Revisa la compra o cárgalas como compra extra.</div>
+    </div>
+    <button type="button" class="btn !bg-rose-700 !text-white !border-rose-700 !text-xs shrink-0" onclick="S.tab='billing'; if(S.billTab){S.billTab.embarque='__SINSALDO__'; S.billTab.page=1;} render()">Ver en Detalle de facturación</button>
+  </div>`;
+}
 // Temporada: SS = enero–junio, FW = julio–diciembre del año 20YY
 function parseSeasonCode(season) {
   const m = String(season || '').toUpperCase().replace(/\s+/g, '').match(/^(SS|FW)(\d{2})/);
@@ -12860,6 +12898,7 @@ async function vDash() {
 
     <!-- KPIs principales -->
     ${missingOcFinalAlertHtml(missingFinalChannelSummary(S.rows, S.brand))}
+    ${billedWithoutE1AlertHtml(billedWithoutE1Summary(S.brand, S.season))}
     <div class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
       ${stageCardsHtml}
     </div>
@@ -15154,24 +15193,7 @@ function vBilling() {
   const tempsList = [...new Set(scopedRows.map(r => String(r.cells[tempIdx] || '').trim()).filter(Boolean))].sort();
   const canalesList = [...new Set(scopedRows.map(r => String(r.cells[canalIdx] || '').trim()).filter(Boolean))].sort();
 
-  // PTs únicos y resumen por factura / embarque (estado embarcado / parcial forwarder / forwarder)
   const uniquePts = new Set(scopedRows.map(r => String(r.cells[ptIdx] || r.ptKey || '').trim()).filter(Boolean)).size;
-  if (!bt.sumBy) bt.sumBy = 'factura';
-  const sumMap = new Map();
-  for (const r of scopedRows) {
-    const isFw = r.isForwarder || String(r.embarque || '').toUpperCase() === 'FORWARDER';
-    const fact = String(r.cells[factIdx] || '').trim();
-    const emb = String(r.embarque || '').trim() || 'FORWARDER';
-    const key = bt.sumBy === 'embarque' ? emb : fact;
-    if (!sumMap.has(key)) sumMap.set(key, { key, other: new Set(), lines: 0, units: 0, fob: 0, fwUnits: 0 });
-    const g = sumMap.get(key);
-    const q = Number(r.cells[qtyIdx]) || 0;
-    g.lines++; g.units += q; g.fob += Number(r.cells[netValIdx]) || 0;
-    if (isFw) g.fwUnits += q;
-    const oth = bt.sumBy === 'embarque' ? fact : emb;
-    if (oth) g.other.add(oth);
-  }
-  const billSummary = [...sumMap.values()].sort((a, b) => (b.fwUnits > 0) - (a.fwUnits > 0) || b.units - a.units);
 
   if (bt.embarque && !bt.embarque.startsWith('__') && !embarquesList.includes(bt.embarque)) bt.embarque = '';
   if (bt.factura && !facturasList.includes(bt.factura)) bt.factura = '';
@@ -15209,44 +15231,6 @@ function vBilling() {
       ${hist.length ? `<button type="button" onclick="promptDeleteBillingBatch()" class="btn btn-danger !text-xs" title="Eliminar un detalle de facturación cargado">
         <svg class="w-4 h-4 text-red-600 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg> Borrar detalle
       </button>` : ''}
-    </div>
-
-    <div class="bg-white border rounded-lg p-3 mb-3">
-      <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-        <div>
-          <div class="text-sm font-bold text-slate-900">Resumen por ${bt.sumBy === 'embarque' ? 'embarque' : 'factura'}</div>
-          <div class="text-[11px] text-slate-500">Estado: Embarcado (todo con embarque) · Parcial forwarder · Forwarder (nada embarcado). Clic en una fila para filtrar el detalle.</div>
-        </div>
-        <div class="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-xs font-bold">
-          <button type="button" class="px-3 py-1 rounded-md ${bt.sumBy !== 'embarque' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600'}" onclick="S.billTab.sumBy='factura'; vBilling();">Por factura</button>
-          <button type="button" class="px-3 py-1 rounded-md ${bt.sumBy === 'embarque' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600'}" onclick="S.billTab.sumBy='embarque'; vBilling();">Por embarque</button>
-        </div>
-      </div>
-      <div class="overflow-auto border rounded-lg max-h-64">
-        <table class="w-full text-xs">
-          <thead class="sticky top-0 bg-slate-50"><tr class="text-left text-slate-600">
-            <th class="px-2.5 py-1.5">${bt.sumBy === 'embarque' ? 'Embarque' : 'Factura'}</th>
-            <th class="px-2.5 py-1.5">${bt.sumBy === 'embarque' ? 'Facturas' : 'Embarques'}</th>
-            <th class="px-2.5 py-1.5 text-right">Líneas</th><th class="px-2.5 py-1.5 text-right">Unidades</th><th class="px-2.5 py-1.5 text-right">Valor neto</th>
-            <th class="px-2.5 py-1.5 text-right">En forwarder</th><th class="px-2.5 py-1.5">Estado</th>
-          </tr></thead>
-          <tbody>
-            ${billSummary.map(g => `<tr class="border-t cursor-pointer hover:bg-sky-50/50 ${(bt.sumBy === 'embarque' ? bt.embarque === g.key : bt.factura === g.key) ? 'bg-sky-50 font-semibold' : ''}" data-btsum="${esc(g.key)}">
-              <td class="px-2.5 py-1.5 font-bold text-slate-900 whitespace-nowrap">${esc(g.key || '(sin dato)')}</td>
-              <td class="px-2.5 py-1.5 text-[11px] text-slate-600 max-w-[20rem] truncate" title="${esc([...g.other].join(', '))}">${esc([...g.other].slice(0, 4).join(', '))}${g.other.size > 4 ? ` (+${g.other.size - 4})` : ''}</td>
-              <td class="px-2.5 py-1.5 num">${fn(g.lines)}</td>
-              <td class="px-2.5 py-1.5 num font-semibold">${fn(g.units)}</td>
-              <td class="px-2.5 py-1.5 num">${fmoney(g.fob)}</td>
-              <td class="px-2.5 py-1.5 num ${g.fwUnits ? 'text-amber-800 font-semibold' : 'text-slate-400'}">${fn(g.fwUnits)}</td>
-              <td class="px-2.5 py-1.5">${g.fwUnits === 0
-                ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">Embarcado</span>'
-                : g.fwUnits >= g.units
-                  ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">Forwarder</span>'
-                  : '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-orange-100 text-orange-900 border border-orange-300">Parcial forwarder</span>'}</td>
-            </tr>`).join('') || '<tr><td colspan="7" class="p-4 text-center text-slate-400">Sin datos.</td></tr>'}
-          </tbody>
-        </table>
-      </div>
     </div>
 
     <div class="bg-white border rounded-lg p-3 mb-3 flex flex-wrap items-center gap-2">
@@ -15435,15 +15419,6 @@ function vBilling() {
   $('btKpiFw').onclick = () => { bt.embarque = bt.embarque === '__FORWARDER__' ? '' : '__FORWARDER__'; bt.page = 1; vBilling(); };
   if ($('btKpiSinSaldo')) $('btKpiSinSaldo').onclick = () => { bt.embarque = bt.embarque === '__SINSALDO__' ? '' : '__SINSALDO__'; bt.page = 1; vBilling(); };
   $('btKpiSap').onclick = () => { bt.sap = bt.sap === '__MISSING__' ? '' : '__MISSING__'; bt.page = 1; vBilling(); };
-  view.querySelectorAll('[data-btsum]').forEach(tr => {
-    tr.onclick = () => {
-      const k = tr.dataset.btsum;
-      if (bt.sumBy === 'embarque') { bt.embarque = bt.embarque === k ? '' : (k === 'FORWARDER' ? '__FORWARDER__' : k); }
-      else { bt.factura = bt.factura === k ? '' : k; }
-      bt.page = 1;
-      vBilling();
-    };
-  });
 
   icons();
   drawBillingTable();
