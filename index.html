@@ -9593,7 +9593,7 @@ function renderMain() {
     ['mx', 'Compra (Matriz)', 'table', ''],
     ['billing', 'Detalle de facturación', 'receipt', billBadge],
     ['depco', 'Depósito comercial (DEPCO)', 'warehouse', depcoBadge],
-    ['corp', 'Ingresos por mes', 'calendar-range', ''],
+    ['corp', 'Seguimiento Embarques', 'ship', ''],
     ['prio', 'Producto detenido', 'alarm-clock',`<span id="prioTabBadge">${(S.prioCache && S.prioCache[S.brand] && S.prioCache[S.brand].p3Skus > 0) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-red-600 text-white" title="SKUs en alerta Roja (todas las temporadas)">${fn(S.prioCache[S.brand].p3Skus)} rojo</span>` : ''}</span>`],
     ['prices', 'Para Producto', 'bell-ring', alertBadge],
     ['drop', 'E7 Cancelado (Drops)', 'ban', (() => { const p = pendingDropAssignments(); return p.length > 0 ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-300" title="DROPs pendientes de asignar canal">${fn(p.length)}</span>` : ''; })()],
@@ -9839,7 +9839,8 @@ const NAV_GROUPS = [
   { key: 'resumen', label: 'Resumen', icon: 'layout-dashboard', tabs: ['dash'] },
   { key: 'seguimiento', label: 'Seguimiento', icon: 'table', tabs: ['mx', 'billing', 'depco', 'sku', 'drop'] },
   { key: 'alertas', label: 'Alertas', icon: 'bell-ring', tabs: ['prio', 'prices'] },
-  { key: 'cuadre', label: 'Cuadre de saldos', icon: 'scale', tabs: ['cuadre', 'corp'] }
+  { key: 'embarques', label: 'Seguimiento Embarques', icon: 'ship', tabs: ['corp'] },
+  { key: 'cuadre', label: 'Cuadre de saldos', icon: 'scale', tabs: ['cuadre'] }
 ];
 function goNavGroup(key) {
   const g = NAV_GROUPS.find(x => x.key === key);
@@ -13899,21 +13900,22 @@ function getCalendarBaseUrl() {
   return DEFAULT_CALENDAR_URL;
 }
 
+const CALENDAR_TRACKING_AREA = 'planificacion';
 function openShipmentInCalendar(embName, brandName = S.brand) {
   const cleanEmb = String(embName || '').trim();
   if (!cleanEmb || cleanEmb.toUpperCase() === 'FORWARDER' || cleanEmb.toUpperCase() === 'SIN NOMBRE EMBARQUE') return;
   const base = getCalendarBaseUrl();
   try {
     const u = new URL(base);
-    // Desde el tracking siempre se abre en modo CONSULTA: solo Vista Consolidada, Hoja de Resúmenes y Tabla de Arribos, sin edición
-    u.searchParams.set('area', 'tracking');
+    // Desde el tracking se abre con el área de Planificación (Admin): todas las pestañas del Calendario
+    u.searchParams.set('area', CALENDAR_TRACKING_AREA);
     u.searchParams.set('embarque', cleanEmb);
     if (brandName) u.searchParams.set('marca', String(brandName).toUpperCase());
     window.open(u.toString(), '_blank', 'noopener');
   } catch (e) {
     const baseNoArea = base.replace(/([?&])area=[^&]*&?/i, '$1').replace(/[?&]$/, '');
     const sep = baseNoArea.includes('?') ? '&' : '?';
-    window.open(`${baseNoArea}${sep}area=tracking&embarque=${encodeURIComponent(cleanEmb)}&marca=${encodeURIComponent(String(brandName || '').toUpperCase())}`, '_blank', 'noopener');
+    window.open(`${baseNoArea}${sep}area=${CALENDAR_TRACKING_AREA}&embarque=${encodeURIComponent(cleanEmb)}&marca=${encodeURIComponent(String(brandName || '').toUpperCase())}`, '_blank', 'noopener');
   }
 }
 
@@ -13922,11 +13924,11 @@ async function promptConfigureCalendarUrl() {
   const res = await modal(
     'Conexión con Calendario de Embarques (GitHub Pages)',
     `<div class="space-y-3 text-slate-700">
-       <p class="text-xs text-slate-600">Al hacer clic en cualquier embarque (ej. <code>PANAMA 70</code>) en <b>Ingresos por Mes</b>, se abre el Calendario de Embarques en <b>modo consulta</b> (<code>area=tracking</code>): solo <b>Vista Consolidada</b>, <b>Hoja de Resúmenes</b> y <b>Tabla de Arribos</b>, sin posibilidad de editar.</p>
+       <p class="text-xs text-slate-600">Al hacer clic en cualquier embarque (ej. <code>PANAMA 70</code>) en <b>Seguimiento Embarques</b>, se abre el Calendario de Embarques con el área <b>Planificación (Admin)</b> (<code>area=planificacion</code>): todas sus pestañas (Inputs, Gantt Adidas, Gantt Reebok, Consolidado, Microprocesos, Resúmenes, Arribos CD y Alertas).</p>
        <div>
          <label class="block text-xs font-semibold text-slate-700 mb-1">Dirección del Calendario de Embarques</label>
          <input type="url" id="inpCalUrl" class="border rounded px-3 py-2 text-xs font-mono w-full bg-white" value="${esc(cur)}">
-         <p class="text-[11px] text-slate-500 mt-1">El parámetro <code>area</code> se ignora: desde el tracking siempre se usa el modo consulta.</p>
+         <p class="text-[11px] text-slate-500 mt-1">El parámetro <code>area</code> se ignora: desde el tracking siempre se usa el área Planificación.</p>
        </div>
      </div>`,
     [['Cancelar', 'c'], ['Guardar Enlace', 'ok', 1]]
@@ -14066,7 +14068,7 @@ async function vCorp() {
     <div class="bg-white p-4 rounded-lg border mb-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 class="text-base font-bold text-slate-900">Ingresos por Mes · ${esc(scopeLabel)}</h2>
+          <h2 class="text-base font-bold text-slate-900">Seguimiento Embarques · ingresos por mes · ${esc(scopeLabel)}</h2>
           <p class="text-xs text-slate-500">Cada línea va al mes en que <b>realmente ingresó</b>: al CD (E6 / E5-TR / E5-DP) o al depósito comercial (E4), según el Calendario de Embarques. Lo que sigue <b>en tránsito</b> (E3) o en el forwarder (E2) no entra a ningún mes: pasa a su mes cuando el Calendario lo marque <b>arribado</b>. La fecha de factura nunca define el mes. El E1 se muestra aparte.</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
