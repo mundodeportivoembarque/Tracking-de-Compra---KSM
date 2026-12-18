@@ -9666,12 +9666,15 @@ function renderMain() {
     ['prices', 'Para Producto', 'bell-ring', alertBadge],
     ['drop', 'E7 Cancelado (Drops)', 'ban', (() => { const p = pendingDropAssignments(); return p.length > 0 ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-300" title="DROPs pendientes de asignar canal">${fn(p.length)}</span>` : ''; })()],
     ['cuadre', 'Cuadre por etapa', 'scale', ''],
-    ['sku', 'Trazabilidad SKU', 'route', '']
+    ['sku', 'Trazabilidad SKU', 'route', ''],
+    ['obval', 'Validación OB vs Pedido', 'git-compare', (S.obv && S.obv.result) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300" title="Líneas con observación en la última validación">${fn(S.obv.result.obsCount)}</span>` : '']
   ];
+  // Validación OB vs Pedido validador: solo Adidas
+  if (S.tab === 'obval' && !obvBrandOk()) S.tab = 'mx';
   // Navegación agrupada: 4 pestañas principales con sub-pestañas (las vistas no cambian)
   const tabById = Object.fromEntries(tabs.map(t => [t[0], t]));
   const redCount = (S.prioCache && S.prioCache[S.brand] && S.prioCache[S.brand].p3Skus) || 0;
-  const navGroups = NAV_GROUPS.map(g => ({ ...g,
+  const navGroups = NAV_GROUPS.map(g => ({ ...g, tabs: g.tabs.filter(k => k !== 'obval' || obvBrandOk()),
     badge: g.key === 'alertas' && (redCount || openAlertsCount)
       ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-red-600 text-white" title="SKUs en alerta Roja · alertas para Producto abiertas">${fn(redCount + openAlertsCount)}</span>` : '' }));
   const activeGroup = navGroups.find(g => g.tabs.includes(S.tab)) || navGroups[0];
@@ -9899,13 +9902,13 @@ function renderMain() {
     </header>
     <section class="flex-1 min-h-0 overflow-y-auto p-6" id="view"></section>
   `;
-  ({ dash: vDash, sku: vSkuTrace, corp: vCorp, mx: vMx, depco: vDepco, billing: vBilling, prices: vAlerts, prio: vPrio, cuadre: vCuadre, drop: vDrop })[S.tab]();
+  ({ dash: vDash, sku: vSkuTrace, corp: vCorp, mx: vMx, depco: vDepco, billing: vBilling, prices: vAlerts, prio: vPrio, cuadre: vCuadre, drop: vDrop, obval: vObVal })[S.tab]();
 }
 /* ============ NAVEGACIÓN AGRUPADA (4 pestañas principales) ============
    Resumen · Seguimiento (compra inicial / facturación / DEPCO / trazabilidad SKU / drops E7) · Alertas · Cuadre de saldos (+ ingresos por mes) */
 const NAV_GROUPS = [
   { key: 'resumen', label: 'Resumen', icon: 'layout-dashboard', tabs: ['dash'] },
-  { key: 'seguimiento', label: 'Seguimiento', icon: 'table', tabs: ['mx', 'billing', 'depco', 'sku', 'drop'] },
+  { key: 'seguimiento', label: 'Seguimiento', icon: 'table', tabs: ['mx', 'obval', 'billing', 'depco', 'sku', 'drop'] },
   { key: 'alertas', label: 'Alertas', icon: 'bell-ring', tabs: ['prio', 'prices'] },
   { key: 'embarques', label: 'Seguimiento Embarques', icon: 'ship', tabs: ['corp'] },
   { key: 'cuadre', label: 'Cuadre de saldos', icon: 'scale', tabs: ['cuadre'] }
@@ -16182,6 +16185,510 @@ function dropsQuarterNoticeHtml(rows) {
     return `<div class="mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-950">✓ <b>Aviso trimestral de drops · T${q} ${y}:</b> hay ${fn(u)} u. en E7 cargadas este trimestre (último drop: ${esc(last)}).</div>`;
   }
   return `<div class="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">⚠️ <b>Aviso trimestral de drops · T${q} ${y}:</b> no hay drops (E7) cargados en ${esc(S.brand)} ${esc(S.season)} desde el ${esc(qStart)}${last ? ` · último drop registrado: ${esc(last)}` : ' · aún no hay drops registrados'}. Si la marca canceló unidades este trimestre, cárgalos para que la compra cuadre.</div>`;
+}
+
+/* ============ VALIDACIÓN OB (ORDER BOOK ADIDAS) vs PEDIDO VALIDADOR (PRODUCTO) · SOLO ADIDAS ============
+   Paso previo a subir la compra inicial. Regla de Planificación: la OB es la ÚNICA que manda en los drops
+   (Canceled Quantity). La columna DROP y los comentarios de drop del validador NO se usan.
+   Llave: PO + Código + Talla. Temporada desde el prefijo del PO (no desde SEASON de la OB).
+   La OB viene por línea de reparto (Order Item / Schedule Line): se suma por llave antes de comparar.
+   Todo se procesa en el navegador y en memoria (no se guarda en la base hasta "Cargar compra neta"). */
+const obvBrandOk = () => String(S.brand || '').toUpperCase().includes('ADI');
+const OBV_COLS = {
+  ob: {
+    po: ['customerpurchaseno', 'customerpurchaseorder', 'purchaseorderno35char', 'purchaseorderno'],
+    cod: ['articleno', 'article', 'material'],
+    talla: ['size', 'gridvalue'],
+    order: ['orderquantity', 'orderqty'],
+    cancel: ['canceledquantity', 'cancelledquantity', 'canceledqty'],
+    conf: ['cumulconfirmedqty', 'cumulativeconfirmedqty', 'confirmedquantity', 'confirmedqty'],
+    deliv: ['deliveryquantity'],
+    billed: ['billedquantity'],
+    orderNo: ['ordernumber'],
+    status: ['status'],
+    motivo: ['description'],
+    rj: ['rj'],
+    rejDt: ['rejdt', 'rejectiondate'],
+    price: ['netpriceunit', 'netprice'],
+    name: ['articlename']
+  },
+  val: {
+    po: ['po', 'purchaseorderno35char', 'purchaseorderno'],
+    cod: ['article', 'articleno', 'codigo', 'material'],
+    talla: ['size', 'tallamarca', 'talla'],
+    qty: ['qty', 'cantidad'],
+    codNuevo: ['cambiosdecodigosmarca'],
+    codAnt: ['codantiguo'],
+    canal: ['canalvalidador'],
+    concepto: ['conceptooriginal'],
+    fob: ['fob'],
+    fEntrega: ['requireddateddmmyyyy', 'requireddate', 'fechadeentrega'],
+    desc: ['description', 'descripcion'],
+    grupo: ['grupo'],
+    actividad: ['actividad'],
+    linea: ['linea'],
+    genero: ['genero'],
+    pvp: ['pvp'],
+    p4: ['p4'],
+    pmy: ['pmy']
+  }
+};
+const OBV_REQ = { ob: ['po', 'cod', 'talla', 'order', 'cancel', 'conf'], val: ['po', 'cod', 'talla', 'qty'] };
+const OBV_REQ_LABEL = {
+  ob: { po: 'Customer Purchase No', cod: 'Article No', talla: 'Size', order: 'Order Quantity', cancel: 'Canceled Quantity', conf: 'Cumul.confirmed qty' },
+  val: { po: 'PO', cod: 'Article', talla: 'Size', qty: 'Qty' }
+};
+const OBV_FLAGS = [
+  ['obs', 'Con observación', 'bg-amber-100 text-amber-900 border-amber-300'],
+  ['drop', 'Con drop (OB)', 'bg-rose-100 text-rose-900 border-rose-300'],
+  ['dropTotal', 'Drop total', 'bg-rose-200 text-rose-950 border-rose-400'],
+  ['dif', 'Diferencia de cantidad', 'bg-orange-100 text-orange-900 border-orange-300'],
+  ['pend', 'Pendiente de confirmar', 'bg-violet-100 text-violet-900 border-violet-300'],
+  ['soloOb', 'Solo en OB', 'bg-sky-100 text-sky-900 border-sky-300'],
+  ['soloVal', 'Solo en validador', 'bg-indigo-100 text-indigo-900 border-indigo-300'],
+  ['fob', 'Diferencia FOB', 'bg-yellow-100 text-yellow-900 border-yellow-300'],
+  ['codCambio', 'Cruzado por cambio de código', 'bg-teal-100 text-teal-900 border-teal-300'],
+  ['ok', 'Sin observación', 'bg-emerald-100 text-emerald-900 border-emerald-300']
+];
+const obvUp = v => String(v ?? '').trim().toUpperCase();
+const obvTal = v => normTalla(obvUp(v)).replace(/\s+/g, '');
+const obvNum = v => typeof v === 'number' ? v : (Number(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0);
+const obvKey = (po, cod, tal) => po + '¦' + cod + '¦' + tal;
+function obvSeasonFromPO(po) {
+  const u = obvUp(po);
+  const m4 = u.match(/^(FW\d{2}|SS\d{2})/);
+  if (m4) return m4[1];
+  const m3 = u.match(/^S(\d{2})/);
+  return m3 ? 'SS' + m3[1] : '';
+}
+function obvFindHeader(aoa, kind) {
+  const spec = OBV_COLS[kind], req = OBV_REQ[kind];
+  let best = null;
+  for (let r = 0; r < Math.min(aoa.length, 25); r++) {
+    const normed = (aoa[r] || []).map(h => norm(h));
+    const map = {};
+    for (const [k, aliases] of Object.entries(spec)) {
+      for (const a of aliases) { const i = normed.indexOf(a); if (i >= 0) { map[k] = i; break; } }
+    }
+    const hits = req.filter(k => map[k] !== undefined).length;
+    if (hits === req.length) return { row: r, map };
+    if (!best || hits > best.hits) best = { hits, map };
+  }
+  const missing = req.filter(k => !best || best.map[k] === undefined).map(k => OBV_REQ_LABEL[kind][k]);
+  throw new Error(`No encontré las columnas obligatorias: <b>${esc(missing.join(', '))}</b>. Revisa que los títulos estén en una de las primeras filas.`);
+}
+async function obvReadFile(file, kind) {
+  const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', dense: true, cellDates: false, cellText: false, cellHTML: false, cellStyles: false });
+  let lastErr = null;
+  for (const sn of wb.SheetNames) {
+    const aoa = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: true, defval: '', blankrows: false });
+    if (!aoa.length) continue;
+    try { const h = obvFindHeader(aoa, kind); return { sheet: sn, aoa, row: h.row, map: h.map }; }
+    catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('El archivo no tiene filas.');
+}
+function obvAggregateOb(rd) {
+  const m = rd.map, agg = new Map();
+  let lines = 0;
+  const g = (row, k) => m[k] === undefined ? '' : row[m[k]];
+  for (let i = rd.row + 1; i < rd.aoa.length; i++) {
+    const row = rd.aoa[i];
+    if (!row) continue;
+    const po = obvUp(g(row, 'po')), cod = obvUp(g(row, 'cod')), tal = obvTal(g(row, 'talla'));
+    if (!po || !cod) continue;
+    const order = obvNum(g(row, 'order')), cancel = obvNum(g(row, 'cancel')), conf = obvNum(g(row, 'conf'));
+    if (!order && !cancel && !conf) continue;
+    lines++;
+    const k = obvKey(po, cod, tal);
+    let a = agg.get(k);
+    if (!a) {
+      a = { po, cod, talla: tal, order: 0, cancel: 0, conf: 0, deliv: 0, billed: 0, lines: 0, orderNos: new Set(), status: new Set(), motivos: new Set(), rejDt: '', price: 0, name: '' };
+      agg.set(k, a);
+    }
+    a.order += order; a.cancel += cancel; a.conf += conf;
+    a.deliv += obvNum(g(row, 'deliv')); a.billed += obvNum(g(row, 'billed'));
+    a.lines++;
+    const on = String(g(row, 'orderNo') ?? '').trim(); if (on) a.orderNos.add(on);
+    const stt = String(g(row, 'status') ?? '').trim(); if (stt) a.status.add(stt);
+    if (cancel > 0) {
+      const mot = String(g(row, 'motivo') ?? '').trim(), rj = String(g(row, 'rj') ?? '').trim();
+      if (mot || rj) a.motivos.add(rj && mot ? `${rj} · ${mot}` : (mot || rj));
+      const rd2 = fdate(g(row, 'rejDt')); if (rd2) a.rejDt = rd2;
+    }
+    const pr = obvNum(g(row, 'price')); if (pr > 0) a.price = pr;
+    if (!a.name) a.name = String(g(row, 'name') ?? '').trim();
+  }
+  return { agg, lines };
+}
+function obvAggregateVal(rd) {
+  const m = rd.map, agg = new Map();
+  let lines = 0;
+  const g = (row, k) => m[k] === undefined ? '' : row[m[k]];
+  for (let i = rd.row + 1; i < rd.aoa.length; i++) {
+    const row = rd.aoa[i];
+    if (!row) continue;
+    const po = obvUp(g(row, 'po')), cod = obvUp(g(row, 'cod')), tal = obvTal(g(row, 'talla'));
+    if (!po || !cod) continue;
+    const qty = obvNum(g(row, 'qty'));
+    if (!qty) continue;
+    lines++;
+    const k = obvKey(po, cod, tal);
+    let a = agg.get(k);
+    if (!a) {
+      const alts = new Set();
+      [g(row, 'codNuevo'), g(row, 'codAnt')].forEach(v => obvUp(v).split(/[\s,;/|]+/).forEach(x => { if (x && x !== cod && /^[A-Z0-9]{5,}$/.test(x)) alts.add(x); }));
+      a = {
+        po, cod, talla: tal, qty: 0, lines: 0, alts: [...alts],
+        canal: String(g(row, 'canal') ?? '').trim(), concepto: String(g(row, 'concepto') ?? '').trim(),
+        fob: obvNum(g(row, 'fob')), fEntrega: fdate(g(row, 'fEntrega')), desc: String(g(row, 'desc') ?? '').trim(),
+        grupo: String(g(row, 'grupo') ?? '').trim(), actividad: String(g(row, 'actividad') ?? '').trim(),
+        linea: String(g(row, 'linea') ?? '').trim(), genero: String(g(row, 'genero') ?? '').trim(),
+        pvp: obvNum(g(row, 'pvp')), p4: obvNum(g(row, 'p4')), pmy: obvNum(g(row, 'pmy'))
+      };
+      agg.set(k, a);
+    }
+    a.qty += qty; a.lines++;
+  }
+  return { agg, lines };
+}
+function obvCompare(obAgg, valAgg) {
+  const r4 = x => Math.round(x * 10000) / 10000;
+  // Índices de presencia para explicar por qué falta una línea (PO / código en el PO / talla)
+  const idx = agg => { const pos = new Set(), poCod = new Set(); for (const a of agg.values()) { pos.add(a.po); poCod.add(a.po + '¦' + a.cod); } return { pos, poCod }; };
+  const iOb = idx(obAgg), iVal = idx(valAgg);
+  const why = (a, other, otherName) => !other.pos.has(a.po) ? `PO no existe en ${otherName}`
+    : (!other.poCod.has(a.po + '¦' + a.cod) ? `Código no existe en ese PO de ${otherName}` : `Talla no existe en ${otherName} (PO y código sí)`);
+  const usedOb = new Set();
+  const pairs = [];
+  for (const [k, v] of valAgg) { if (obAgg.has(k)) { pairs.push([v, obAgg.get(k), '']); usedOb.add(k); } }
+  // Cambios de código: si la llave no cruza, probar con el código nuevo / antiguo del validador
+  const pendingVal = [];
+  for (const [k, v] of valAgg) {
+    if (obAgg.has(k)) continue;
+    let hit = null;
+    for (const alt of v.alts) { const k2 = obvKey(v.po, alt, v.talla); if (obAgg.has(k2) && !usedOb.has(k2) && !valAgg.has(k2)) { hit = k2; break; } }
+    if (hit) { pairs.push([v, obAgg.get(hit), obAgg.get(hit).cod]); usedOb.add(hit); }
+    else pendingVal.push(v);
+  }
+  const lines = [];
+  const mk = (v, o, codCambio) => {
+    const valQty = v ? v.qty : 0;
+    const order = o ? o.order : 0, cancel = o ? o.cancel : 0, conf = o ? o.conf : 0;
+    const vigente = r4(order - cancel);
+    const f = {};
+    if (v && o) {
+      if (Math.abs(valQty - order) > 1e-6) f.dif = 1;
+      if (cancel > 0) f.drop = 1;
+      if (cancel > 0 && vigente <= 0 && conf <= 0) f.dropTotal = 1;
+      if (Math.abs(vigente - conf) > 1e-6) f.pend = 1;
+      if (v.fob > 0 && o.price > 0 && Math.abs(v.fob - o.price) > 0.05) f.fob = 1;
+      if (codCambio) f.codCambio = 1;
+    } else if (o) { f.soloOb = 1; if (cancel > 0) f.drop = 1; }
+    else f.soloVal = 1;
+    const obs = f.dif || f.drop || f.pend || f.soloOb || f.soloVal || f.fob;
+    if (obs) f.obs = 1; else f.ok = 1;
+    const base = v || o;
+    const estado = f.soloOb ? 'Solo en OB' : f.soloVal ? 'Solo en validador' : f.dropTotal ? 'Drop total' : f.drop ? 'Drop parcial'
+      : f.pend ? 'Pendiente de confirmar' : f.dif ? 'Diferencia de cantidad' : f.fob ? 'Diferencia FOB' : 'OK';
+    const notas = [];
+    if (f.soloOb) notas.push(why(o, iVal, 'el validador'));
+    if (f.soloVal) notas.push(why(v, iOb, 'la OB'));
+    if (f.dif) notas.push(`Validador ${fn(valQty)} vs OB ${fn(order)} (${order - valQty > 0 ? '+' : ''}${fn(r4(order - valQty))})`);
+    if (f.pend) notas.push(`Vigente ${fn(vigente)} vs confirmado ${fn(conf)}`);
+    if (f.fob) notas.push(`FOB validador ${v.fob.toFixed(2)} vs OB ${o.price.toFixed(2)}`);
+    if (codCambio) notas.push(`Cruzado con código ${codCambio} de la OB`);
+    return {
+      temporada: obvSeasonFromPO(base.po) || 'SIN TEMPORADA', po: base.po, cod: v ? v.cod : o.cod, codOb: o ? o.cod : '', talla: base.talla,
+      valQty, order, cancel, conf, vigente, deliv: o ? o.deliv : 0, billed: o ? o.billed : 0,
+      estado, notas: notas.join(' · '), f,
+      motivo: o ? [...o.motivos].join(' | ') : '', status: o ? [...o.status].join(' | ') : '', orderNos: o ? [...o.orderNos].join(', ') : '', rejDt: o ? o.rejDt : '',
+      canalPO: resolveCanalInicialFromPO(base.po), canalVal: v ? v.canal : '', desc: (v && v.desc) || (o && o.name) || '',
+      fobVal: v ? v.fob : 0, priceOb: o ? o.price : 0, v
+    };
+  };
+  for (const [v, o, cc] of pairs) lines.push(mk(v, o, cc));
+  for (const v of pendingVal) lines.push(mk(v, null, ''));
+  for (const [k, o] of obAgg) if (!usedOb.has(k)) lines.push(mk(null, o, ''));
+  lines.sort((a, b) => a.po.localeCompare(b.po) || a.cod.localeCompare(b.cod) || a.talla.localeCompare(b.talla, 'es', { numeric: true }));
+  // Resumen por PO
+  const poMap = new Map();
+  for (const l of lines) {
+    let p = poMap.get(l.po);
+    if (!p) { p = { po: l.po, temporada: l.temporada, canalPO: l.canalPO, valQty: 0, order: 0, cancel: 0, conf: 0, enVal: false, enOb: false, nLines: 0, nObs: 0, nDif: 0 }; poMap.set(l.po, p); }
+    p.valQty += l.valQty; p.order += l.order; p.cancel += l.cancel; p.conf += l.conf; p.nLines++;
+    if (!l.f.soloOb) p.enVal = true;
+    if (!l.f.soloVal) p.enOb = true;
+    if (l.f.obs) p.nObs++;
+    if (l.f.dif) p.nDif++;
+  }
+  const pos = [...poMap.values()].map(p => ({ ...p, estado: p.enVal && p.enOb ? 'En ambos' : (p.enOb ? 'Solo en OB' : 'Solo en validador') }));
+  const seasons = [...new Set(lines.map(l => l.temporada))].sort();
+  const all = obvStats(lines, pos);
+  return { lines, pos, seasons, ...all, obsCount: all.counts.obs, at: new Date() };
+}
+// Totales y conteos por observación (se recalculan al filtrar por temporada)
+function obvStats(lines, pos) {
+  const counts = {};
+  OBV_FLAGS.forEach(([k]) => { counts[k] = 0; });
+  const tot = { valQty: 0, order: 0, cancel: 0, conf: 0, pendU: 0, nVal: 0 };
+  for (const l of lines) {
+    for (const k in l.f) counts[k]++;
+    tot.valQty += l.valQty; tot.order += l.order; tot.cancel += l.cancel; tot.conf += l.conf;
+    if (!l.f.soloOb) tot.nVal++;
+    if (l.f.pend) tot.pendU += l.vigente - l.conf;
+  }
+  return { counts, tot, nLines: lines.length, nPos: pos.length,
+    poSoloOb: pos.filter(p => p.estado === 'Solo en OB').length, poSoloVal: pos.filter(p => p.estado === 'Solo en validador').length, poAmbos: pos.filter(p => p.estado === 'En ambos').length };
+}
+async function obvPickFile(kind, input) {
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  if (!S.obv) S.obv = { f: { flag: 'obs', q: '', season: '', view: 'line', page: 1 } };
+  try {
+    busy(`Leyendo ${kind === 'ob' ? 'Order Book (OB)' : 'Pedido validador'} · ${file.name}…`);
+    await tick();
+    const rd = await obvReadFile(file, kind);
+    busy(`Sumando líneas por PO + código + talla…`);
+    await tick();
+    const ag = kind === 'ob' ? obvAggregateOb(rd) : obvAggregateVal(rd);
+    S.obv[kind] = { name: file.name, sheet: rd.sheet, lines: ag.lines, keys: ag.agg.size, agg: ag.agg };
+    S.obv.result = null;
+    if (S.obv.ob && S.obv.val) {
+      busy('Cruzando OB vs Pedido validador…');
+      await tick();
+      S.obv.result = obvCompare(S.obv.ob.agg, S.obv.val.agg);
+      S.obv.f.page = 1;
+      if (!S.obv.f.season && S.obv.result.seasons.includes(S.season)) S.obv.f.season = S.season;
+    }
+    busy();
+    render();
+  } catch (e) {
+    busy();
+    modal(`Error al leer ${kind === 'ob' ? 'la OB' : 'el Pedido validador'}`, e.message || esc(e));
+  }
+}
+function obvClear() { S.obv = null; render(); }
+function obvSet(k, v) { S.obv.f[k] = v; if (k !== 'page') S.obv.f.page = 1; vObVal(); icons(); }
+function obvFilteredLines() {
+  const R = S.obv.result, f = S.obv.f;
+  const q = String(f.q || '').trim().toUpperCase();
+  return R.lines.filter(l => (!f.season || l.temporada === f.season) && (!f.flag || l.f[f.flag]) &&
+    (!q || `${l.po} ${l.cod} ${l.codOb} ${l.talla} ${l.desc} ${l.canalPO} ${l.canalVal}`.toUpperCase().includes(q)));
+}
+function vObVal() {
+  const view = $('view');
+  const O = S.obv || null, R = O && O.result, f = O ? O.f : {};
+  const fileBox = (kind, title, hint) => {
+    const d = O && O[kind];
+    return `<label class="block p-3.5 rounded-lg border-2 border-dashed ${d ? 'border-emerald-300 bg-emerald-50/50' : 'border-slate-300 bg-white hover:border-slate-500'} cursor-pointer transition">
+      <input type="file" accept=".xlsx,.xls,.xlsb,.csv" class="hidden" onchange="obvPickFile('${kind}', this)">
+      <div class="flex items-center gap-2 font-semibold text-slate-900"><i data-lucide="${d ? 'file-check-2' : 'file-up'}" class="w-4 h-4 ${d ? 'text-emerald-600' : 'text-slate-500'}"></i>${title}</div>
+      ${d ? `<div class="text-xs text-slate-700 mt-1"><b>${esc(d.name)}</b> · hoja ${esc(d.sheet)} · ${fn(d.lines)} filas → ${fn(d.keys)} líneas PO+código+talla <span class="text-slate-400">(clic para cambiar)</span></div>`
+          : `<div class="text-xs text-slate-500 mt-1">${hint}</div>`}
+    </label>`;
+  };
+  let html = `<div class="panel-card p-4 mb-4">
+    <div class="flex flex-wrap items-start justify-between gap-3 mb-3">
+      <div>
+        <h2 class="text-base font-bold text-slate-900 flex items-center gap-2"><i data-lucide="git-compare" class="w-5 h-5 text-slate-700"></i> Validación OB vs Pedido validador · Adidas</h2>
+        <p class="text-xs text-slate-500 mt-1 max-w-3xl">Cruza por <b>PO + Código + Talla</b>. La temporada sale del PO. <b>Los drops salen solo de la OB</b> (<code>Canceled Quantity</code>); la columna DROP del validador no se usa. El neto es <code>Cumul.confirmed qty</code>. Los archivos se procesan aquí mismo y no se guardan hasta que cargues la compra.</p>
+      </div>
+      ${O ? `<button type="button" class="btn !text-xs" onclick="obvClear()"><i data-lucide="x" class="w-4 h-4"></i> Limpiar</button>` : ''}
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+      ${fileBox('ob', '1. Order Book (OB) de la marca', 'Obligatorias: <code>Customer Purchase No</code>, <code>Article No</code>, <code>Size</code>, <code>Order Quantity</code>, <code>Canceled Quantity</code>, <code>Cumul.confirmed qty</code>. Opcionales: Order Number, Status, Description, Rj, Rej. Dt., Net Price/Unit, Delivery/Billed Quantity.')}
+      ${fileBox('val', '2. Pedido validador (Producto)', 'Obligatorias: <code>PO</code>, <code>Article</code>, <code>Size</code>, <code>Qty</code>. Opcionales: CANAL VALIDADOR, FOB, RequiredDate, Description, GRUPO, ACTIVIDAD, LINEA, GENERO, PVP, P4, PMY, CAMBIOS DE CODIGOS MARCA, COD ANTIGUO.')}
+    </div>
+  </div>`;
+  if (!R) {
+    view.innerHTML = html + (O && (O.ob || O.val) ? `<div class="panel-card p-4 text-sm text-slate-600">Falta subir ${O.ob ? 'el <b>Pedido validador</b>' : 'la <b>OB</b>'} para hacer el cruce.</div>` : '');
+    icons();
+    return;
+  }
+  const SX = f.season ? obvStats(R.lines.filter(l => l.temporada === f.season), R.pos.filter(p => p.temporada === f.season)) : R;
+  const T = SX.tot;
+  const kpi = (label, val, sub, cls = 'text-slate-900') => `<div class="panel-card p-3"><div class="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">${label}</div><div class="text-xl font-bold ${cls} mt-0.5">${val}</div><div class="text-[11px] text-slate-500 mt-0.5">${sub}</div></div>`;
+  html += `<div class="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4">
+    ${kpi('Comprado (validador)', fn(T.valQty) + ' u', `${fn(T.nVal)} líneas${f.season ? ' · ' + esc(f.season) : ''}`)}
+    ${kpi('Pedido en OB', fn(T.order) + ' u', `Diferencia vs validador: ${T.order - T.valQty > 0 ? '+' : ''}${fn(T.order - T.valQty)} u`, T.order === T.valQty ? 'text-slate-900' : 'text-orange-700')}
+    ${kpi('Drop (OB)', fn(T.cancel) + ' u', `${T.order ? (T.cancel / T.order * 100).toFixed(1) : 0}% de lo pedido · ${fn(SX.counts.drop)} líneas`, 'text-rose-700')}
+    ${kpi('Neto confirmado', fn(T.conf) + ' u', 'Cumul.confirmed qty', 'text-emerald-700')}
+    ${kpi('Pendiente de confirmar', fn(T.pendU) + ' u', `${fn(SX.counts.pend)} líneas (pedido − drop ≠ confirmado)`, T.pendU ? 'text-violet-700' : 'text-slate-900')}
+  </div>
+  <div class="panel-card p-3 mb-4 text-xs text-slate-700 flex flex-wrap gap-x-6 gap-y-1">
+    <span><b>POs:</b> ${fn(SX.nPos)} en total · ${fn(SX.poAmbos)} en ambos · <b class="text-sky-800">${fn(SX.poSoloOb)} solo en OB</b> · <b class="text-indigo-800">${fn(SX.poSoloVal)} solo en validador</b></span>
+    <span><b>Temporadas (del PO):</b> ${R.seasons.map(s => esc(s)).join(', ')}</span>
+    <span class="text-slate-400">Validado ${R.at.toLocaleString('es')}</span>
+  </div>`;
+  // Filtros
+  const chip = (k, label, cls) => {
+    const on = f.flag === k;
+    return `<button type="button" onclick="obvSet('flag','${k}')" class="px-2.5 py-1 rounded-full text-xs border ${on ? 'ring-2 ring-slate-900 font-bold ' : ''}${cls}">${label} <b>${fn(k ? SX.counts[k] : SX.nLines)}</b></button>`;
+  };
+  const rows = obvFilteredLines();
+  const PAGE = 100;
+  html += `<div class="panel-card p-3 mb-3">
+    <div class="flex flex-wrap items-center gap-2 mb-2.5">
+      <div class="inline-flex rounded-lg border overflow-hidden text-xs">
+        <button type="button" class="px-3 py-1.5 ${f.view === 'line' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','line')">Por línea (PO + código + talla)</button>
+        <button type="button" class="px-3 py-1.5 ${f.view === 'po' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','po')">Por PO</button>
+      </div>
+      <select class="border rounded-lg px-2 py-1.5 text-xs" onchange="obvSet('season', this.value)">
+        <option value="">Todas las temporadas</option>
+        ${R.seasons.map(s => `<option value="${esc(s)}" ${f.season === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+      </select>
+      <input type="search" class="border rounded-lg px-2.5 py-1.5 text-xs w-64" placeholder="Buscar PO, código, talla, descripción…" value="${esc(f.q)}" onchange="obvSet('q', this.value)">
+      <div class="flex-1"></div>
+      <button type="button" class="btn !text-xs" onclick="obvExport()"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar validación (Excel)</button>
+      <button type="button" class="btn btn-p !text-xs" onclick="obvLoadToCompra()"><i data-lucide="upload" class="w-4 h-4"></i> Cargar compra neta al tracking</button>
+    </div>
+    ${f.view === 'line' ? `<div class="flex flex-wrap gap-1.5">${chip('', 'Todas', 'bg-white text-slate-800 border-slate-300')}${OBV_FLAGS.map(([k, l, c]) => chip(k, l, c)).join('')}</div>` : ''}
+  </div>`;
+  if (f.view === 'po') {
+    const q = String(f.q || '').trim().toUpperCase();
+    const pr = R.pos.filter(p => (!f.season || p.temporada === f.season) && (!q || `${p.po} ${p.canalPO}`.toUpperCase().includes(q)))
+      .sort((a, b) => (a.estado === 'En ambos') - (b.estado === 'En ambos') || b.nObs - a.nObs || a.po.localeCompare(b.po));
+    const pg = Math.min(f.page, Math.max(1, Math.ceil(pr.length / PAGE)));
+    html += `<div class="panel-card overflow-x-auto"><table class="w-full text-xs">
+      <thead class="bg-slate-50 text-slate-600"><tr>
+        <th class="p-2 text-left">PO</th><th class="p-2 text-left">Temp.</th><th class="p-2 text-left">Canal (PO)</th><th class="p-2 text-left">Estado</th>
+        <th class="p-2 text-right">Validador</th><th class="p-2 text-right">Pedido OB</th><th class="p-2 text-right">Dif.</th><th class="p-2 text-right">Drop OB</th><th class="p-2 text-right">Confirmado</th><th class="p-2 text-right">Líneas</th><th class="p-2 text-right">Con obs.</th>
+      </tr></thead><tbody>
+      ${pr.slice((pg - 1) * PAGE, pg * PAGE).map(p => `<tr class="border-t hover:bg-slate-50 cursor-pointer" onclick="S.obv.f.view='line';S.obv.f.flag='';obvSet('q','${esc(p.po).replace(/'/g, "\\'")}')">
+        <td class="p-2 font-mono">${esc(p.po)}</td><td class="p-2">${esc(p.temporada)}</td><td class="p-2">${esc(p.canalPO)}</td>
+        <td class="p-2"><span class="px-2 py-0.5 rounded-full border text-[11px] ${p.estado === 'En ambos' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : p.estado === 'Solo en OB' ? 'bg-sky-100 text-sky-900 border-sky-300' : 'bg-indigo-100 text-indigo-900 border-indigo-300'}">${p.estado}</span></td>
+        <td class="p-2 text-right">${fn(p.valQty)}</td><td class="p-2 text-right">${fn(p.order)}</td>
+        <td class="p-2 text-right ${p.order !== p.valQty ? 'text-orange-700 font-bold' : 'text-slate-400'}">${p.order - p.valQty > 0 ? '+' : ''}${fn(p.order - p.valQty)}</td>
+        <td class="p-2 text-right ${p.cancel ? 'text-rose-700 font-bold' : 'text-slate-400'}">${fn(p.cancel)}</td><td class="p-2 text-right">${fn(p.conf)}</td>
+        <td class="p-2 text-right">${fn(p.nLines)}</td><td class="p-2 text-right ${p.nObs ? 'text-amber-700 font-bold' : 'text-slate-400'}">${fn(p.nObs)}</td>
+      </tr>`).join('') || `<tr><td colspan="11" class="p-4 text-center text-slate-500">Sin POs para este filtro.</td></tr>`}
+      </tbody></table></div>${obvPager(pr.length, pg, PAGE)}`;
+  } else {
+    const pg = Math.min(f.page, Math.max(1, Math.ceil(rows.length / PAGE)));
+    const estCls = e => ({ 'OK': 'bg-emerald-50 text-emerald-800 border-emerald-200', 'Solo en OB': 'bg-sky-100 text-sky-900 border-sky-300', 'Solo en validador': 'bg-indigo-100 text-indigo-900 border-indigo-300', 'Drop total': 'bg-rose-200 text-rose-950 border-rose-400', 'Drop parcial': 'bg-rose-100 text-rose-900 border-rose-300', 'Pendiente de confirmar': 'bg-violet-100 text-violet-900 border-violet-300', 'Diferencia de cantidad': 'bg-orange-100 text-orange-900 border-orange-300' }[e] || 'bg-yellow-100 text-yellow-900 border-yellow-300');
+    html += `<div class="panel-card overflow-x-auto"><table class="w-full text-xs">
+      <thead class="bg-slate-50 text-slate-600"><tr>
+        <th class="p-2 text-left">PO</th><th class="p-2 text-left">Código</th><th class="p-2 text-left">Talla</th><th class="p-2 text-left">Descripción</th>
+        <th class="p-2 text-right">Validador</th><th class="p-2 text-right">Pedido OB</th><th class="p-2 text-right">Drop OB</th><th class="p-2 text-right">Confirmado</th>
+        <th class="p-2 text-left">Estado</th><th class="p-2 text-left">Detalle</th><th class="p-2 text-left">Motivo drop (OB)</th>
+      </tr></thead><tbody>
+      ${rows.slice((pg - 1) * PAGE, pg * PAGE).map(l => `<tr class="border-t hover:bg-slate-50 align-top">
+        <td class="p-2 font-mono whitespace-nowrap">${esc(l.po)}<div class="text-[10px] text-slate-400 font-sans">${esc(l.temporada)} · ${esc(l.canalPO)}</div></td>
+        <td class="p-2 font-mono">${esc(l.cod)}${l.codOb && l.codOb !== l.cod ? `<div class="text-[10px] text-teal-700">OB: ${esc(l.codOb)}</div>` : ''}</td>
+        <td class="p-2 font-mono">${esc(l.talla)}</td>
+        <td class="p-2 max-w-[220px] truncate" title="${esc(l.desc)}">${esc(l.desc)}</td>
+        <td class="p-2 text-right">${l.f.soloOb ? '<span class="text-slate-300">—</span>' : fn(l.valQty)}</td>
+        <td class="p-2 text-right ${l.f.dif ? 'text-orange-700 font-bold' : ''}">${l.f.soloVal ? '<span class="text-slate-300">—</span>' : fn(l.order)}</td>
+        <td class="p-2 text-right ${l.cancel ? 'text-rose-700 font-bold' : 'text-slate-400'}">${l.f.soloVal ? '' : fn(l.cancel)}</td>
+        <td class="p-2 text-right ${l.f.pend ? 'text-violet-700 font-bold' : ''}">${l.f.soloVal ? '' : fn(l.conf)}</td>
+        <td class="p-2 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full border text-[11px] ${estCls(l.estado)}">${l.estado}</span></td>
+        <td class="p-2 text-[11px] text-slate-600 max-w-[260px]">${esc(l.notas)}</td>
+        <td class="p-2 text-[11px] text-slate-600 max-w-[220px]">${esc(l.motivo)}${l.status ? `<div class="text-slate-400">${esc(l.status)}</div>` : ''}</td>
+      </tr>`).join('') || `<tr><td colspan="11" class="p-4 text-center text-slate-500">Sin líneas para este filtro.</td></tr>`}
+      </tbody></table></div>${obvPager(rows.length, pg, PAGE)}`;
+  }
+  view.innerHTML = html;
+  icons();
+}
+function obvPager(total, pg, size) {
+  const pages = Math.max(1, Math.ceil(total / size));
+  return `<div class="flex items-center justify-between text-xs text-slate-600 mt-2 px-1">
+    <span>${fn(total)} registro(s) · página ${fn(pg)} de ${fn(pages)}</span>
+    <div class="flex gap-1.5">
+      <button type="button" class="btn !text-xs !py-1" ${pg <= 1 ? 'disabled' : ''} onclick="obvSet('page', ${pg - 1})">Anterior</button>
+      <button type="button" class="btn !text-xs !py-1" ${pg >= pages ? 'disabled' : ''} onclick="obvSet('page', ${pg + 1})">Siguiente</button>
+    </div>
+  </div>`;
+}
+async function obvExport() {
+  const R = S.obv && S.obv.result;
+  if (!R) return;
+  busy('Armando Excel de la validación…');
+  await tick();
+  try {
+    const f = S.obv.f;
+    const lines = R.lines.filter(l => !f.season || l.temporada === f.season);
+    const resumen = [
+      ['Validación OB vs Pedido validador · Adidas'],
+      ['Order Book (OB)', S.obv.ob.name], ['Pedido validador', S.obv.val.name], ['Validado', R.at.toLocaleString('es')], ['Temporada', f.season || 'Todas'],
+      ['Regla', 'Los drops salen solo de la OB (Canceled Quantity). La columna DROP del validador no se usa.'],
+      [],
+      ['Concepto', 'Unidades'],
+      ['Comprado (validador)', lines.reduce((a, l) => a + l.valQty, 0)],
+      ['Pedido en OB (Order Quantity)', lines.reduce((a, l) => a + l.order, 0)],
+      ['Drop OB (Canceled Quantity)', lines.reduce((a, l) => a + l.cancel, 0)],
+      ['Neto confirmado (Cumul.confirmed qty)', lines.reduce((a, l) => a + l.conf, 0)],
+      [],
+      ['Observación', 'Líneas']
+    ];
+    OBV_FLAGS.forEach(([k, label]) => resumen.push([label, lines.filter(l => l.f[k]).length]));
+    const head = ['Temporada', 'PO', 'Canal (PO)', 'Canal validador', 'Código validador', 'Código OB', 'Talla', 'Descripción', 'Qty validador', 'Order Quantity OB', 'Diferencia (OB − validador)', 'Drop OB (Canceled)', 'Vigente (pedido − drop)', 'Confirmado OB', 'Pendiente de confirmar', 'Delivery quantity', 'Billed Quantity', 'Estado', 'Detalle', 'Motivo drop OB', 'Status OB', 'Fecha rechazo', 'Order Number', 'FOB validador', 'Net Price OB'];
+    const aoa = [head];
+    for (const l of lines) aoa.push([l.temporada, l.po, l.canalPO, l.canalVal, l.f.soloOb ? '' : l.cod, l.codOb, l.talla, l.desc, l.f.soloOb ? '' : l.valQty, l.f.soloVal ? '' : l.order, (l.f.soloVal || l.f.soloOb) ? '' : l.order - l.valQty, l.f.soloVal ? '' : l.cancel, l.f.soloVal ? '' : l.vigente, l.f.soloVal ? '' : l.conf, l.f.soloVal ? '' : Math.round((l.vigente - l.conf) * 10000) / 10000, l.deliv, l.billed, l.estado, l.notas, l.motivo, l.status, l.rejDt, l.orderNos, l.fobVal || '', l.priceOb || '']);
+    const poHead = ['PO', 'Temporada', 'Canal (PO)', 'Estado', 'Qty validador', 'Order Quantity OB', 'Diferencia', 'Drop OB', 'Confirmado OB', 'Líneas', 'Líneas con observación'];
+    const poAoa = [poHead, ...R.pos.filter(p => !f.season || p.temporada === f.season).map(p => [p.po, p.temporada, p.canalPO, p.estado, p.valQty, p.order, p.order - p.valQty, p.cancel, p.conf, p.nLines, p.nObs])];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), 'Resumen');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Validación por línea');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(poAoa), 'Por PO');
+    const obsOnly = [head, ...aoa.slice(1).filter((_, i) => lines[i].f.obs)];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(obsOnly), 'Solo observaciones');
+    writeModernExcelFile(wb, `Validacion_OB_vs_Validador_${f.season || 'TODAS'}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  } finally { busy(); }
+}
+async function obvLoadToCompra() {
+  const R = S.obv && S.obv.result;
+  if (!R) return;
+  if (!obvBrandOk()) { modal('Solo Adidas', 'La validación OB vs Pedido validador aplica solo a Adidas.'); return; }
+  const inSeason = R.lines.filter(l => l.temporada === S.season);
+  const otherSeasons = R.lines.filter(l => l.temporada !== S.season && !l.f.soloOb);
+  if (!inSeason.length) {
+    modal('Sin líneas de esta temporada', `Ninguna línea del cruce tiene PO de <b>${esc(S.season)}</b> (temporadas encontradas: ${esc(R.seasons.join(', '))}). Abre la temporada correcta en el menú lateral y vuelve a intentar.`);
+    return;
+  }
+  const cand = inSeason.filter(l => l.v && !l.f.soloVal && !l.f.soloOb);
+  const soloVal = inSeason.filter(l => l.f.soloVal), soloOb = inSeason.filter(l => l.f.soloOb);
+  const pend = cand.filter(l => l.f.pend);
+  const pendExtra = pend.reduce((a, l) => a + Math.max(0, l.vigente - l.conf), 0);
+  const sumU = (arr, fnU) => arr.reduce((a, l) => a + fnU(l), 0);
+  const choice = await modal(`Cargar compra neta · ${esc(S.brand)} ${esc(S.season)}`,
+    `<div class="space-y-2 text-sm">
+      <p>Se arma la compra con las líneas de <b>${esc(S.season)}</b> que están en <b>los dos archivos</b>: los datos de producto vienen del validador y <b>las unidades salen de la OB</b>. El Canal Inicial se deduce del PO, como en una compra inicial normal.</p>
+      <div class="p-2.5 rounded-lg bg-slate-50 border text-xs space-y-1">
+        <div>✅ <b>${fn(cand.length)}</b> líneas · pedido OB <b>${fn(sumU(cand, l => l.order))} u</b> · drop <b class="text-rose-700">${fn(sumU(cand, l => l.cancel))} u</b> · confirmado <b class="text-emerald-700">${fn(sumU(cand, l => l.conf))} u</b></div>
+        <div>⛔ No se cargan los drops totales ni las unidades canceladas (quedan en el Excel de validación).</div>
+        ${soloVal.length ? `<div>⚠️ <b>${fn(soloVal.length)}</b> líneas solo en el validador (${fn(sumU(soloVal, l => l.valQty))} u) <b>no se cargan</b>: la marca no las tiene en la OB.</div>` : ''}
+        ${soloOb.length ? `<div>⚠️ <b>${fn(soloOb.length)}</b> líneas solo en la OB (${fn(sumU(soloOb, l => l.vigente))} u vigentes) <b>no se cargan</b>: no tienen datos de producto en el validador.</div>` : ''}
+        ${otherSeasons.length ? `<div>ℹ️ ${fn(otherSeasons.length)} líneas de otras temporadas (${esc([...new Set(otherSeasons.map(l => l.temporada))].join(', '))}) no se incluyen.</div>` : ''}
+      </div>
+      ${pend.length ? `<div class="p-2.5 rounded-lg bg-violet-50 border border-violet-300 text-violet-950 text-xs">
+        <b>${fn(pend.length)} líneas pendientes de confirmar</b> (pedido − drop ≠ confirmado, ${fn(pendExtra)} u de diferencia). ¿Qué cantidad cargo en esas líneas?
+        <label class="flex items-center gap-2 mt-1.5"><input type="radio" name="obvPendMode" value="conf" checked> Solo lo confirmado por la marca (Cumul.confirmed qty)</label>
+        <label class="flex items-center gap-2"><input type="radio" name="obvPendMode" value="vig"> Lo vigente: pedido − drop (lo aún no cancelado)</label>
+      </div>` : ''}
+      <p class="text-xs text-slate-500">En el siguiente paso el sistema te pide confirmar como en la carga normal (y hace respaldo automático si reemplaza).</p>
+    </div>`,
+    [['Cancelar', 'c'], ['Anexar a compra inicial', 'append'], ['Reemplazar compra inicial', 'replace', 1]]);
+  if (choice !== 'append' && choice !== 'replace') return;
+  const modeEl = document.querySelector('input[name="obvPendMode"]:checked');
+  const mode = modeEl ? modeEl.value : 'conf';
+  const head = ['Temporada', 'Purchase order no. (35 char)', 'Código', 'Talla marca', 'Cantidad', 'FOB', 'Fecha de entrega', 'Descripción', 'Grupo', 'Actividad', 'Línea', 'Género', 'PVP', 'P4', 'PMY', 'OBS'];
+  const aoa = [head];
+  for (const l of cand) {
+    const qty = mode === 'vig' ? Math.max(0, l.vigente) : Math.max(0, l.conf);
+    if (qty <= 0) continue;
+    const v = l.v;
+    const obs = l.cancel > 0 ? `Validación OB: pedido ${l.order} · drop ${l.cancel}` : '';
+    aoa.push([l.temporada, l.po, l.codOb || l.cod, l.talla, qty, v.fob || l.priceOb || 0, v.fEntrega, v.desc, v.grupo, v.actividad, v.linea, v.genero, v.pvp || 0, v.p4 || 0, v.pmy || 0, obs]);
+  }
+  if (aoa.length < 2) { modal('Nada que cargar', 'Todas las líneas quedaron en 0 unidades (drop total o sin confirmar).'); return; }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Compra neta');
+  const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array', compression: true });
+  const file = new File([buf], `Compra_neta_validada_OB_${S.season}.xlsx`, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  if (choice === 'replace') await loadBuyInitial(file); else await loadBuyInitialAppend(file);
 }
 
 function vDrop() {
