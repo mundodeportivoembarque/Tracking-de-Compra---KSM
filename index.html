@@ -16503,7 +16503,14 @@ function vObVal() {
     </div>
   </div>`;
   if (!R) {
-    view.innerHTML = html + (O && (O.ob || O.val) ? `<div class="panel-card p-4 text-sm text-slate-600">Falta subir ${O.ob ? 'el <b>Pedido validador</b>' : 'la <b>OB</b>'} para hacer el cruce.</div>` : '');
+    // Sin OB todavía: con solo el validador ya se puede revisar contra la plantilla de presentación
+    const tplOnly = O && O.val ? `<div class="panel-card p-3 mb-3 flex flex-wrap items-center gap-2">
+        <span class="text-sm font-semibold text-slate-900 flex items-center gap-2"><i data-lucide="clipboard-check" class="w-4 h-4 text-slate-600"></i> Validador vs Plantilla de presentación</span>
+        <input type="search" class="border rounded-lg px-2.5 py-1.5 text-xs w-64" placeholder="Buscar código, descripción, PO…" value="${esc(f.q)}" onchange="obvSet('q', this.value)">
+        <div class="flex-1"></div>
+        <button type="button" class="btn !text-xs" onclick="obvExport()"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar (Excel)</button>
+      </div>${obvTplSection(f)}` : '';
+    view.innerHTML = html + (O && (O.ob || O.val) ? `<div class="panel-card p-4 mb-4 text-sm text-slate-600">Falta subir ${O.ob ? 'el <b>Pedido validador</b>' : 'la <b>OB</b>'} para hacer el cruce de drops.${O.val ? ' Mientras tanto, abajo tienes la revisión contra la plantilla.' : ''}</div>` : '') + tplOnly;
     icons();
     return;
   }
@@ -16534,8 +16541,9 @@ function vObVal() {
       <div class="inline-flex rounded-lg border overflow-hidden text-xs">
         <button type="button" class="px-3 py-1.5 ${f.view === 'line' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','line')">Por línea (PO + código + talla)</button>
         <button type="button" class="px-3 py-1.5 ${f.view === 'po' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','po')">Por PO</button>
+        <button type="button" class="px-3 py-1.5 ${f.view === 'tpl' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','tpl')">Vs Plantilla ${(() => { const TT = obvTplCheck(); return TT && TT.nItems ? `<b class="ml-1 px-1.5 rounded-full ${TT.counts.obs ? 'bg-amber-400 text-amber-950' : 'bg-emerald-200 text-emerald-900'}">${fn(TT.counts.obs)}</b>` : ''; })()}</button>
       </div>
-      <select class="border rounded-lg px-2 py-1.5 text-xs" onchange="obvSet('season', this.value)">
+      <select class="border rounded-lg px-2 py-1.5 text-xs ${f.view === 'tpl' ? 'hidden' : ''}" onchange="obvSet('season', this.value)">
         <option value="">Todas las temporadas</option>
         ${R.seasons.map(s => `<option value="${esc(s)}" ${f.season === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
       </select>
@@ -16546,7 +16554,9 @@ function vObVal() {
     </div>
     ${f.view === 'line' ? `<div class="flex flex-wrap gap-1.5">${chip('', 'Todas', 'bg-white text-slate-800 border-slate-300')}${OBV_FLAGS.map(([k, l, c]) => chip(k, l, c)).join('')}</div>` : ''}
   </div>`;
-  if (f.view === 'po') {
+  if (f.view === 'tpl') {
+    html += obvTplSection(f);
+  } else if (f.view === 'po') {
     const q = String(f.q || '').trim().toUpperCase();
     const pr = R.pos.filter(p => (!f.season || p.temporada === f.season) && (!q || `${p.po} ${p.canalPO}`.toUpperCase().includes(q)))
       .sort((a, b) => (a.estado === 'En ambos') - (b.estado === 'En ambos') || b.nObs - a.nObs || a.po.localeCompare(b.po));
@@ -16602,9 +16612,23 @@ function obvPager(total, pg, size) {
     </div>
   </div>`;
 }
+function obvTplSheetAoa() {
+  const T = obvTplCheck();
+  if (!T || !T.nItems) return null;
+  const aoa = [['Código validador', 'Código plantilla', 'Descripción', 'POs', 'Unidades', 'Grupo validador', 'Grupo plantilla', 'Tallas validador', 'Tallas fuera de la curva', `Curva plantilla (${T.sizeCol || 'sin columna'})`, 'FOB validador', 'FOB plantilla', 'PVP validador', 'PVP plantilla', 'Estado', 'Detalle']];
+  for (const c of T.codes) aoa.push([c.cod, c.codTpl, c.desc, c.pos.join(', '), c.qty, c.grupoVal, c.grupoTpl, c.tallasVal.join(', '), c.faltan.join(', '), c.curva.join(', '), c.fobVal, c.fobTpl || '', c.pvpVal, c.pvpTpl || '', c.estado, c.notas]);
+  return aoa;
+}
 async function obvExport() {
   const R = S.obv && S.obv.result;
-  if (!R) return;
+  if (!R) {
+    const tA = S.obv && S.obv.val ? obvTplSheetAoa() : null;
+    if (!tA) { modal('Nada que exportar', 'Sube el Pedido validador (y la plantilla de presentación en Maestros) o la OB para generar el Excel.'); return; }
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(tA), 'Diferencias plantilla');
+    writeModernExcelFile(wb, `Validador_vs_Plantilla_${S.season}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    return;
+  }
   busy('Armando Excel de la validación…');
   await tick();
   try {
@@ -16635,6 +16659,8 @@ async function obvExport() {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(poAoa), 'Por PO');
     const obsOnly = [head, ...aoa.slice(1).filter((_, i) => lines[i].f.obs)];
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(obsOnly), 'Solo observaciones');
+    const tA = obvTplSheetAoa();
+    if (tA) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(tA), `Vs plantilla ${S.season}`.slice(0, 31));
     writeModernExcelFile(wb, `Validacion_OB_vs_Validador_${f.season || 'TODAS'}_${new Date().toISOString().slice(0, 10)}.xlsx`);
   } finally { busy(); }
 }
@@ -16653,8 +16679,16 @@ async function obvLoadToCompra() {
   const pend = cand.filter(l => l.f.pend);
   const pendExtra = pend.reduce((a, l) => a + Math.max(0, l.vigente - l.conf), 0);
   const sumU = (arr, fnU) => arr.reduce((a, l) => a + fnU(l), 0);
+  // Aviso previo: diferencias contra la plantilla de presentación (evita reprocesos después de subir la compra)
+  const TT = obvTplCheck();
+  const tplWarn = !TT ? '' : !TT.nItems
+    ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 text-xs">⚠️ No hay <b>plantilla de presentación</b> cargada para ${esc(S.season)}: la compra entrará sin enriquecer (grupo, descripción, precios). Te conviene subirla antes en Maestros.</div>`
+    : TT.counts.obs ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 text-xs">⚠️ <b>${fn(TT.counts.obs)} código(s) con diferencias contra la plantilla</b>:
+        ${[['sinTpl', 'no están en la plantilla'], ['grupo', 'grupo distinto'], ['tallas', 'tallas fuera de la curva'], ['fob', 'FOB distinto'], ['pvp', 'PVP distinto']].filter(([k]) => TT.counts[k]).map(([k, l]) => `${fn(TT.counts[k])} ${l}`).join(' · ')}.
+        Revísalos en <b>Vs Plantilla</b> antes de cargar para no reprocesar.</div>` : `<div class="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">✅ Todos los códigos cuadran con la plantilla de presentación.</div>`;
   const choice = await modal(`Cargar compra neta · ${esc(S.brand)} ${esc(S.season)}`,
     `<div class="space-y-2 text-sm">
+      ${tplWarn}
       <p>Se arma la compra con las líneas de <b>${esc(S.season)}</b> que están en <b>los dos archivos</b>: los datos de producto vienen del validador y <b>las unidades salen de la OB</b>. El Canal Inicial se deduce del PO, como en una compra inicial normal.</p>
       <div class="p-2.5 rounded-lg bg-slate-50 border text-xs space-y-1">
         <div>✅ <b>${fn(cand.length)}</b> líneas · pedido OB <b>${fn(sumU(cand, l => l.order))} u</b> · drop <b class="text-rose-700">${fn(sumU(cand, l => l.cancel))} u</b> · confirmado <b class="text-emerald-700">${fn(sumU(cand, l => l.conf))} u</b></div>
@@ -16689,6 +16723,134 @@ async function obvLoadToCompra() {
   const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array', compression: true });
   const file = new File([buf], `Compra_neta_validada_OB_${S.season}.xlsx`, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   if (choice === 'replace') await loadBuyInitial(file); else await loadBuyInitialAppend(file);
+}
+/* ---- Pedido validador vs Plantilla de presentación (la que ya está cargada en Maestros para Adidas + temporada abierta) ----
+   Por código: que exista en la plantilla, que sus tallas estén en la curva de la plantilla (con la conversión de Maestros),
+   que el Grupo coincida y que FOB / PVP no difieran. Así la compra entra limpia y no hay reproceso. */
+const OBV_TPL_SIZE_RX = /^(tallas|talla|curva|curvas|curvadetallas|curvatallas|curvadetalla|rangodetallas|rangotallas|sizes|size|sizerange|sizecurve|localsizes|tallaslocales|tallasmarca|gridvalue|gridvalues)$/;
+const OBV_TPL_FLAGS = [
+  ['obs', 'Con diferencia', 'bg-amber-100 text-amber-900 border-amber-300'],
+  ['sinTpl', 'No está en la plantilla', 'bg-rose-100 text-rose-900 border-rose-300'],
+  ['grupo', 'Grupo distinto', 'bg-orange-100 text-orange-900 border-orange-300'],
+  ['tallas', 'Tallas fuera de la curva', 'bg-violet-100 text-violet-900 border-violet-300'],
+  ['sinCurva', 'Plantilla sin curva de tallas', 'bg-slate-100 text-slate-800 border-slate-300'],
+  ['fob', 'FOB distinto', 'bg-yellow-100 text-yellow-900 border-yellow-300'],
+  ['pvp', 'PVP distinto', 'bg-sky-100 text-sky-900 border-sky-300'],
+  ['ok', 'Sin diferencia', 'bg-emerald-100 text-emerald-900 border-emerald-300']
+];
+function obvTplCheck() {
+  const O = S.obv;
+  if (!O || !O.val || !obvBrandOk()) return null;
+  const key = sbKey();
+  const tpl = getTplData(key);
+  const items = tpl.items || {};
+  const nItems = Object.keys(items).length;
+  const m = O.tplMemo;
+  if (m && m.valAgg === O.val.agg && m.items === items && m.n === nItems && m.key === key) return m.res;
+  const headers = Array.isArray(tpl.headers) ? tpl.headers : [];
+  const sizeIdx = headers.findIndex(h => OBV_TPL_SIZE_RX.test(norm(h)));
+  const sizeCol = sizeIdx >= 0 ? headers[sizeIdx] : '';
+  const sapLk = buildTallaSapLookup();
+  const sapCands = t => getTallaSapCandidates(t, '', sapLk).map(x => obvTal(x));
+  const r2 = x => Math.round(x * 100) / 100;
+  // Agrupar el validador por código (solo POs de la temporada abierta: la plantilla es por temporada)
+  const byCod = new Map();
+  let otherSeason = 0;
+  for (const v of O.val.agg.values()) {
+    const temp = obvSeasonFromPO(v.po);
+    if (temp && temp !== S.season) { otherSeason++; continue; }
+    let c = byCod.get(v.cod);
+    if (!c) { c = { cod: v.cod, alts: new Set(), desc: v.desc, pos: new Set(), qty: 0, tallas: new Map(), grupos: new Set(), fobs: new Set(), pvps: new Set() }; byCod.set(v.cod, c); }
+    v.alts.forEach(a => c.alts.add(a));
+    c.pos.add(v.po); c.qty += v.qty;
+    c.tallas.set(v.talla, (c.tallas.get(v.talla) || 0) + v.qty);
+    const g = normalizarGrupo(v.grupo); if (g) c.grupos.add(g);
+    if (v.fob > 0) c.fobs.add(r2(v.fob));
+    if (v.pvp > 0) c.pvps.add(r2(v.pvp));
+    if (!c.desc && v.desc) c.desc = v.desc;
+  }
+  const codes = [];
+  for (const c of byCod.values()) {
+    let it = items[norm(c.cod)], codTpl = it ? c.cod : '';
+    if (!it) for (const a of c.alts) { if (items[norm(a)]) { it = items[norm(a)]; codTpl = a; break; } }
+    const f = {}, notas = [];
+    const tallasVal = [...c.tallas.keys()].sort((a, b) => a.localeCompare(b, 'es', { numeric: true }));
+    let curva = [], faltan = [];
+    const grupoTpl = it ? normalizarGrupo(it.grupo) : '';
+    const grupoVal = [...c.grupos].join(' / ');
+    if (!it) { f.sinTpl = 1; notas.push('El código no existe en la plantilla de ' + S.season); }
+    else {
+      if (codTpl !== c.cod) notas.push(`En la plantilla está como ${codTpl}`);
+      if (grupoTpl && c.grupos.size && (c.grupos.size > 1 || !c.grupos.has(grupoTpl))) { f.grupo = 1; notas.push(`Grupo: validador ${grupoVal} vs plantilla ${grupoTpl}`); }
+      if (sizeIdx >= 0) {
+        const raw = Array.isArray(it.fullRow) ? it.fullRow[sizeIdx] : '';
+        curva = String(raw ?? '').split(/[,;|\n]+/).map(obvTal).filter(Boolean);
+        if (!curva.length) { f.sinCurva = 1; notas.push('La plantilla no trae curva de tallas para este código'); }
+        else {
+          const cTal = new Set(curva), cSap = new Set(curva.flatMap(sapCands));
+          faltan = tallasVal.filter(t => !cTal.has(t) && !sapCands(t).some(x => cSap.has(x)));
+          if (faltan.length) { f.tallas = 1; notas.push(`Tallas que no están en la curva: ${faltan.join(', ')}`); }
+        }
+      }
+      if (it.fob > 0 && c.fobs.size && [...c.fobs].some(x => Math.abs(x - it.fob) > 0.05)) { f.fob = 1; notas.push(`FOB validador ${[...c.fobs].join(' / ')} vs plantilla ${r2(it.fob)}`); }
+      if (it.pvp > 0 && c.pvps.size && [...c.pvps].some(x => Math.abs(x - it.pvp) > 0.01)) { f.pvp = 1; notas.push(`PVP validador ${[...c.pvps].join(' / ')} vs plantilla ${r2(it.pvp)}`); }
+    }
+    if (f.sinTpl || f.grupo || f.tallas || f.sinCurva || f.fob || f.pvp) f.obs = 1; else f.ok = 1;
+    codes.push({ cod: c.cod, codTpl, desc: (it && it.descripcion) || c.desc, pos: [...c.pos], qty: c.qty, tallasVal, curva, faltan, grupoVal, grupoTpl,
+      fobVal: [...c.fobs].join(' / '), fobTpl: it ? it.fob : 0, pvpVal: [...c.pvps].join(' / '), pvpTpl: it ? it.pvp : 0, f, notas: notas.join(' · '),
+      estado: f.sinTpl ? 'No está en la plantilla' : f.grupo ? 'Grupo distinto' : f.tallas ? 'Tallas fuera de la curva' : f.fob ? 'FOB distinto' : f.pvp ? 'PVP distinto' : f.sinCurva ? 'Sin curva en plantilla' : 'OK' });
+  }
+  codes.sort((a, b) => (b.f.obs || 0) - (a.f.obs || 0) || a.cod.localeCompare(b.cod));
+  const counts = {};
+  OBV_TPL_FLAGS.forEach(([k]) => { counts[k] = codes.filter(c => c.f[k]).length; });
+  const res = { key, nItems, sizeCol, codes, counts, otherSeason };
+  O.tplMemo = { valAgg: O.val.agg, items, n: nItems, key, res };
+  return res;
+}
+function obvTplSection(f) {
+  const T = obvTplCheck();
+  if (!T) return '';
+  if (!T.nItems) {
+    return `<div class="panel-card p-4 border-l-4 border-l-amber-500 text-sm">
+      <b>No hay plantilla de presentación cargada para ${esc(S.brand)} ${esc(S.season)}.</b>
+      <div class="text-xs text-slate-600 mt-1">Súbela en <b>Maestros → Plantilla de presentación</b> y vuelve a esta vista: la revisión se hace sola, sin volver a subir el validador.</div>
+    </div>`;
+  }
+  const q = String(f.q || '').trim().toUpperCase();
+  const tf = f.tflag === undefined ? 'obs' : f.tflag;
+  const list = T.codes.filter(c => (!tf || c.f[tf]) && (!q || `${c.cod} ${c.codTpl} ${c.desc} ${c.pos.join(' ')}`.toUpperCase().includes(q)));
+  const PAGE = 100;
+  const pg = Math.min(f.page, Math.max(1, Math.ceil(list.length / PAGE)));
+  const chip = (k, label, cls) => `<button type="button" onclick="obvSet('tflag','${k}')" class="px-2.5 py-1 rounded-full text-xs border ${tf === k ? 'ring-2 ring-slate-900 font-bold ' : ''}${cls}">${label} <b>${fn(k ? T.counts[k] : T.codes.length)}</b></button>`;
+  const estCls = e => e === 'OK' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : e === 'No está en la plantilla' ? 'bg-rose-100 text-rose-900 border-rose-300' : e === 'Grupo distinto' ? 'bg-orange-100 text-orange-900 border-orange-300' : e === 'Tallas fuera de la curva' ? 'bg-violet-100 text-violet-900 border-violet-300' : 'bg-yellow-100 text-yellow-900 border-yellow-300';
+  return `<div class="panel-card p-3 mb-3 text-xs text-slate-700">
+      <div class="flex flex-wrap gap-x-6 gap-y-1 mb-2">
+        <span><b>Plantilla ${esc(S.brand)} ${esc(S.season)}:</b> ${fn(T.nItems)} SKUs</span>
+        <span><b>Códigos del validador (${esc(S.season)}):</b> ${fn(T.codes.length)}</span>
+        <span><b>Curva de tallas:</b> ${T.sizeCol ? `columna <code>${esc(T.sizeCol)}</code> de la plantilla` : '<span class="text-amber-700 font-semibold">la plantilla no tiene una columna de tallas reconocible (TALLAS, CURVA, SIZES…): no se revisan tallas</span>'}</span>
+        ${T.otherSeason ? `<span class="text-slate-500">${fn(T.otherSeason)} líneas del validador con PO de otra temporada no se revisan aquí</span>` : ''}
+      </div>
+      <div class="flex flex-wrap gap-1.5">${chip('', 'Todos', 'bg-white text-slate-800 border-slate-300')}${OBV_TPL_FLAGS.filter(([k]) => k !== 'tallas' && k !== 'sinCurva' || T.sizeCol).map(([k, l, c]) => chip(k, l, c)).join('')}</div>
+    </div>
+    <div class="panel-card overflow-x-auto"><table class="w-full text-xs">
+      <thead class="bg-slate-50 text-slate-600"><tr>
+        <th class="p-2 text-left">Código</th><th class="p-2 text-left">Descripción</th><th class="p-2 text-right">Unid.</th>
+        <th class="p-2 text-left">Grupo validador → plantilla</th><th class="p-2 text-left">Tallas validador</th><th class="p-2 text-left">Curva plantilla</th>
+        <th class="p-2 text-right">FOB val. / plant.</th><th class="p-2 text-right">PVP val. / plant.</th><th class="p-2 text-left">Estado</th><th class="p-2 text-left">Detalle</th>
+      </tr></thead><tbody>
+      ${list.slice((pg - 1) * PAGE, pg * PAGE).map(c => `<tr class="border-t hover:bg-slate-50 align-top">
+        <td class="p-2 font-mono">${esc(c.cod)}${c.codTpl && c.codTpl !== c.cod ? `<div class="text-[10px] text-teal-700">Plantilla: ${esc(c.codTpl)}</div>` : ''}<div class="text-[10px] text-slate-400 font-sans">${fn(c.pos.length)} PO(s)</div></td>
+        <td class="p-2 max-w-[200px] truncate" title="${esc(c.desc)}">${esc(c.desc)}</td>
+        <td class="p-2 text-right">${fn(c.qty)}</td>
+        <td class="p-2 ${c.f.grupo ? 'text-orange-700 font-bold' : ''}">${esc(c.grupoVal || '—')} → ${esc(c.grupoTpl || '—')}</td>
+        <td class="p-2 font-mono max-w-[180px]">${c.tallasVal.map(t => `<span class="${c.faltan.includes(t) ? 'text-violet-700 font-bold underline' : ''}">${esc(t)}</span>`).join(', ')}</td>
+        <td class="p-2 font-mono max-w-[180px] text-slate-500">${esc(c.curva.join(', ') || '—')}</td>
+        <td class="p-2 text-right ${c.f.fob ? 'text-yellow-800 font-bold' : ''}">${esc(c.fobVal || '—')} / ${c.fobTpl ? c.fobTpl.toFixed(2) : '—'}</td>
+        <td class="p-2 text-right ${c.f.pvp ? 'text-sky-800 font-bold' : ''}">${esc(c.pvpVal || '—')} / ${c.pvpTpl ? c.pvpTpl.toFixed(2) : '—'}</td>
+        <td class="p-2 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full border text-[11px] ${estCls(c.estado)}">${c.estado}</span></td>
+        <td class="p-2 text-[11px] text-slate-600 max-w-[260px]">${esc(c.notas)}</td>
+      </tr>`).join('') || `<tr><td colspan="10" class="p-4 text-center text-slate-500">Sin códigos para este filtro.</td></tr>`}
+      </tbody></table></div>${obvPager(list.length, pg, PAGE)}`;
 }
 
 function vDrop() {
