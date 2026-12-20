@@ -9667,7 +9667,7 @@ function renderMain() {
     ['drop', 'E7 Cancelado (Drops)', 'ban', (() => { const p = pendingDropAssignments(); return p.length > 0 ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-300" title="DROPs pendientes de asignar canal">${fn(p.length)}</span>` : ''; })()],
     ['cuadre', 'Cuadre por etapa', 'scale', ''],
     ['sku', 'Trazabilidad SKU', 'route', ''],
-    ['obval', 'Validación OB vs Pedido', 'git-compare', (S.obv && S.obv.result) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300" title="Líneas con observación en la última validación">${fn(S.obv.result.obsCount)}</span>` : '']
+    ['obval', 'Validación OB vs Pedido', 'git-compare', (S.obv && S.obv.result) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300" title="Unidades del validador con observación en la última validación">${fn(S.obv.result.units.obs)} u</span>` : '']
   ];
   // Validación OB vs Pedido validador: solo Adidas
   if (S.tab === 'obval' && !obvBrandOk()) S.tab = 'mx';
@@ -16427,18 +16427,29 @@ function obvCompare(obAgg, valAgg) {
   const all = obvStats(lines, pos);
   return { lines, pos, seasons, ...all, obsCount: all.counts.obs, at: new Date() };
 }
+// Unidades que representa cada filtro (no filas): drop = canceladas OB, diferencia = OB − validador, etc.
+function obvFlagUnits(k, l) {
+  if (k === 'drop' || k === 'dropTotal') return l.cancel;
+  if (k === 'dif') return l.order - l.valQty;
+  if (k === 'pend') return l.vigente - l.conf;
+  if (k === 'soloOb') return l.order;
+  return l.valQty;
+}
+const OBV_FLAG_UNIT_HINT = { '': 'unidades del validador', obs: 'unidades del validador', ok: 'unidades del validador', fob: 'unidades del validador', codCambio: 'unidades del validador', soloVal: 'unidades del validador',
+  drop: 'unidades canceladas en la OB', dropTotal: 'unidades canceladas en la OB', dif: 'diferencia OB − validador', pend: 'pedido − drop − confirmado', soloOb: 'unidades pedidas en la OB' };
 // Totales y conteos por observación (se recalculan al filtrar por temporada)
 function obvStats(lines, pos) {
-  const counts = {};
-  OBV_FLAGS.forEach(([k]) => { counts[k] = 0; });
+  const counts = {}, units = { '': 0 };
+  OBV_FLAGS.forEach(([k]) => { counts[k] = 0; units[k] = 0; });
   const tot = { valQty: 0, order: 0, cancel: 0, conf: 0, pendU: 0, nVal: 0 };
   for (const l of lines) {
-    for (const k in l.f) counts[k]++;
+    for (const k in l.f) { counts[k]++; units[k] += obvFlagUnits(k, l); }
+    units[''] += l.valQty;
     tot.valQty += l.valQty; tot.order += l.order; tot.cancel += l.cancel; tot.conf += l.conf;
     if (!l.f.soloOb) tot.nVal++;
     if (l.f.pend) tot.pendU += l.vigente - l.conf;
   }
-  return { counts, tot, nLines: lines.length, nPos: pos.length,
+  return { counts, units, tot, nLines: lines.length, nPos: pos.length,
     poSoloOb: pos.filter(p => p.estado === 'Solo en OB').length, poSoloVal: pos.filter(p => p.estado === 'Solo en validador').length, poAmbos: pos.filter(p => p.estado === 'En ambos').length };
 }
 async function obvPickFile(kind, input) {
@@ -16532,7 +16543,7 @@ function vObVal() {
   // Filtros
   const chip = (k, label, cls) => {
     const on = f.flag === k;
-    return `<button type="button" onclick="obvSet('flag','${k}')" class="px-2.5 py-1 rounded-full text-xs border ${on ? 'ring-2 ring-slate-900 font-bold ' : ''}${cls}">${label} <b>${fn(k ? SX.counts[k] : SX.nLines)}</b></button>`;
+    return `<button type="button" onclick="obvSet('flag','${k}')" class="px-2.5 py-1 rounded-full text-xs border ${on ? 'ring-2 ring-slate-900 font-bold ' : ''}${cls}">${label} <b>${fn(SX.units[k])} u</b></button>`.replace('<button type="button"', `<button type="button" title="${esc(OBV_FLAG_UNIT_HINT[k] || '')} · ${fn(k ? SX.counts[k] : SX.nLines)} línea(s) PO+código+talla"`);
   };
   const rows = obvFilteredLines();
   const PAGE = 100;
@@ -16541,7 +16552,7 @@ function vObVal() {
       <div class="inline-flex rounded-lg border overflow-hidden text-xs">
         <button type="button" class="px-3 py-1.5 ${f.view === 'line' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','line')">Por línea (PO + código + talla)</button>
         <button type="button" class="px-3 py-1.5 ${f.view === 'po' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','po')">Por PO</button>
-        <button type="button" class="px-3 py-1.5 ${f.view === 'tpl' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','tpl')">Vs Plantilla ${(() => { const TT = obvTplCheck(); return TT && TT.nItems ? `<b class="ml-1 px-1.5 rounded-full ${TT.counts.obs ? 'bg-amber-400 text-amber-950' : 'bg-emerald-200 text-emerald-900'}">${fn(TT.counts.obs)}</b>` : ''; })()}</button>
+        <button type="button" class="px-3 py-1.5 ${f.view === 'tpl' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','tpl')">Vs Plantilla ${(() => { const TT = obvTplCheck(); return TT && TT.nItems ? `<b class="ml-1 px-1.5 rounded-full ${TT.counts.obs ? 'bg-amber-400 text-amber-950' : 'bg-emerald-200 text-emerald-900'}" title="Unidades con diferencia contra la plantilla">${fn(TT.units.obs)} u</b>` : ''; })()}</button>
       </div>
       <select class="border rounded-lg px-2 py-1.5 text-xs ${f.view === 'tpl' ? 'hidden' : ''}" onchange="obvSet('season', this.value)">
         <option value="">Todas las temporadas</option>
@@ -16574,7 +16585,17 @@ function vObVal() {
         <td class="p-2 text-right ${p.cancel ? 'text-rose-700 font-bold' : 'text-slate-400'}">${fn(p.cancel)}</td><td class="p-2 text-right">${fn(p.conf)}</td>
         <td class="p-2 text-right">${fn(p.nLines)}</td><td class="p-2 text-right ${p.nObs ? 'text-amber-700 font-bold' : 'text-slate-400'}">${fn(p.nObs)}</td>
       </tr>`).join('') || `<tr><td colspan="11" class="p-4 text-center text-slate-500">Sin POs para este filtro.</td></tr>`}
-      </tbody></table></div>${obvPager(pr.length, pg, PAGE)}`;
+      </tbody>
+      <tfoot>${(() => {
+        const sum = k => pr.reduce((a, p) => a + (Number(p[k]) || 0), 0);
+        const vq = sum('valQty'), oq = sum('order');
+        return `<tr class="border-t-2 border-slate-400 bg-slate-100 font-bold text-slate-900">
+          <td class="p-2" colspan="4">TOTAL <span class="font-normal text-slate-500">· ${fn(pr.length)} PO(s)</span></td>
+          <td class="p-2 text-right">${fn(vq)}</td><td class="p-2 text-right">${fn(oq)}</td>
+          <td class="p-2 text-right ${oq !== vq ? 'text-orange-700' : ''}">${oq - vq > 0 ? '+' : ''}${fn(oq - vq)}</td>
+          <td class="p-2 text-right text-rose-700">${fn(sum('cancel'))}</td><td class="p-2 text-right text-emerald-700">${fn(sum('conf'))}</td>
+          <td class="p-2 text-right">${fn(sum('nLines'))}</td><td class="p-2 text-right">${fn(sum('nObs'))}</td></tr>`;
+      })()}</tfoot></table></div>${obvPager(pr.length, pg, PAGE)}`;
   } else {
     const pg = Math.min(f.page, Math.max(1, Math.ceil(rows.length / PAGE)));
     const estCls = e => ({ 'OK': 'bg-emerald-50 text-emerald-800 border-emerald-200', 'Solo en OB': 'bg-sky-100 text-sky-900 border-sky-300', 'Solo en validador': 'bg-indigo-100 text-indigo-900 border-indigo-300', 'Drop total': 'bg-rose-200 text-rose-950 border-rose-400', 'Drop parcial': 'bg-rose-100 text-rose-900 border-rose-300', 'Pendiente de confirmar': 'bg-violet-100 text-violet-900 border-violet-300', 'Diferencia de cantidad': 'bg-orange-100 text-orange-900 border-orange-300' }[e] || 'bg-yellow-100 text-yellow-900 border-yellow-300');
@@ -16597,7 +16618,18 @@ function vObVal() {
         <td class="p-2 text-[11px] text-slate-600 max-w-[260px]">${esc(l.notas)}</td>
         <td class="p-2 text-[11px] text-slate-600 max-w-[220px]">${esc(l.motivo)}${l.status ? `<div class="text-slate-400">${esc(l.status)}</div>` : ''}</td>
       </tr>`).join('') || `<tr><td colspan="11" class="p-4 text-center text-slate-500">Sin líneas para este filtro.</td></tr>`}
-      </tbody></table></div>${obvPager(rows.length, pg, PAGE)}`;
+      </tbody>
+      <tfoot>${(() => {
+        const sum = (arr, k) => arr.reduce((a, l) => a + (Number(l[k]) || 0), 0);
+        const totRow = (label, arr, cls) => `<tr class="${cls}">
+          <td class="p-2" colspan="4">${label} <span class="font-normal text-slate-500">· ${fn(new Set(arr.map(l => l.cod)).size)} SKU(s) · ${fn(arr.length)} línea(s)</span></td>
+          <td class="p-2 text-right">${fn(sum(arr, 'valQty'))}</td><td class="p-2 text-right">${fn(sum(arr, 'order'))}</td>
+          <td class="p-2 text-right text-rose-700">${fn(sum(arr, 'cancel'))}</td><td class="p-2 text-right text-emerald-700">${fn(sum(arr, 'conf'))}</td>
+          <td class="p-2" colspan="3"></td></tr>`;
+        const general = R.lines.filter(l => !f.season || l.temporada === f.season);
+        return totRow('TOTAL DEL FILTRO', rows, 'border-t-2 border-slate-400 bg-slate-100 font-bold text-slate-900')
+          + (rows.length !== general.length ? totRow(`TOTAL GENERAL${f.season ? ' ' + esc(f.season) : ''}`, general, 'bg-slate-50 font-bold text-slate-700') : '');
+      })()}</tfoot></table></div>${obvPager(rows.length, pg, PAGE)}`;
   }
   view.innerHTML = html;
   icons();
@@ -16796,14 +16828,14 @@ function obvTplCheck() {
       if (it.pvp > 0 && c.pvps.size && [...c.pvps].some(x => Math.abs(x - it.pvp) > 0.01)) { f.pvp = 1; notas.push(`PVP validador ${[...c.pvps].join(' / ')} vs plantilla ${r2(it.pvp)}`); }
     }
     if (f.sinTpl || f.grupo || f.tallas || f.sinCurva || f.fob || f.pvp) f.obs = 1; else f.ok = 1;
-    codes.push({ cod: c.cod, codTpl, desc: (it && it.descripcion) || c.desc, pos: [...c.pos], qty: c.qty, tallasVal, curva, faltan, grupoVal, grupoTpl,
+    codes.push({ cod: c.cod, codTpl, desc: (it && it.descripcion) || c.desc, pos: [...c.pos], qty: c.qty, tallasVal, curva, faltan, faltanQty: faltan.reduce((a, t) => a + (c.tallas.get(t) || 0), 0), grupoVal, grupoTpl,
       fobVal: [...c.fobs].join(' / '), fobTpl: it ? it.fob : 0, pvpVal: [...c.pvps].join(' / '), pvpTpl: it ? it.pvp : 0, f, notas: notas.join(' · '),
       estado: f.sinTpl ? 'No está en la plantilla' : f.grupo ? 'Grupo distinto' : f.tallas ? 'Tallas fuera de la curva' : f.fob ? 'FOB distinto' : f.pvp ? 'PVP distinto' : f.sinCurva ? 'Sin curva en plantilla' : 'OK' });
   }
   codes.sort((a, b) => (b.f.obs || 0) - (a.f.obs || 0) || a.cod.localeCompare(b.cod));
-  const counts = {};
-  OBV_TPL_FLAGS.forEach(([k]) => { counts[k] = codes.filter(c => c.f[k]).length; });
-  const res = { key, nItems, sizeCol, codes, counts, otherSeason };
+  const counts = {}, units = { '': codes.reduce((a, c) => a + c.qty, 0) };
+  OBV_TPL_FLAGS.forEach(([k]) => { const sel = codes.filter(c => c.f[k]); counts[k] = sel.length; units[k] = sel.reduce((a, c) => a + (k === 'tallas' ? c.faltanQty : c.qty), 0); });
+  const res = { key, nItems, sizeCol, codes, counts, units, otherSeason };
   O.tplMemo = { valAgg: O.val.agg, items, n: nItems, key, res };
   return res;
 }
@@ -16821,7 +16853,7 @@ function obvTplSection(f) {
   const list = T.codes.filter(c => (!tf || c.f[tf]) && (!q || `${c.cod} ${c.codTpl} ${c.desc} ${c.pos.join(' ')}`.toUpperCase().includes(q)));
   const PAGE = 100;
   const pg = Math.min(f.page, Math.max(1, Math.ceil(list.length / PAGE)));
-  const chip = (k, label, cls) => `<button type="button" onclick="obvSet('tflag','${k}')" class="px-2.5 py-1 rounded-full text-xs border ${tf === k ? 'ring-2 ring-slate-900 font-bold ' : ''}${cls}">${label} <b>${fn(k ? T.counts[k] : T.codes.length)}</b></button>`;
+  const chip = (k, label, cls) => `<button type="button" onclick="obvSet('tflag','${k}')" class="px-2.5 py-1 rounded-full text-xs border ${tf === k ? 'ring-2 ring-slate-900 font-bold ' : ''}${cls}" title="${k === 'tallas' ? 'Unidades de las tallas que no están en la curva' : 'Unidades del validador'} · ${fn(k ? T.counts[k] : T.codes.length)} código(s)">${label} <b>${fn(T.units[k])} u</b></button>`;
   const estCls = e => e === 'OK' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : e === 'No está en la plantilla' ? 'bg-rose-100 text-rose-900 border-rose-300' : e === 'Grupo distinto' ? 'bg-orange-100 text-orange-900 border-orange-300' : e === 'Tallas fuera de la curva' ? 'bg-violet-100 text-violet-900 border-violet-300' : 'bg-yellow-100 text-yellow-900 border-yellow-300';
   return `<div class="panel-card p-3 mb-3 text-xs text-slate-700">
       <div class="flex flex-wrap gap-x-6 gap-y-1 mb-2">
@@ -16850,7 +16882,14 @@ function obvTplSection(f) {
         <td class="p-2 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full border text-[11px] ${estCls(c.estado)}">${c.estado}</span></td>
         <td class="p-2 text-[11px] text-slate-600 max-w-[260px]">${esc(c.notas)}</td>
       </tr>`).join('') || `<tr><td colspan="10" class="p-4 text-center text-slate-500">Sin códigos para este filtro.</td></tr>`}
-      </tbody></table></div>${obvPager(list.length, pg, PAGE)}`;
+      </tbody>
+      <tfoot><tr class="border-t-2 border-slate-400 bg-slate-100 font-bold text-slate-900">
+        <td class="p-2" colspan="2">TOTAL DEL FILTRO <span class="font-normal text-slate-500">· ${fn(list.length)} SKU(s)</span></td>
+        <td class="p-2 text-right">${fn(list.reduce((a, c) => a + c.qty, 0))}</td><td class="p-2" colspan="2"></td>
+        <td class="p-2 text-violet-800" colspan="5">${tf === 'tallas' ? `${fn(list.reduce((a, c) => a + c.faltanQty, 0))} u en tallas fuera de la curva` : ''}</td></tr>
+        ${list.length !== T.codes.length ? `<tr class="bg-slate-50 font-bold text-slate-700">
+        <td class="p-2" colspan="2">TOTAL GENERAL ${esc(S.season)} <span class="font-normal text-slate-500">· ${fn(T.codes.length)} SKU(s)</span></td>
+        <td class="p-2 text-right">${fn(T.units[''])}</td><td class="p-2" colspan="7"></td></tr>` : ''}</tfoot></table></div>${obvPager(list.length, pg, PAGE)}`;
 }
 
 function vDrop() {
