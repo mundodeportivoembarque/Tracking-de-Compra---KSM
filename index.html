@@ -16464,7 +16464,7 @@ async function obvPickFile(kind, input) {
     busy(`Sumando líneas por PO + código + talla…`);
     await tick();
     const ag = kind === 'ob' ? obvAggregateOb(rd) : obvAggregateVal(rd);
-    S.obv[kind] = { name: file.name, sheet: rd.sheet, lines: ag.lines, keys: ag.agg.size, agg: ag.agg };
+    S.obv[kind] = { name: file.name, sheet: rd.sheet, lines: ag.lines, keys: ag.agg.size, agg: ag.agg, at: new Date() };
     S.obv.result = null;
     if (S.obv.ob && S.obv.val) {
       busy('Cruzando OB vs Pedido validador…');
@@ -16473,6 +16473,9 @@ async function obvPickFile(kind, input) {
       S.obv.f.page = 1;
       if (!S.obv.f.season && S.obv.result.seasons.includes(S.season)) S.obv.f.season = S.season;
     }
+    busy('Guardando en esta computadora…');
+    await tick();
+    await obvPersist();
     busy();
     render();
   } catch (e) {
@@ -16480,8 +16483,59 @@ async function obvPickFile(kind, input) {
     modal(`Error al leer ${kind === 'ob' ? 'la OB' : 'el Pedido validador'}`, e.message || esc(e));
   }
 }
-function obvClear() { S.obv = null; render(); }
-function obvSet(k, v) { S.obv.f[k] = v; if (k !== 'page') S.obv.f.page = 1; vObVal(); icons(); }
+/* Persistencia local (IndexedDB, store meta): los archivos ya sumados por PO+código+talla quedan guardados
+   en esta computadora y sobreviven a recargar la página. El cruce se recalcula al volver a abrir la pestaña. */
+const OBV_STORE_KEY = 'obvState', OBV_FILTER_KEY = 'obvFilters';
+async function obvPersist() {
+  try {
+    const O = S.obv, t = await dbTx('meta', 'readwrite'), s = t.objectStore('meta');
+    const pack = d => d ? { name: d.name, sheet: d.sheet, lines: d.lines, keys: d.keys, agg: d.agg, at: d.at } : null;
+    if (O && (O.ob || O.val)) { s.put({ v: 1, ob: pack(O.ob), val: pack(O.val) }, OBV_STORE_KEY); s.put({ ...O.f }, OBV_FILTER_KEY); }
+    else { s.delete(OBV_STORE_KEY); s.delete(OBV_FILTER_KEY); }
+    await txDone(t);
+  } catch (e) {
+    console.warn('No se pudo guardar la Validación OB en esta computadora', e);
+    modal('No se pudo guardar', 'La validación quedó en pantalla, pero no se pudo guardar en esta computadora (' + esc(e.message || e) + '). Si recargas la página tendrás que volver a subir los archivos.');
+  }
+}
+let obvFilterSaveT = null;
+function obvPersistFilters() {
+  clearTimeout(obvFilterSaveT);
+  obvFilterSaveT = setTimeout(async () => {
+    try { if (!S.obv) return; const t = await dbTx('meta', 'readwrite'); t.objectStore('meta').put({ ...S.obv.f }, OBV_FILTER_KEY); await txDone(t); } catch (e) {}
+  }, 400);
+}
+async function obvRestore() {
+  try {
+    const s = (await dbTx('meta', 'readonly')).objectStore('meta');
+    const [st, f] = await Promise.all([rq(s.get(OBV_STORE_KEY)), rq(s.get(OBV_FILTER_KEY))]);
+    if (!st || !(st.ob || st.val)) return;
+    if (S.obv) return; // ya subieron archivos nuevos mientras se recuperaba
+    S.obv = { f: { flag: 'obs', q: '', season: '', view: 'line', page: 1, ...(f || {}) }, result: null, needsCompare: !!(st.ob && st.val) };
+    if (st.ob) S.obv.ob = st.ob;
+    if (st.val) S.obv.val = st.val;
+  } catch (e) { console.warn('No se pudo restaurar la Validación OB', e); }
+}
+// El cruce no se guarda (es pesado); se rehace la primera vez que se abre la pestaña después de recargar
+async function obvRecompute() {
+  const O = S.obv;
+  if (!O || !O.needsCompare || O.computing) return;
+  O.computing = true;
+  try {
+    busy('Recuperando la última validación OB vs Pedido…');
+    await tick();
+    O.result = obvCompare(O.ob.agg, O.val.agg);
+    O.needsCompare = false;
+  } catch (e) {
+    modal('Error al recuperar la validación', esc(e.message || e));
+  } finally {
+    O.computing = false;
+    busy();
+    render();
+  }
+}
+function obvClear() { S.obv = null; obvPersist(); render(); }
+function obvSet(k, v) { S.obv.f[k] = v; if (k !== 'page') S.obv.f.page = 1; obvPersistFilters(); vObVal(); icons(); }
 function obvFilteredLines() {
   const R = S.obv.result, f = S.obv.f;
   const q = String(f.q || '').trim().toUpperCase();
@@ -16491,6 +16545,12 @@ function obvFilteredLines() {
 function vObVal() {
   const view = $('view');
   const O = S.obv || null, R = O && O.result, f = O ? O.f : {};
+  if (O && O.needsCompare && !R) {
+    view.innerHTML = `<div class="panel-card p-6 text-sm text-slate-600 flex items-center gap-2"><i data-lucide="loader" class="w-4 h-4"></i> Recuperando la última validación guardada en esta computadora…</div>`;
+    icons();
+    setTimeout(obvRecompute, 30);
+    return;
+  }
   const fileBox = (kind, title, hint) => {
     const d = O && O[kind];
     return `<label class="block p-3.5 rounded-lg border-2 border-dashed ${d ? 'border-emerald-300 bg-emerald-50/50' : 'border-slate-300 bg-white hover:border-slate-500'} cursor-pointer transition">
@@ -16504,7 +16564,7 @@ function vObVal() {
     <div class="flex flex-wrap items-start justify-between gap-3 mb-3">
       <div>
         <h2 class="text-base font-bold text-slate-900 flex items-center gap-2"><i data-lucide="git-compare" class="w-5 h-5 text-slate-700"></i> Validación OB vs Pedido validador · Adidas</h2>
-        <p class="text-xs text-slate-500 mt-1 max-w-3xl">Cruza por <b>PO + Código + Talla</b>. La temporada sale del PO. <b>Los drops salen solo de la OB</b> (<code>Canceled Quantity</code>); la columna DROP del validador no se usa. El neto es <code>Cumul.confirmed qty</code>. Los archivos se procesan aquí mismo y no se guardan hasta que cargues la compra.</p>
+        <p class="text-xs text-slate-500 mt-1 max-w-3xl">Cruza por <b>PO + Código + Talla</b>. La temporada sale del PO. <b>Los drops salen solo de la OB</b> (<code>Canceled Quantity</code>); la columna DROP del validador no se usa. El neto es <code>Cumul.confirmed qty</code>. Los archivos se procesan aquí mismo y quedan guardados en esta computadora (no se pierden al recargar); la compra no se toca hasta que la cargues. Usa <b>Limpiar</b> para borrarlos.</p>
       </div>
       ${O ? `<button type="button" class="btn !text-xs" onclick="obvClear()"><i data-lucide="x" class="w-4 h-4"></i> Limpiar</button>` : ''}
     </div>
@@ -17523,6 +17583,8 @@ $('fPresTemplate').onchange = e => { const f = e.target.files[0]; e.target.value
     }
     if (migrateLegacyE6Names()) await saveMeta(); // nombres antiguos de E6 → "Entregado al canal"
     await reload();
+    // Validación OB vs Pedido guardada en esta computadora (en segundo plano para no demorar el arranque)
+    obvRestore().then(() => { if (S.tab === 'obval' && S.obv) render(); }).catch(() => {});
     // Sincronización automática y silenciosa con el Calendario de Embarques (si no hay internet, no interrumpe nada)
     syncShipmentStatusFromCalendar({ silent: true }).catch(() => {});
     // Respaldo diario automático (silencioso si hay carpeta conectada con permiso)
