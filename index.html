@@ -16251,7 +16251,9 @@ const OBV_FLAGS = [
   ['codCambio', 'Cruzado por cambio de código', 'bg-teal-100 text-teal-900 border-teal-300'],
   ['ok', 'Sin observación', 'bg-emerald-100 text-emerald-900 border-emerald-300']
 ];
-const obvUp = v => String(v ?? '').trim().toUpperCase();
+// Filtros que Planificación pidió no mostrar por ahora (se siguen calculando; vuelven quitándolos de esta lista)
+const OBV_FLAGS_HIDDEN = new Set(['pend', 'codCambio']);
+const obvUp = v =>String(v ?? '').trim().toUpperCase();
 const obvTal = v => normTalla(obvUp(v)).replace(/\s+/g, '');
 const obvNum = v => typeof v === 'number' ? v : (Number(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(',', '.')) || 0);
 const obvKey = (po, cod, tal) => po + '¦' + cod + '¦' + tal;
@@ -16514,6 +16516,7 @@ async function obvRestore() {
     if (!st || !(st.ob || st.val)) return;
     if (S.obv) return; // ya subieron archivos nuevos mientras se recuperaba
     S.obv = { f: { flag: 'obs', q: '', season: '', view: 'line', page: 1, ...(f || {}) }, result: null, needsCompare: !!(st.ob && st.val) };
+    if (OBV_FLAGS_HIDDEN.has(S.obv.f.flag)) S.obv.f.flag = 'obs'; // filtro guardado que ya no se muestra
     if (st.ob) S.obv.ob = st.ob;
     if (st.val) S.obv.val = st.val;
   } catch (e) { console.warn('No se pudo restaurar la Validación OB', e); }
@@ -16627,7 +16630,7 @@ function vObVal() {
       <button type="button" class="btn !text-xs" onclick="obvExport()" title="Resumen, todas las líneas, por PO, solo observaciones y vs plantilla"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar todo</button>
       <button type="button" class="btn btn-p !text-xs" onclick="obvLoadToCompra()"><i data-lucide="upload" class="w-4 h-4"></i> Cargar compra neta al tracking</button>
     </div>
-    ${f.view === 'line' ? `<div class="flex flex-wrap gap-1.5">${chip('', 'Todas', 'bg-white text-slate-800 border-slate-300')}${OBV_FLAGS.map(([k, l, c]) => chip(k, l, c)).join('')}</div>` : ''}
+    ${f.view === 'line' ? `<div class="flex flex-wrap gap-1.5">${chip('', 'Todas', 'bg-white text-slate-800 border-slate-300')}${OBV_FLAGS.filter(([k]) => !OBV_FLAGS_HIDDEN.has(k)).map(([k, l, c]) => chip(k, l, c)).join('')}</div>` : ''}
   </div>`;
   if (f.view === 'tpl') {
     html += obvTplSection(f);
@@ -16836,7 +16839,7 @@ async function obvExport() {
       [],
       ['Observación', 'Líneas']
     ];
-    OBV_FLAGS.forEach(([k, label]) => resumen.push([label, lines.filter(l => l.f[k]).length]));
+    OBV_FLAGS.filter(([k]) => !OBV_FLAGS_HIDDEN.has(k)).forEach(([k, label]) => resumen.push([label, lines.filter(l => l.f[k]).length]));
     const head = OBV_LINE_HEAD;
     const aoa = [head];
     for (const l of lines) aoa.push(obvLineRow(l));
