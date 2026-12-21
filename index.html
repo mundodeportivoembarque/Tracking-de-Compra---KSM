@@ -16239,6 +16239,7 @@ const OBV_REQ_LABEL = {
   val: { po: 'PO', cod: 'Article', talla: 'Size', qty: 'Qty' }
 };
 const OBV_FLAGS = [
+  ['ambos', 'Cruzan en ambos archivos', 'bg-emerald-50 text-emerald-900 border-emerald-400'],
   ['obs', 'Con observación', 'bg-amber-100 text-amber-900 border-amber-300'],
   ['drop', 'Con drop (OB)', 'bg-rose-100 text-rose-900 border-rose-300'],
   ['dropTotal', 'Drop total', 'bg-rose-200 text-rose-950 border-rose-400'],
@@ -16388,6 +16389,7 @@ function obvCompare(obAgg, valAgg) {
     else f.soloVal = 1;
     const obs = f.dif || f.drop || f.pend || f.soloOb || f.soloVal || f.fob;
     if (obs) f.obs = 1; else f.ok = 1;
+    if (v && o) f.ambos = 1; // cruzó OB + validador (con o sin observación)
     const base = v || o;
     const estado = f.soloOb ? 'Solo en OB' : f.soloVal ? 'Solo en validador' : f.dropTotal ? 'Drop total' : f.drop ? 'Drop parcial'
       : f.pend ? 'Pendiente de confirmar' : f.dif ? 'Diferencia de cantidad' : f.fob ? 'Diferencia FOB' : 'OK';
@@ -16435,7 +16437,7 @@ function obvFlagUnits(k, l) {
   if (k === 'soloOb') return l.order;
   return l.valQty;
 }
-const OBV_FLAG_UNIT_HINT = { '': 'unidades del validador', obs: 'unidades del validador', ok: 'unidades del validador', fob: 'unidades del validador', codCambio: 'unidades del validador', soloVal: 'unidades del validador',
+const OBV_FLAG_UNIT_HINT = { '': 'unidades del validador', ambos: 'unidades del validador · líneas que están en la OB y en el validador (con o sin observación)', obs: 'unidades del validador', ok: 'unidades del validador', fob: 'unidades del validador', codCambio: 'unidades del validador', soloVal: 'unidades del validador',
   drop: 'unidades canceladas en la OB', dropTotal: 'unidades canceladas en la OB', dif: 'diferencia OB − validador', pend: 'pedido − drop − confirmado', soloOb: 'unidades pedidas en la OB' };
 // Totales y conteos por observación (se recalculan al filtrar por temporada)
 function obvStats(lines, pos) {
@@ -16579,7 +16581,8 @@ function vObVal() {
         <span class="text-sm font-semibold text-slate-900 flex items-center gap-2"><i data-lucide="clipboard-check" class="w-4 h-4 text-slate-600"></i> Validador vs Plantilla de presentación</span>
         <input type="search" class="border rounded-lg px-2.5 py-1.5 text-xs w-64" placeholder="Buscar código, descripción, PO…" value="${esc(f.q)}" onchange="obvSet('q', this.value)">
         <div class="flex-1"></div>
-        <button type="button" class="btn !text-xs" onclick="obvExport()"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar (Excel)</button>
+        <button type="button" class="btn !text-xs !border-emerald-600 !text-emerald-800" onclick="obvExportFiltered()"><i data-lucide="download" class="w-4 h-4"></i> Descargar lo filtrado</button>
+        <button type="button" class="btn !text-xs" onclick="obvExport()"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar todo</button>
       </div>${obvTplSection(f)}` : '';
     view.innerHTML = html + (O && (O.ob || O.val) ? `<div class="panel-card p-4 mb-4 text-sm text-slate-600">Falta subir ${O.ob ? 'el <b>Pedido validador</b>' : 'la <b>OB</b>'} para hacer el cruce de drops.${O.val ? ' Mientras tanto, abajo tienes la revisión contra la plantilla.' : ''}</div>` : '') + tplOnly;
     icons();
@@ -16620,7 +16623,8 @@ function vObVal() {
       </select>
       <input type="search" class="border rounded-lg px-2.5 py-1.5 text-xs w-64" placeholder="Buscar PO, código, talla, descripción…" value="${esc(f.q)}" onchange="obvSet('q', this.value)">
       <div class="flex-1"></div>
-      <button type="button" class="btn !text-xs" onclick="obvExport()"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar validación (Excel)</button>
+      <button type="button" class="btn !text-xs !border-emerald-600 !text-emerald-800" onclick="obvExportFiltered()" title="Descarga en Excel solo lo que estás viendo: vista, filtro, temporada y búsqueda (todas las páginas)"><i data-lucide="download" class="w-4 h-4"></i> Descargar lo filtrado</button>
+      <button type="button" class="btn !text-xs" onclick="obvExport()" title="Resumen, todas las líneas, por PO, solo observaciones y vs plantilla"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Exportar todo</button>
       <button type="button" class="btn btn-p !text-xs" onclick="obvLoadToCompra()"><i data-lucide="upload" class="w-4 h-4"></i> Cargar compra neta al tracking</button>
     </div>
     ${f.view === 'line' ? `<div class="flex flex-wrap gap-1.5">${chip('', 'Todas', 'bg-white text-slate-800 border-slate-300')}${OBV_FLAGS.map(([k, l, c]) => chip(k, l, c)).join('')}</div>` : ''}
@@ -16628,9 +16632,7 @@ function vObVal() {
   if (f.view === 'tpl') {
     html += obvTplSection(f);
   } else if (f.view === 'po') {
-    const q = String(f.q || '').trim().toUpperCase();
-    const pr = R.pos.filter(p => (!f.season || p.temporada === f.season) && (!q || `${p.po} ${p.canalPO}`.toUpperCase().includes(q)))
-      .sort((a, b) => (a.estado === 'En ambos') - (b.estado === 'En ambos') || b.nObs - a.nObs || a.po.localeCompare(b.po));
+    const pr = obvFilteredPos();
     const pg = Math.min(f.page, Math.max(1, Math.ceil(pr.length / PAGE)));
     html += `<div class="panel-card overflow-x-auto"><table class="w-full text-xs">
       <thead class="bg-slate-50 text-slate-600"><tr>
@@ -16711,13 +16713,108 @@ function obvTplSheetAoa() {
   for (const c of T.codes) aoa.push([c.cod, c.codTpl, c.desc, c.pos.join(', '), c.qty, c.grupoVal, c.grupoTpl, c.tallasVal.join(', '), c.faltan.join(', '), c.curva.join(', '), c.fobVal, c.fobTpl || '', c.pvpVal, c.pvpTpl || '', c.estado, c.notas]);
   return aoa;
 }
+// Columnas por línea PO + código + talla (las usan el Excel completo y la descarga de lo filtrado)
+const OBV_LINE_HEAD = ['Temporada', 'PO', 'Canal (PO)', 'Canal validador', 'Código validador', 'Código OB', 'Talla', 'Descripción', 'Qty validador', 'Order Quantity OB', 'Diferencia (OB − validador)', 'Drop OB (Canceled)', 'Vigente (pedido − drop)', 'Confirmado OB', 'Pendiente de confirmar', 'Delivery quantity', 'Billed Quantity', 'Estado', 'Detalle', 'Motivo drop OB', 'Status OB', 'Fecha rechazo', 'Order Number', 'FOB validador', 'Net Price OB', 'Grupo', 'Actividad', 'Línea', 'Género', 'PVP', 'P4', 'PMY', 'Fecha de entrega'];
+function obvLineRow(l) {
+  const v = l.v || {};
+  return [l.temporada, l.po, l.canalPO, l.canalVal, l.f.soloOb ? '' : l.cod, l.codOb, l.talla, l.desc, l.f.soloOb ? '' : l.valQty, l.f.soloVal ? '' : l.order, (l.f.soloVal || l.f.soloOb) ? '' : l.order - l.valQty, l.f.soloVal ? '' : l.cancel, l.f.soloVal ? '' : l.vigente, l.f.soloVal ? '' : l.conf, l.f.soloVal ? '' : Math.round((l.vigente - l.conf) * 10000) / 10000, l.deliv, l.billed, l.estado, l.notas, l.motivo, l.status, l.rejDt, l.orderNos, l.fobVal || '', l.priceOb || '',
+    v.grupo || '', v.actividad || '', v.linea || '', v.genero || '', v.pvp || '', v.p4 || '', v.pmy || '', v.fEntrega || ''];
+}
+function obvFilteredPos() {
+  const R = S.obv.result, f = S.obv.f;
+  const q = String(f.q || '').trim().toUpperCase();
+  return R.pos.filter(p => (!f.season || p.temporada === f.season) && (!q || `${p.po} ${p.canalPO}`.toUpperCase().includes(q)))
+    .sort((a, b) => (a.estado === 'En ambos') - (b.estado === 'En ambos') || b.nObs - a.nObs || a.po.localeCompare(b.po));
+}
+function obvTplFiltered(T, f) {
+  const q = String(f.q || '').trim().toUpperCase();
+  const tf = f.tflag === undefined ? 'obs' : f.tflag;
+  return { tf, list: T.codes.filter(c => (!tf || c.f[tf]) && (!q || `${c.cod} ${c.codTpl} ${c.desc} ${c.pos.join(' ')}`.toUpperCase().includes(q))) };
+}
+// Descarga solo lo que está en pantalla: vista actual + filtro + temporada + búsqueda (todas las páginas)
+async function obvExportFiltered() {
+  const O = S.obv;
+  if (!O) return;
+  const f = O.f, R = O.result, view = R ? f.view : 'tpl';
+  const safe = s => String(s || '').replace(/[\\/?*[\]:]/g, ' ').replace(/\s+/g, ' ').trim();
+  const fecha = new Date().toISOString().slice(0, 10);
+  const qTxt = String(f.q || '').trim();
+  busy('Armando el Excel de lo filtrado…');
+  await tick();
+  try {
+    let aoa, label, nRows;
+    if (view === 'tpl') {
+      const T = obvTplCheck();
+      if (!T || !T.nItems) { busy(); modal('Nada que descargar', `No hay plantilla de presentación cargada para ${esc(S.brand)} ${esc(S.season)}.`); return; }
+      const { tf, list } = obvTplFiltered(T, f);
+      label = 'Plantilla - ' + (tf ? (OBV_TPL_FLAGS.find(x => x[0] === tf) || [, tf])[1] : 'Todos');
+      const head = obvTplSheetAoa()[0];
+      aoa = [head, ...list.map(c => [c.cod, c.codTpl, c.desc, c.pos.join(', '), c.qty, c.grupoVal, c.grupoTpl, c.tallasVal.join(', '), c.faltan.join(', '), c.curva.join(', '), c.fobVal, c.fobTpl || '', c.pvpVal, c.pvpTpl || '', c.estado, c.notas])];
+      aoa.push([], ['TOTAL DEL FILTRO', `${list.length} SKU(s)`, '', '', list.reduce((a, c) => a + c.qty, 0), '', '', '', tf === 'tallas' ? `${list.reduce((a, c) => a + c.faltanQty, 0)} u fuera de la curva` : '']);
+      nRows = list.length;
+      label += ' ' + S.season;
+    } else if (view === 'po') {
+      const pr = obvFilteredPos();
+      label = 'Por PO';
+      aoa = [['PO', 'Temporada', 'Canal (PO)', 'Estado', 'Qty validador', 'Order Quantity OB', 'Diferencia', 'Drop OB', 'Confirmado OB', 'Líneas', 'Líneas con observación'],
+        ...pr.map(p => [p.po, p.temporada, p.canalPO, p.estado, p.valQty, p.order, p.order - p.valQty, p.cancel, p.conf, p.nLines, p.nObs])];
+      const sum = k => pr.reduce((a, p) => a + (Number(p[k]) || 0), 0);
+      aoa.push([], ['TOTAL', `${pr.length} PO(s)`, '', '', sum('valQty'), sum('order'), sum('order') - sum('valQty'), sum('cancel'), sum('conf'), sum('nLines'), sum('nObs')]);
+      nRows = pr.length;
+      if (f.season) label += ' ' + f.season;
+    } else {
+      const rows = obvFilteredLines();
+      label = f.flag ? (OBV_FLAGS.find(x => x[0] === f.flag) || [, f.flag])[1] : 'Todas';
+      aoa = [OBV_LINE_HEAD, ...rows.map(obvLineRow)];
+      const sum = k => rows.reduce((a, l) => a + (Number(l[k]) || 0), 0);
+      const tot = new Array(OBV_LINE_HEAD.length).fill('');
+      tot[0] = 'TOTAL DEL FILTRO'; tot[1] = `${new Set(rows.map(l => l.cod)).size} SKU(s) · ${rows.length} línea(s)`;
+      tot[8] = sum('valQty'); tot[9] = sum('order'); tot[10] = sum('order') - sum('valQty'); tot[11] = sum('cancel'); tot[12] = sum('vigente'); tot[13] = sum('conf');
+      aoa.push([], tot);
+      nRows = rows.length;
+      if (f.season) label += ' ' + f.season;
+    }
+    if (!nRows) { busy(); modal('Nada que descargar', 'El filtro actual no tiene registros.'); return; }
+    // aoa = [encabezado, ...nRows filas, [], total] → se reparte en hojas de hasta EXCEL_SHEET_MAX_ROWS filas
+    const wb = XLSX.utils.book_new();
+    const n = await obvAppendSheets(wb, aoa[0], aoa.slice(1, nRows + 1), label || 'Filtro', aoa.slice(nRows + 2));
+    busy(n > 1 ? `Comprimiendo ${n} hojas y descargando…` : 'Descargando Excel…');
+    await tick();
+    writeModernExcelFile(wb, `OB_vs_Validador_${safe(label).replace(/ /g, '_')}${qTxt ? '_busqueda_' + safe(qTxt).replace(/ /g, '_').slice(0, 20) : ''}_${fecha}.xlsx`);
+    if (n > 1) { busy(); modal('Excel descargado', `El archivo tiene <b>${fn(nRows)} filas</b> repartidas en <b>${n} hojas</b> de hasta ${fn(EXCEL_SHEET_MAX_ROWS)} filas cada una (mismas columnas en todas). La fila TOTAL está al final de la última hoja.`); }
+  } catch (e) {
+    console.error(e);
+    modal('No se pudo generar el Excel', `El archivo es demasiado grande para el navegador o hubo un error: <b>${esc(e.message || e)}</b>.`);
+  } finally { busy(); }
+}
+// Agrega una tabla al libro; si pasa de EXCEL_SHEET_MAX_ROWS filas se divide en varias hojas "Nombre (1)", "Nombre (2)"…
+// con el mismo encabezado. Las filas de total (foot) van al final de la última hoja. Devuelve cuántas hojas creó.
+async function obvAppendSheets(wb, head, rows, baseName, foot = []) {
+  const max = EXCEL_SHEET_MAX_ROWS;
+  const n = Math.max(1, Math.ceil(rows.length / max));
+  const clean = String(baseName || 'Hoja').replace(/[\\/?*[\]:]/g, ' ').replace(/\s+/g, ' ').trim();
+  const base = clean.slice(0, n > 1 ? 25 : 31);
+  const cell = v => (v === undefined || v === '') ? null : v;
+  for (let s = 0; s < n; s++) {
+    if (n > 1) { busy(`Generando hoja ${base} ${s + 1} de ${n} (${fn(rows.length)} filas en total)…`); await tick(); }
+    const part = rows.slice(s * max, (s + 1) * max);
+    const aoa = [head, ...part.map(r => r.map(cell))];
+    if (s === n - 1 && foot.length) aoa.push([], ...foot);
+    const ws = XLSX.utils.aoa_to_sheet(aoa, { dense: true });
+    if (part.length) ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: part.length, c: head.length - 1 } }) };
+    let name = n > 1 ? `${base} (${s + 1})` : base;
+    while (wb.SheetNames.includes(name)) name = name.slice(0, 28) + '_' + Math.floor(Math.random() * 9);
+    XLSX.utils.book_append_sheet(wb, ws, name);
+  }
+  return n;
+}
 async function obvExport() {
   const R = S.obv && S.obv.result;
   if (!R) {
     const tA = S.obv && S.obv.val ? obvTplSheetAoa() : null;
     if (!tA) { modal('Nada que exportar', 'Sube el Pedido validador (y la plantilla de presentación en Maestros) o la OB para generar el Excel.'); return; }
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(tA), 'Diferencias plantilla');
+    await obvAppendSheets(wb, tA[0], tA.slice(1), 'Diferencias plantilla');
     writeModernExcelFile(wb, `Validador_vs_Plantilla_${S.season}_${new Date().toISOString().slice(0, 10)}.xlsx`);
     return;
   }
@@ -16740,20 +16837,27 @@ async function obvExport() {
       ['Observación', 'Líneas']
     ];
     OBV_FLAGS.forEach(([k, label]) => resumen.push([label, lines.filter(l => l.f[k]).length]));
-    const head = ['Temporada', 'PO', 'Canal (PO)', 'Canal validador', 'Código validador', 'Código OB', 'Talla', 'Descripción', 'Qty validador', 'Order Quantity OB', 'Diferencia (OB − validador)', 'Drop OB (Canceled)', 'Vigente (pedido − drop)', 'Confirmado OB', 'Pendiente de confirmar', 'Delivery quantity', 'Billed Quantity', 'Estado', 'Detalle', 'Motivo drop OB', 'Status OB', 'Fecha rechazo', 'Order Number', 'FOB validador', 'Net Price OB'];
+    const head = OBV_LINE_HEAD;
     const aoa = [head];
-    for (const l of lines) aoa.push([l.temporada, l.po, l.canalPO, l.canalVal, l.f.soloOb ? '' : l.cod, l.codOb, l.talla, l.desc, l.f.soloOb ? '' : l.valQty, l.f.soloVal ? '' : l.order, (l.f.soloVal || l.f.soloOb) ? '' : l.order - l.valQty, l.f.soloVal ? '' : l.cancel, l.f.soloVal ? '' : l.vigente, l.f.soloVal ? '' : l.conf, l.f.soloVal ? '' : Math.round((l.vigente - l.conf) * 10000) / 10000, l.deliv, l.billed, l.estado, l.notas, l.motivo, l.status, l.rejDt, l.orderNos, l.fobVal || '', l.priceOb || '']);
+    for (const l of lines) aoa.push(obvLineRow(l));
     const poHead = ['PO', 'Temporada', 'Canal (PO)', 'Estado', 'Qty validador', 'Order Quantity OB', 'Diferencia', 'Drop OB', 'Confirmado OB', 'Líneas', 'Líneas con observación'];
     const poAoa = [poHead, ...R.pos.filter(p => !f.season || p.temporada === f.season).map(p => [p.po, p.temporada, p.canalPO, p.estado, p.valQty, p.order, p.order - p.valQty, p.cancel, p.conf, p.nLines, p.nObs])];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), 'Resumen');
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Validación por línea');
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(poAoa), 'Por PO');
-    const obsOnly = [head, ...aoa.slice(1).filter((_, i) => lines[i].f.obs)];
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(obsOnly), 'Solo observaciones');
+    // Tablas grandes: se dividen en hojas de hasta EXCEL_SHEET_MAX_ROWS filas (como la compra inicial)
+    let nHojas = 1;
+    nHojas += await obvAppendSheets(wb, head, aoa.slice(1), 'Validación por línea');
+    nHojas += await obvAppendSheets(wb, poHead, poAoa.slice(1), 'Por PO');
+    nHojas += await obvAppendSheets(wb, head, aoa.slice(1).filter((_, i) => lines[i].f.obs), 'Solo observaciones');
     const tA = obvTplSheetAoa();
-    if (tA) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(tA), `Vs plantilla ${S.season}`.slice(0, 31));
+    if (tA) nHojas += await obvAppendSheets(wb, tA[0], tA.slice(1), `Vs plantilla ${S.season}`);
+    busy(`Comprimiendo ${nHojas} hojas y descargando…`);
+    await tick();
     writeModernExcelFile(wb, `Validacion_OB_vs_Validador_${f.season || 'TODAS'}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    if (lines.length > EXCEL_SHEET_MAX_ROWS) { busy(); modal('Excel descargado', `Como hay <b>${fn(lines.length)} líneas</b>, las tablas grandes se repartieron en varias hojas de hasta ${fn(EXCEL_SHEET_MAX_ROWS)} filas cada una (por ejemplo "Validación por línea (1)", "(2)"…), con las mismas columnas. En total: ${nHojas} hojas.`); }
+  } catch (e) {
+    console.error(e);
+    modal('No se pudo generar el Excel', `El archivo es demasiado grande para el navegador o hubo un error: <b>${esc(e.message || e)}</b>. Prueba con "Descargar lo filtrado" para bajarlo por partes.`);
   } finally { busy(); }
 }
 async function obvLoadToCompra() {
@@ -16908,9 +17012,7 @@ function obvTplSection(f) {
       <div class="text-xs text-slate-600 mt-1">Súbela en <b>Maestros → Plantilla de presentación</b> y vuelve a esta vista: la revisión se hace sola, sin volver a subir el validador.</div>
     </div>`;
   }
-  const q = String(f.q || '').trim().toUpperCase();
-  const tf = f.tflag === undefined ? 'obs' : f.tflag;
-  const list = T.codes.filter(c => (!tf || c.f[tf]) && (!q || `${c.cod} ${c.codTpl} ${c.desc} ${c.pos.join(' ')}`.toUpperCase().includes(q)));
+  const { tf, list } = obvTplFiltered(T, f);
   const PAGE = 100;
   const pg = Math.min(f.page, Math.max(1, Math.ceil(list.length / PAGE)));
   const chip = (k, label, cls) => `<button type="button" onclick="obvSet('tflag','${k}')" class="px-2.5 py-1 rounded-full text-xs border ${tf === k ? 'ring-2 ring-slate-900 font-bold ' : ''}${cls}" title="${k === 'tallas' ? 'Unidades de las tallas que no están en la curva' : 'Unidades del validador'} · ${fn(k ? T.counts[k] : T.codes.length)} código(s)">${label} <b>${fn(T.units[k])} u</b></button>`;
