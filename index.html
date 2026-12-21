@@ -16363,10 +16363,47 @@ function obvRemapValPOs(obAgg, valAgg) {
   for (const o of obAgg.values()) obPos.add(o.po);
   for (const po of obPos) { const k = obvPoLoose(po); if (!loose.has(k)) loose.set(k, new Set()); loose.get(k).add(po); }
   const map = new Map(); // PO validador → PO OB
+  const why = new Map(); // PO validador → comentario del cambio
   for (const v of valAgg.values()) {
     if (obPos.has(v.po) || map.has(v.po)) continue;
     const c = loose.get(obvPoLoose(v.po));
-    if (c && c.size === 1) map.set(v.po, [...c][0]);
+    if (c && c.size === 1) {
+      const op = [...c][0];
+      map.set(v.po, op);
+      why.set(v.po, `PO cambiado: en el validador está como "${v.po}" y en la OB como "${op}" (difieren solo en puntos/espacios/guiones); se usa el PO de la OB`);
+    }
+  }
+  // 2º intento: PO con terminación extra ("…-EDCA-ABR" vs "…-EDCA-ABR-2") confirmado por contenido (código + talla).
+  const valPos = new Set(), valKeys = new Map(), obKeys = new Map();
+  for (const v of valAgg.values()) { valPos.add(v.po); if (!valKeys.has(v.po)) valKeys.set(v.po, new Map()); const m = valKeys.get(v.po), kk = v.cod + '¦' + v.talla; m.set(kk, (m.get(kk) || 0) + v.qty); }
+  for (const o of obAgg.values()) { if (!obKeys.has(o.po)) obKeys.set(o.po, new Map()); const m = obKeys.get(o.po), kk = o.cod + '¦' + o.talla; m.set(kk, (m.get(kk) || 0) + o.order); }
+  const taken = new Set(map.values());
+  const obFree = [...obPos].filter(p => !valPos.has(p) && !taken.has(p)).map(p => ({ p, lo: obvPoLoose(p) }));
+  const claims = new Map(); // PO OB → [{vp, pct, qtyPct}]
+  for (const vp of valPos) {
+    if (obPos.has(vp) || map.has(vp)) continue;
+    const L = obvPoLoose(vp);
+    if (L.length < 6) continue;
+    const vk = valKeys.get(vp);
+    let best = null, tie = false;
+    for (const { p, lo } of obFree) {
+      if (lo === L || !(lo.startsWith(L) || L.startsWith(lo))) continue;
+      const ok = obKeys.get(p);
+      let hit = 0, qtyHit = 0;
+      for (const [kk, q] of vk) if (ok.has(kk)) { hit++; if (Math.abs(ok.get(kk) - q) < 1e-6) qtyHit++; }
+      const pct = hit / vk.size;
+      if (pct < 0.8) continue;
+      const cand = { vp, p, pct, qtyPct: qtyHit / vk.size };
+      if (!best || pct > best.pct || (pct === best.pct && cand.qtyPct > best.qtyPct)) { best = cand; tie = false; }
+      else if (pct === best.pct && cand.qtyPct === best.qtyPct) tie = true;
+    }
+    if (best && !tie) { if (!claims.has(best.p)) claims.set(best.p, []); claims.get(best.p).push(best); }
+  }
+  for (const [p, arr] of claims) {
+    if (arr.length !== 1) continue; // dos POs del validador apuntan al mismo PO de la OB: no se adivina
+    const c = arr[0];
+    map.set(c.vp, p);
+    why.set(c.vp, `PO cambiado: en el validador está como "${c.vp}" y en la OB como "${p}" (mismo PO con terminación distinta; coinciden ${Math.round(c.pct * 100)}% de código+talla y ${Math.round(c.qtyPct * 100)}% de cantidades); se usa el PO de la OB`);
   }
   if (!map.size) return { valAgg, map };
   const out = new Map();
@@ -16375,7 +16412,7 @@ function obvRemapValPOs(obAgg, valAgg) {
     if (!po2) { if (!out.has(k)) out.set(k, v); else { const a = out.get(k); out.set(k, { ...a, qty: a.qty + v.qty, lines: a.lines + v.lines }); } continue; }
     const k2 = obvKey(po2, v.cod, v.talla);
     const prev = out.get(k2);
-    out.set(k2, prev ? { ...prev, qty: prev.qty + v.qty, lines: prev.lines + v.lines, poVal: prev.poVal || v.po } : { ...v, po: po2, poVal: v.po });
+    out.set(k2, prev ? { ...prev, qty: prev.qty + v.qty, lines: prev.lines + v.lines, poVal: prev.poVal || v.po, poMotivo: prev.poMotivo || why.get(v.po) } : { ...v, po: po2, poVal: v.po, poMotivo: why.get(v.po) });
   }
   return { valAgg: out, map };
 }
@@ -16422,14 +16459,14 @@ function obvCompare(obAgg, valAggIn) {
     const estado = f.soloOb ? 'Solo en OB' : f.soloVal ? 'Solo en validador' : f.dropTotal ? 'Drop total' : f.drop ? 'Drop parcial'
       : f.pend ? 'Pendiente de confirmar' : f.dif ? 'Diferencia de cantidad' : 'OK';
     const notas = [];
-    if (f.poCambio) notas.push(`PO cambiado: en el validador está como "${v.poVal}" y en la OB como "${v.po}" (difieren solo en puntos/espacios/guiones); se usa el PO de la OB`);
+    if (f.poCambio) notas.push(v.poMotivo || `PO cambiado: en el validador está como "${v.poVal}" y en la OB como "${v.po}"; se usa el PO de la OB`);
     if (f.soloOb) notas.push(why(o, iVal, 'el validador'));
     if (f.soloVal) notas.push(why(v, iOb, 'la OB'));
     if (f.dif) notas.push(`Validador ${fn(valQty)} vs OB ${fn(order)} (${order - valQty > 0 ? '+' : ''}${fn(r4(order - valQty))})`);
     if (f.pend) notas.push(`Vigente ${fn(vigente)} vs confirmado ${fn(conf)}`);
     if (codCambio) notas.push(`Cruzado con código ${codCambio} de la OB`);
     return {
-      temporada: obvSeasonFromPO(base.po) || 'SIN TEMPORADA', po: base.po, poVal: v && v.poVal ? v.poVal : '', cod: v ? v.cod : o.cod, codOb: o ? o.cod : '', talla: base.talla,
+      temporada: obvSeasonFromPO(base.po) || 'SIN TEMPORADA', po: base.po, poVal: v && v.poVal ? v.poVal : '', poMotivo: v && v.poVal ? (v.poMotivo || '') : '', cod: v ? v.cod : o.cod, codOb: o ? o.cod : '', talla: base.talla,
       valQty, order, cancel, conf, vigente, deliv: o ? o.deliv : 0, billed: o ? o.billed : 0,
       estado, notas: notas.join(' · '), f,
       motivo: o ? [...o.motivos].join(' | ') : '', status: o ? [...o.status].join(' | ') : '', orderNos: o ? [...o.orderNos].join(', ') : '', rejDt: o ? o.rejDt : '',
@@ -16465,7 +16502,7 @@ function obvFlagUnits(k, l) {
   if (k === 'soloOb') return l.order;
   return l.valQty;
 }
-const OBV_FLAG_UNIT_HINT = { '': 'unidades del validador', poCambio: 'unidades del validador · el PO del validador difería solo en puntos/espacios/guiones y se reemplazó por el PO de la OB',ambos: 'unidades del validador · líneas que están en la OB y en el validador (con o sin observación)', obs: 'unidades del validador', ok: 'unidades del validador', fob: 'unidades del validador', codCambio: 'unidades del validador', soloVal: 'unidades del validador',
+const OBV_FLAG_UNIT_HINT = { '': 'unidades del validador', poCambio: 'unidades del validador · el PO del validador estaba escrito distinto (puntos/espacios/guiones o terminación como "-2", confirmado por código+talla) y se reemplazó por el PO de la OB',ambos: 'unidades del validador · líneas que están en la OB y en el validador (con o sin observación)', obs: 'unidades del validador', ok: 'unidades del validador', fob: 'unidades del validador', codCambio: 'unidades del validador', soloVal: 'unidades del validador',
   drop: 'unidades canceladas en la OB', dropTotal: 'unidades canceladas en la OB', dif: 'diferencia OB − validador', pend: 'pedido − drop − confirmado', soloOb: 'unidades pedidas en la OB' };
 // Totales y conteos por observación (se recalculan al filtrar por temporada)
 function obvStats(lines, pos) {
@@ -16748,7 +16785,7 @@ function obvLineRow(l) {
   const v = l.v || {};
   return [l.temporada, l.po, l.canalPO, l.canalVal, l.f.soloOb ? '' : l.cod, l.codOb, l.talla, l.desc, l.f.soloOb ? '' : l.valQty, l.f.soloVal ? '' : l.order, (l.f.soloVal || l.f.soloOb) ? '' : l.order - l.valQty, l.f.soloVal ? '' : l.cancel, l.f.soloVal ? '' : l.vigente, l.f.soloVal ? '' : l.conf, l.f.soloVal ? '' : Math.round((l.vigente - l.conf) * 10000) / 10000, l.deliv, l.billed, l.estado, l.notas, l.motivo, l.status, l.rejDt, l.orderNos, l.fobVal || '', l.priceOb || '',
     v.grupo || '', v.actividad || '', v.linea || '', v.genero || '', v.pvp || '', v.p4 || '', v.pmy || '', v.fEntrega || '',
-    l.poVal || '', l.poVal ? `Cambio de PO: el validador lo tiene como "${l.poVal}" y la OB como "${l.po}" (solo difieren puntos/espacios/guiones). Se usa el PO de la OB.` : ''];
+    l.poVal || '', l.poVal ? (l.poMotivo || `PO cambiado: el validador lo tiene como "${l.poVal}" y la OB como "${l.po}". Se usa el PO de la OB.`) : ''];
 }
 function obvFilteredPos() {
   const R = S.obv.result, f = S.obv.f;
