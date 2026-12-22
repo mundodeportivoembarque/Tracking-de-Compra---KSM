@@ -4390,6 +4390,28 @@ function getAllBrandBillingRows(brand = S.brand) {
   return out;
 }
 
+// Unidades facturadas de la temporada abierta: mismo criterio que la tarjeta "Total facturado" de Detalle de facturación
+// (mismas columnas que vBilling; sin historial guardado se usa lo facturado de la Matriz).
+function billingSeasonUnits() {
+  const isReebok = String(S.brand).toUpperCase().includes('REEBOK');
+  const qtyIdx = isReebok ? 11 : 10, tempIdx = isReebok ? 28 : 24;
+  const act = norm(S.season);
+  let u = 0, any = false;
+  for (const batch of getBrandBillingHistory(S.brand)) {
+    if (!batch || !Array.isArray(batch.rows)) continue;
+    // Detalles antiguos con la columna CANAL UNIFICADO (vBilling la quita al abrir): corre las posiciones siguientes
+    const uni = (batch.headers || []).findIndex(h => norm(h) === 'canalunificado');
+    const pos = i => (uni !== -1 && uni <= i) ? i + 1 : i;
+    const qi = pos(qtyIdx), ti = pos(tempIdx);
+    for (const r of batch.rows) {
+      any = true;
+      if (Array.isArray(r.cells) && norm(r.cells[ti]) === act) u += Number(r.cells[qi]) || 0;
+    }
+  }
+  if (any) return u;
+  return S.rows.reduce((a, r) => a + (st(r) === 'p' && norm(String(r['Temporada'] || S.season)) === act ? Number(r['Cantidad'] || 0) : 0), 0);
+}
+
 async function saveBillingSnapshotToHistory(previewObj, fileName = '') {
   if (!previewObj || !Array.isArray(previewObj.rows) || !previewObj.rows.length) return;
   const brand = previewObj.brand || S.brand;
@@ -9641,9 +9663,9 @@ function renderMain() {
   const alertBadge = openAlertsCount > 0
     ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300" title="Alertas para Producto abiertas (PVP, compras extra sin saldo, SKUs sin plantilla)">${fn(openAlertsCount)}</span>`
     : '';
-  const billRowsCount = getAllBrandBillingRows(S.brand).length;
-  const billBadge = billRowsCount > 0
-    ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-sky-100 text-sky-800 border border-sky-300">${fn(billRowsCount)}</span>`
+  const billUnits = billingSeasonUnits();
+  const billBadge = billUnits > 0
+    ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-sky-100 text-sky-800 border border-sky-300" title="Unidades facturadas de ${esc(S.brand)} ${esc(S.season)} (solo la temporada abierta)">${fn(billUnits)} u</span>`
     : '';
   const tplCount = Object.keys(getTplData(sbKey()).items).length;
   const sizeCount = S.sizePairs.length;
