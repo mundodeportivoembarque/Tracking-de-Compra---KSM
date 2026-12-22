@@ -16428,7 +16428,7 @@ function obvCompare(obAgg, valAggIn) {
   const pairs = [];
   for (const [k, v] of valAgg) { if (obAgg.has(k)) { pairs.push([v, obAgg.get(k), '']); usedOb.add(k); } }
   // Cambios de código: si la llave no cruza, probar con el código nuevo / antiguo del validador
-  const pendingVal = [];
+  let pendingVal = [];
   for (const [k, v] of valAgg) {
     if (obAgg.has(k)) continue;
     let hit = null;
@@ -16436,6 +16436,30 @@ function obvCompare(obAgg, valAggIn) {
     if (hit) { pairs.push([v, obAgg.get(hit), obAgg.get(hit).cod]); usedOb.add(hit); }
     else pendingVal.push(v);
   }
+  // PO repartido en la OB en dos escrituras ("…-MAR-2" y "…-MAR-2*"): el PO del validador sí existe en la OB, pero esta
+  // línea está en la otra escritura. Se busca línea por línea (mismo código + talla, PO igual sin signos, línea OB libre).
+  const loosePos = new Map();
+  for (const po of iOb.pos) { const lk = obvPoLoose(po); if (!loosePos.has(lk)) loosePos.set(lk, []); loosePos.get(lk).push(po); }
+  const lineHit = new Map(), lineClaims = new Map(); // línea validador → llave OB · llave OB → cuántas la piden
+  for (const v of pendingVal) {
+    const sibs = (loosePos.get(obvPoLoose(v.po)) || []).filter(p => p !== v.po);
+    if (!sibs.length) continue;
+    for (const cod of [v.cod, ...v.alts]) {
+      const c = sibs.map(p => obvKey(p, cod, v.talla)).filter(k2 => obAgg.has(k2) && !usedOb.has(k2));
+      if (!c.length) continue;
+      if (c.length === 1) { lineHit.set(v, c[0]); lineClaims.set(c[0], (lineClaims.get(c[0]) || 0) + 1); }
+      break; // si hay dos o más candidatas no se adivina
+    }
+  }
+  pendingVal = pendingVal.filter(v => {
+    const k2 = lineHit.get(v);
+    if (!k2 || lineClaims.get(k2) !== 1) return true;
+    const o = obAgg.get(k2), orig = v.poVal || v.po;
+    pairs.push([{ ...v, po: o.po, poVal: orig, poMotivo: `PO cambiado: en el validador está como "${orig}" y en la OB esta línea está como "${o.po}" (difieren solo en signos: puntos/espacios/guiones/asteriscos); se usa el PO de la OB` }, o, o.cod !== v.cod ? o.cod : '']);
+    usedOb.add(k2);
+    iVal.pos.add(o.po); iVal.poCod.add(o.po + '¦' + v.cod);
+    return false;
+  });
   const lines = [];
   const mk = (v, o, codCambio) => {
     const valQty = v ? v.qty : 0;
