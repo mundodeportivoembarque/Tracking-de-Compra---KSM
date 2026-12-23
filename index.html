@@ -4664,9 +4664,9 @@ function viewBillingPreviewModal(previewObj, opts = {}) {
 
 /* ============ MOTOR RÉGIMEN DEPCO / CONSOLIDADO POR CARTÓN (LPN) Y INGRESOS TIENDAS ============ */
 const LPN_OC_HEADERS = [
-  'LPN ID', 'Item Description', 'MARCA', 'LINEA', 'GRUPO', 'CATEGORIA', 'ACTIVIDAD', 'DESCRIPCION', 'GENERO',
+  'LPN ID', 'PO', 'Item Description', 'MARCA', 'LINEA', 'GRUPO', 'CATEGORIA', 'ACTIVIDAD', 'DESCRIPCION', 'GENERO',
   'FOB MARCA', 'PVP', 'P4', 'PMY', 'Item Size', 'LPN Detail Size Value', 'TALLA SAP', 'ID', 'SAP', 'EAN',
-  'Order ID', 'Invoice Date', 'Invoices', 'Item Bar Code', 'IDF', 'CANAL FACTURA', 'EMBARQUE'
+  'Order ID', 'Invoice Date', 'Invoices', 'Item Bar Code', 'CANAL FACTURA', 'EMBARQUE'
 ];
 
 const INGRESOS_TIENDAS_HEADERS = [
@@ -5804,7 +5804,8 @@ function planBilledLpn(groups, idx) {
     const score = r => {
       const canal = normalizeStoreChannelForLpn(r['Canal Inicial'] || r['Referencia compra'], 'Adidas');
       return (isReleasedFromDepco(r) === noImp ? 100 : 0) + (normalizarCanal(r['Canal Final']) === g.canalFinal ? 30 : 0)
-        + (canal === g.canalFactura ? 20 : 0) + (canal === g.canalFinal ? 10 : 0);
+        + (canal === g.canalFactura ? 20 : 0) + (canal === g.canalFinal ? 10 : 0)
+        + (g.po && norm(r['Purchase order no. (35 char)']) === norm(g.po) ? 5 : 0);
     };
     let rem = g.qty;
     const takes = [];
@@ -5844,12 +5845,12 @@ async function openDepcoLpnStep1Modal(preEmb = '') {
     <p class="text-xs text-slate-500 mb-4">Elige el embarque: la OC por cartón se arma con la <b>factura que ya está cargada</b>. No hay que volver a subirla.</p>
     <label class="block text-xs font-semibold text-slate-700 mb-1">Embarque facturado</label>
     <select id="selDepcoLpnEmb" class="border rounded px-3 py-2 text-sm w-full bg-white font-semibold">
-      <option value="">${list.length ? 'Elige un embarque' : 'No hay embarques facturados pendientes'}</option>
+      <option value="">${list.length ? 'Elige un embarque (o arma desde un archivo)' : 'No hay embarques facturados pendientes'}</option>
       ${[['En DEPCO', e => e.dep > 0], ['Marcados como Consumo', e => !(e.dep > 0)]].map(([label, f]) => { const g = list.filter(f); return g.length ? `<optgroup label="${label}">${g.map(e => `<option value="${esc(e.key)}" ${cur && cur.key === e.key ? 'selected' : ''}>${esc(e.emb)} · ${fn(e.units)} u.${built(e) ? ' · OC ya armada' : ''}</option>`).join('')}</optgroup>` : ''; }).join('')}
     </select>
     <div id="depcoLpnInfo" class="mt-3"></div>
-    <details class="mt-4 border rounded-lg">
-      <summary class="px-3 py-2 text-xs font-semibold text-slate-600 cursor-pointer">La factura todavía no está cargada: armar desde un archivo</summary>
+    <details id="depcoLpnFromFile" class="mt-4 border rounded-lg">
+      <summary class="px-3 py-2 text-xs font-semibold text-slate-600 cursor-pointer">Opcional: armar desde un archivo una factura que aún no has subido</summary>
       <div class="p-3 space-y-3 text-sm border-t">
         <div class="flex items-center justify-between gap-2">
           <div id="lblDepcoBillName" class="text-xs text-slate-600">Detalle de facturación Adidas (con <code>Carton Nr.</code>)</div>
@@ -5872,12 +5873,14 @@ async function openDepcoLpnStep1Modal(preEmb = '') {
   m.onclick = null;
   const paint = () => {
     const box = $('depcoLpnInfo');
+    $('depcoLpnFromFile').classList.toggle('hidden', !!cur); // con la factura ya cargada no se pide ningún archivo
     $('btnRunDepcoSaved').disabled = !cur || cur.missing.length > 0 || !(cur.cartonU > 0);
     if (!cur) { box.innerHTML = ''; return; }
     box.innerHTML = `<div class="p-3 rounded-lg border bg-slate-50 text-xs space-y-1.5">
       <div>Facturado: <b>${fn(cur.billed)} u.</b> · ${fn(cur.pts.size)} PT(s) · Temporada ${esc([...cur.seasons].join(', ') || '—')}</div>
       <div>${cartonStatusHtml(cur)}</div>
-      ${cur.dep > 0 ? '' : '<div class="text-amber-800 font-semibold">Este embarque está en Consumo. Al generar la OC pasará a DEPCO.</div>'}
+      ${cur.billed > cur.units ? `<div class="text-amber-800"><b>${fn(cur.billed - cur.units)} u.</b> de la factura no tienen línea en la Matriz (${fn(cur.units)} u. sí). Revísalas en Alertas.</div>` : ''}
+      ${cur.dep > 0 ? '' : hasDepcoResponse(cur.emb) ? '<div class="text-slate-600">Ya se cargó la respuesta de Producto de este embarque.</div>' : '<div class="text-amber-800 font-semibold">Este embarque está en Consumo. Al generar la OC pasará a DEPCO.</div>'}
       ${cur.missing.length ? `<div class="pt-1.5 mt-1.5 border-t space-y-2">
         <div>Esta factura se cargó con una versión que no guardaba los números de cartón. Elige el archivo <b>una sola vez</b> para agregarlos: no cambia la Matriz ni duplica la factura.</div>
         <button type="button" id="btnDepcoCartons" class="btn btn-p !text-xs">Agregar cartones de la factura</button></div>` : ''}
@@ -5899,7 +5902,7 @@ async function openDepcoLpnStep1Modal(preEmb = '') {
     if (!cur) return;
     const e = cur;
     m.classList.add('hidden');
-    if (!(e.dep > 0) && !(await changeShipmentDestino('Adidas', e.emb, 'DEPCO'))) return;
+    if (!(e.dep > 0) && !hasDepcoResponse(e.emb) && !(await changeShipmentDestino('Adidas', e.emb, 'DEPCO'))) return;
     await buildDepcoLpnOrder(null, null, e.emb, cartonRowsForShipment(e));
   };
 }
@@ -5938,7 +5941,7 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
     const virtualPoolBySeasonCod = new Map();
     const virtualPoolByCod = new Map();
     const allRowsByCod = new Map();
-    // Facturas ya cargadas: el CANAL FACTURA sale de la línea facturada, no de lo que quede en E1
+    // Línea ya facturada en la Matriz: respaldo cuando el PO no indica el canal, y para avisar si se descontó de otro canal
     const billedLpnIdx = buildBilledLpnIndex(allAdidasRows);
     const billedLeft = new Map();
     for (const r of allAdidasRows) {
@@ -5968,6 +5971,8 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
     const outputRows = [];
     const canalSummary = {};
     let totalUnits = 0;
+    let crossUnits = 0; // u. cuyo PO es de un canal, pero en la Matriz se descontaron de otro
+    const poSinRegla = new Set();
     const lpnAlertLines = []; // para validar contra la Plantilla de Presentación antes de entregar la OC a Producto
 
     for (const o of raw) {
@@ -6013,12 +6018,12 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
       });
 
       const idNoSpace = `${matRaw}${tallaSap}`.replace(/\s+/g, '');
-      const idfNoSpace = `${matRaw}${tallaSap}${invNum}`.replace(/\s+/g, '');
       const sapHit = lookupSapEanFromCatalog('Adidas', matRaw, tallaSap);
       const sapCode = sapHit ? sapHit.marSap : '';
       const eanCode = (sapHit && sapHit.eanSap) ? sapHit.eanSap : eanFromBill;
 
-      // Deducir CANAL FACTURA desde disponibilidad en E1 (normalizando tiendas a TIENDAS)
+      // CANAL FACTURA: manda el PO de la factura (asignación manual o regla), igual que al cargar la facturación.
+      // Solo si el PO no indica canal se usa la línea facturada y, por último, el saldo en E1.
       const tempNorm = norm(seasonDet);
       const talNorm = normTalla(tallaSap);
       const gridNorm = normTalla(gridVal);
@@ -6027,14 +6032,26 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
         ...(virtualPoolByCod.get(codNorm) || [])
       ].filter((v, idx, arr) => arr.indexOf(v) === idx && v.rem > 0 && (v.tal === talNorm || (gridNorm && v.talM === gridNorm)));
 
-      let canalFactura = '';
+      const poMeta = resolveCanalInicialWithMeta(poRaw);
+      const poManual = poRaw && S.poCanalOverrides ? S.poCanalOverrides[poRaw.toUpperCase()] : '';
+      let canalFactura = poManual || poMeta.confident ? normalizeStoreChannelForLpn(poManual || poMeta.canal, 'Adidas') : '';
+      if (!canalFactura) poSinRegla.add(poRaw || '(sin PO)');
       if (invNum) {
         const leftOf = r => billedLeft.has(r) ? billedLeft.get(r) : Number(r['Cantidad'] || 0);
+        const canalOf = r => normalizeStoreChannelForLpn(r['Canal Inicial'] || r['Referencia compra'], 'Adidas');
         const cands = billedCandidatesFor(billedLpnIdx, { invoices: invNum, codNorm, tallaSap, itemSize: gridVal, orderId: ptRaw, embarque: '' });
-        const hit = cands.find(r => leftOf(r) >= qty) || cands.find(r => leftOf(r) > 0) || cands[0];
-        if (hit) {
-          canalFactura = normalizeStoreChannelForLpn(hit['Canal Inicial'] || hit['Referencia compra'], 'Adidas');
-          billedLeft.set(hit, Math.max(0, leftOf(hit) - qty));
+        if (!canalFactura) {
+          const hit = cands.find(r => leftOf(r) >= qty) || cands.find(r => leftOf(r) > 0) || cands[0];
+          if (hit) canalFactura = canalOf(hit);
+        }
+        let need = qty;
+        for (const r of cands.sort((a, b) => (canalOf(b) === canalFactura) - (canalOf(a) === canalFactura))) {
+          if (need <= 0) break;
+          const q = Math.min(need, leftOf(r));
+          if (q <= 0) continue;
+          billedLeft.set(r, leftOf(r) - q);
+          need -= q;
+          if (canalOf(r) !== canalFactura) crossUnits += q;
         }
       }
       if (!canalFactura && candidates10A.length > 0) {
@@ -6053,9 +6070,9 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
       canalSummary[canalFactura] = (canalSummary[canalFactura] || 0) + qty;
 
       outputRows.push([
-        lpnId, matRaw, 'ADIDAS', linea, grupo, categoria, actividad, descripcion, genero,
+        lpnId, poRaw, matRaw, 'ADIDAS', linea, grupo, categoria, actividad, descripcion, genero,
         fobMarca, pvp, p4, pmy, gridVal, qty, tallaSap, idNoSpace, sapCode, eanCode,
-        ptRaw, invDate, invNum, eanCode, idfNoSpace, canalFactura, rowEmb
+        ptRaw, invDate, invNum, eanCode, canalFactura, rowEmb
       ]);
       lpnAlertLines.push({
         season: seasonDet, codNorm, codigo: matRaw, descripcion, talla: tallaSap, grid: gridVal, qty, fob: fobMarca,
@@ -6121,7 +6138,10 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
          <div class="p-3 rounded-lg bg-slate-50 border text-xs">
            <div class="font-bold text-slate-800 mb-1.5">Distribución por CANAL FACTURA:</div>
            <div>${canalBadges}</div>
+           <div class="text-slate-500 mt-1">El canal sale del PO de cada línea (columna PO).</div>
          </div>
+         ${poSinRegla.size ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs">⚠️ <b>${fn(poSinRegla.size)} PO(s)</b> no indican el canal; se usó el de la Matriz. Revísalos: ${[...poSinRegla].slice(0, 8).map(esc).join(', ')}${poSinRegla.size > 8 ? '…' : ''}</div>` : ''}
+         ${crossUnits ? `<div class="p-2.5 rounded-lg bg-slate-50 border text-xs text-slate-700"><b>${fn(crossUnits)} u.</b> tienen un PO de un canal, pero en la Matriz se descontaron del saldo de otro. En la OC va el canal del PO.</div>` : ''}
          <p class="text-xs text-slate-500">Todos los códigos de tienda fueron normalizados a <code>TIENDAS</code>. Cuando Producto te devuelva este archivo con las columnas <code>INSTRUCCIÓN</code> y <code>CANAL FINAL</code>, súbelo en el <b>Paso 2</b>.</p>
        </div>`
     );
@@ -6332,6 +6352,7 @@ async function processDepcoConsolidatedOc(file) {
         sap: String(getRowVal(o, ['SAP']) ?? '').trim(),
         ean: String(getRowVal(o, ['EAN', 'Item Bar Code']) ?? '').trim(),
         orderId: normalizePtId(getRowVal(o, ['Order ID', 'Delivery'])),
+        po: String(getRowVal(o, ['PO', 'Purchase order no.', 'Purchase order no. (35 char)']) ?? '').trim(),
         invoiceDate: invDate,
         invoices: String(getRowVal(o, ['Invoices', 'Factura']) ?? '').trim(),
         canalFactura: normalizarCanal(getRowVal(o, ['CANAL FACTURA'])),
@@ -6365,7 +6386,7 @@ async function processDepcoConsolidatedOc(file) {
     // Agrupar items por Código + Talla + Instrucción + Canal Final + Factura + PT + Embarque para impacto limpio en base maestra
     const groupedImpact = new Map();
     for (const it of parsedItems) {
-      const gKey = `${it.codNorm}|${normTalla(it.tallaSap)}|${it.instruccion}|${it.canalFinal}|${it.refTiendaFinal}|${it.invoices}|${it.orderId}|${it.embarque}`;
+      const gKey = `${it.codNorm}|${normTalla(it.tallaSap)}|${it.instruccion}|${it.canalFinal}|${it.refTiendaFinal}|${it.invoices}|${it.orderId}|${it.embarque}|${norm(it.po)}`;
       if (!groupedImpact.has(gKey)) {
         groupedImpact.set(gKey, { ...it, lpnIds: new Set(it.lpnId ? [it.lpnId] : []) });
       } else {
@@ -6558,7 +6579,7 @@ async function processDepcoConsolidatedOc(file) {
           'Categoría': grp.categoria || (tplItem && tplItem.categoria) || '',
           'Actividad': grp.actividad || (tplItem && tplItem.actividad) || '',
           'Línea': grp.linea || (tplItem && tplItem.linea) || '',
-          'Purchase order no. (35 char)': '',
+          'Purchase order no. (35 char)': grp.po || '',
           'Referencia compra': grp.canalFactura || 'TIENDAS',
           'Canal Inicial': grp.canalFactura || 'TIENDAS',
           'Canal Final': grp.canalFinal,
