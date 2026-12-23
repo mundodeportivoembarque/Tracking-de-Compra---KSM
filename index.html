@@ -141,14 +141,22 @@ const DEFAULT_LOGOS = {
 /* ============ MAESTRO TALLAS SAP COMPARTIDO Y REGLAS DE CANALES ============ */
 const ADIDAS_CANALES_OPCIONES = [
   'TIENDAS', 'MARATHON', 'WEB', 'MAYORISTA', 'OUTLET', 'TAF', 'EXPLORER',
-  'SNEAKERS', 'TELESHOP', 'BIG HEAD', 'EDCA', 'PROVEEDOR', 'PROVEEDOR MS',
+  'SNEAKERS', 'TELESHOP', 'BIG HEAD', 'KAO', 'EDCA', 'PROVEEDOR', 'PROVEEDOR MS',
   'PROVEEDOR TAF', 'PROVEEDOR OUTLET', 'MARKETING', 'POP UP', 'SPOMA', 'WEB ADIDAS TIENDAS'
 ];
+
+// Un PO que dice KAO es siempre canal KAO (nunca MAYORISTA), aunque antes se haya guardado otro canal a mano
+const isKaoPo = po => String(po || '').toUpperCase().includes('KAO');
+function savedPoCanal(po) {
+  if (!po || isKaoPo(po)) return '';
+  return (S.poCanalOverrides || {})[String(po).trim().toUpperCase()] || '';
+}
 
 function resolveCanalInicialWithMeta(poStr) {
   const raw = String(poStr || '').trim();
   if (!raw) return { canal: '', confident: false, reason: 'Sin Purchase Order' };
   const u = raw.toUpperCase();
+  if (isKaoPo(u)) return { canal: 'KAO', confident: true, reason: 'Regla KAO' };
 
   // Limpiar prefijo de temporada (ej. FW26-, FW26Q4-, SS27-, S26-) y analizar el segmento principal del canal
   const cleaned = u
@@ -3010,6 +3018,7 @@ function applyOcSizePriceDecisions(raw, decisions, cfg = OC_FINAL_SIZE_CFG) {
 
 // Devuelve { action: 'ok' | 'cancel' | 'unify' | 'keep', decisions: Map, issues, noteHtml }
 async function validateOcFinalSizePrices(raw, fileName, cfg = OC_FINAL_SIZE_CFG) {
+  forceInvoiceFob(raw, cfg === DEPCO_CONSOL_SIZE_CFG ? 'Adidas' : S.brand);
   const issues = findOcSizePriceIssues(raw, cfg);
   if (!issues.length) return { action: 'ok', decisions: new Map(), issues, noteHtml: '' };
 
@@ -3108,7 +3117,60 @@ async function validateOcFinalSizePrices(raw, fileName, cfg = OC_FINAL_SIZE_CFG)
   return { action: decision.action, decisions: decision.decisions, issues, noteHtml };
 }
 
-/* ============ 4B. CRUCE OC FINAL DE PRODUCTO (REEMPLAZA FOB CON FOB MARCA + DETECCIÓN DE CAMBIO DE PRECIO) ============ */
+/* ============ FOB: SIEMPRE EL DEL DETALLE DE FACTURACIÓN ============
+   Producto nunca cambia el FOB. Lo que venga en sus archivos (FOB MARCA) se reemplaza por el Net price de la factura cargada.
+   Devuelve una función (factura, código, tallas[], PT, fobActual) -> FOB de la factura, o 0 si esa factura no está cargada. */
+function buildInvoiceFobLookup(brand = S.brand) {
+  const idx = new Map();
+  const add = (k, v) => { if (!idx.has(k)) idx.set(k, new Set()); idx.get(k).add(v); };
+  for (const b of getBrandBillingHistory(brand)) {
+    if (!b || !Array.isArray(b.rows) || !Array.isArray(b.headers)) continue;
+    const H = b.headers.map(h => norm(h));
+    const at = names => { for (const n of names) { const i = H.indexOf(norm(n)); if (i !== -1) return i; } return -1; };
+    const iFob = at(['Net price Round', 'Net Price']), iCod = at(['NEW Material', 'Material']), iGrid = at(['Grid Value']), iSap = at(['TALLA SAP']);
+    if (iFob === -1 || iCod === -1) continue;
+    for (const r of b.rows) {
+      if (!Array.isArray(r.cells)) continue;
+      const fob = Number(r.cells[iFob]) || 0, inv = norm(r.cells[b.factIdx]), cod = norm(r.cells[iCod]);
+      if (!(fob > 0) || !inv || !cod) continue;
+      const pt = normalizePtId(r.ptKey || r.cells[b.ptIdx]);
+      for (const tal of new Set([normTalla(r.cells[iGrid]), normTalla(r.cells[iSap])])) {
+        if (!tal) continue;
+        add(`${inv}|${cod}|${tal}|${pt}`, fob);
+        add(`${inv}|${cod}|${tal}`, fob);
+      }
+      add(`${inv}|${cod}`, fob);
+    }
+  }
+  return (invoice, codigo, sizes, pt, current = 0) => {
+    const base = `${norm(invoice)}|${norm(codigo)}`;
+    const p = normalizePtId(pt);
+    const tals = [...new Set((sizes || []).map(x => normTalla(x)).filter(Boolean))];
+    for (const k of [...(p ? tals.map(x => `${base}|${x}|${p}`) : []), ...tals.map(x => `${base}|${x}`), base]) {
+      const set = idx.get(k);
+      if (!set) continue;
+      const same = [...set].find(v => Math.abs(v - Number(current || 0)) <= 0.0001);
+      return same || [...set][0];
+    }
+    return 0;
+  };
+}
+// Reemplaza el FOB MARCA de un archivo de Producto por el de la factura
+function forceInvoiceFob(raw, brand = S.brand) {
+  if (!Array.isArray(raw) || !raw.length) return;
+  const keys = Object.keys(raw[0]);
+  const fobKeys = keys.filter(k => ['fobmarca', 'fobfinal', 'fob1'].includes(norm(k)));
+  if (!fobKeys.length) return;
+  const fobOf = buildInvoiceFobLookup(brand);
+  for (const o of raw) {
+    const fob = fobOf(getRowVal(o, ['Invoices', 'Factura', 'No FACTURA', 'No FACTURA ']), getRowVal(o, ['Item Description', 'Código', 'Codigo', 'Material']),
+      [getRowVal(o, ['TALLA SAP', 'Talla SAP']), getRowVal(o, ['Item Size', 'Grid Value', 'Talla marca', 'Talla Marca']), getRowVal(o, ['Talla'])],
+      getRowVal(o, ['Order ID', 'Delivery']), Number(o[fobKeys[0]]) || 0);
+    if (fob > 0) for (const k of fobKeys) o[k] = fob;
+  }
+}
+
+/* ============ 4B. CRUCE OC FINAL DE PRODUCTO (CANALES Y PRECIOS FINALES + DETECCIÓN DE CAMBIO DE PRECIO) ============ */
 // opts.sizePriceCheck: resultado previo de validateOcFinalSizePrices (lo usa la OC Directa Completa para no preguntar dos veces)
 async function loadOcFinalProducto(file, opts = {}) {
   try {
@@ -3127,6 +3189,9 @@ async function loadOcFinalProducto(file, opts = {}) {
       await tick();
     }
     if (sizeCheck.action === 'unify') applyOcSizePriceDecisions(raw, sizeCheck.decisions);
+    forceInvoiceFob(raw, S.brand);
+    const invoiceFobOf = buildInvoiceFobLookup(S.brand);
+    const rowFob = (r, fileFob) => invoiceFobOf(r['Factura'], r['Código'], [r['Talla'], r['Talla marca']], r['Delivery'], r['FOB']) || fileFob;
     const sizePriceNoteHtml = sizeCheck.noteHtml || '';
     const fileBatches = new Set();
     const fileInvoices = new Set();
@@ -3350,9 +3415,10 @@ async function loadOcFinalProducto(file, opts = {}) {
           if (cFinal) baseRow['Canal Final'] = cFinal;
           if (refFinalStore) baseRow['Referencia compra'] = refFinalStore;
           else if (cFinal && cFinal !== 'TIENDAS') baseRow['Referencia compra'] = cFinal;
-          if (fobMarca > 0) {
-            if (Math.abs((Number(baseRow['FOB']) || 0) - fobMarca) > 0.0001) fobUpdatedCount += take;
-            baseRow['FOB'] = fobMarca;
+          const fobFacttake = rowFob(baseRow, fobMarca);
+          if (fobFacttake > 0) {
+            if (Math.abs((Number(baseRow['FOB']) || 0) - fobFacttake) > 0.0001) fobUpdatedCount += take;
+            baseRow['FOB'] = fobFacttake;
           }
           if (pvpFin) baseRow['PVP Final'] = pvpFin;
           if (p4Fin) baseRow['P4 Final'] = p4Fin;
@@ -3373,9 +3439,10 @@ async function loadOcFinalProducto(file, opts = {}) {
           if (cFinal) splitRow['Canal Final'] = cFinal;
           if (refFinalStore) splitRow['Referencia compra'] = refFinalStore;
           else if (cFinal && cFinal !== 'TIENDAS') splitRow['Referencia compra'] = cFinal;
-          if (fobMarca > 0) {
-            if (Math.abs((Number(splitRow['FOB']) || 0) - fobMarca) > 0.0001) fobUpdatedCount += rem;
-            splitRow['FOB'] = fobMarca;
+          const fobFactrem = rowFob(splitRow, fobMarca);
+          if (fobFactrem > 0) {
+            if (Math.abs((Number(splitRow['FOB']) || 0) - fobFactrem) > 0.0001) fobUpdatedCount += rem;
+            splitRow['FOB'] = fobFactrem;
           }
           if (pvpFin) splitRow['PVP Final'] = pvpFin;
           if (p4Fin) splitRow['P4 Final'] = p4Fin;
@@ -3402,7 +3469,7 @@ async function loadOcFinalProducto(file, opts = {}) {
       .map(([sName, u]) => `<span class="inline-block bg-slate-100 border px-2 py-0.5 rounded text-xs font-semibold mr-1.5">${esc(sName)}: ${fn(u)} unid.</span>`)
       .join('');
     const fobInfoHtml = fobUpdatedCount > 0
-      ? `<p class="text-xs text-emerald-700 font-medium mt-1.5">✓ Se actualizó el <b>FOB</b> con el <b>FOB MARCA</b> en <b>${fn(fobUpdatedCount)} unidades</b> y se recalculó su Valor Neto.</p>`
+      ? `<p class="text-xs text-emerald-700 font-medium mt-1.5">✓ Se actualizó el <b>FOB</b> con el del <b>detalle de facturación</b> en <b>${fn(fobUpdatedCount)} unidades</b> y se recalculó su Valor Neto.</p>`
       : '';
     const priceAlertHtml = priceChangedSkus.size > 0
       ? `<div class="mt-3 p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs">
@@ -6033,7 +6100,7 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
       ].filter((v, idx, arr) => arr.indexOf(v) === idx && v.rem > 0 && (v.tal === talNorm || (gridNorm && v.talM === gridNorm)));
 
       const poMeta = resolveCanalInicialWithMeta(poRaw);
-      const poManual = poRaw && S.poCanalOverrides ? S.poCanalOverrides[poRaw.toUpperCase()] : '';
+      const poManual = savedPoCanal(poRaw);
       let canalFactura = poManual || poMeta.confident ? normalizeStoreChannelForLpn(poManual || poMeta.canal, 'Adidas') : '';
       if (!canalFactura) poSinRegla.add(poRaw || '(sin PO)');
       if (invNum) {
@@ -6209,7 +6276,7 @@ function buildIngresosTiendasConsolidatedRows(tiendasLpnItems, allAdidasRows, em
       const fEstIni = (baseSrc && baseSrc['Fecha estimada inicio']) || '';
       const fRealIni = (baseSrc && baseSrc['Fecha real inicio']) || '';
       const fEstFin = (baseSrc && baseSrc['Fecha estimada fin']) || '';
-      const fobIni = (baseSrc && Number(baseSrc['FOB']) > 0) ? Number(baseSrc['FOB']) : item.fobMarca;
+      const fobIni = item.fobMarca > 0 ? item.fobMarca : ((baseSrc && Number(baseSrc['FOB'])) || 0); // FOB de la factura, nunca el de compra o plantilla
       const pvpIni = item.pvp > 0 ? item.pvp : ((baseSrc && Number(baseSrc['PVP'])) || 0);
       const p4Ini = item.p4 > 0 ? item.p4 : ((baseSrc && Number(baseSrc['P4'])) || 0);
       const pmyIni = item.pmy > 0 ? item.pmy : ((baseSrc && Number(baseSrc['PMY'])) || 0);
@@ -6280,6 +6347,7 @@ async function processDepcoConsolidatedOc(file) {
     const sizeCheck = await validateOcFinalSizePrices(raw, file ? file.name : '', DEPCO_CONSOL_SIZE_CFG);
     if (sizeCheck.action === 'cancel') return;
     if (sizeCheck.action === 'unify') applyOcSizePriceDecisions(raw, sizeCheck.decisions, DEPCO_CONSOL_SIZE_CFG);
+    forceInvoiceFob(raw, 'Adidas');
     busy('Analizando OC (LPN) - CONSOLIDADO de Producto…');
     await tick();
 
@@ -7552,10 +7620,10 @@ async function promptReviewPOChannelsModal(poSummaryList, filterMode = 'uncertai
 
     $('poReviewTbody').innerHTML = listToShow.map(p => {
       const poKey = p.po.toUpperCase();
-      const savedCanal = S.poCanalOverrides[poKey];
+      const savedCanal = savedPoCanal(poKey);
       const defaultCanal = editedDraft.has(poKey)
         ? editedDraft.get(poKey)
-        : (savedCanal || ((p.hasUnmatched && p.suggestedFrom10A) ? p.suggestedFrom10A : (p.canal || p.suggestedFrom10A || 'TIENDAS')));
+        : (isKaoPo(poKey) ? 'KAO' : savedCanal || ((p.hasUnmatched && p.suggestedFrom10A) ? p.suggestedFrom10A : (p.canal || p.suggestedFrom10A || 'TIENDAS')));
       const opts = [...new Set([...ADIDAS_CANALES_OPCIONES, defaultCanal, ...(p.availCanalsList || [])])];
       const rowCls = p.hasUnmatched ? 'border-t bg-amber-50/50 hover:bg-amber-100/50' : 'border-t hover:bg-slate-50';
       return `
@@ -8341,10 +8409,10 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
       // - En Adidas: desde Purchase order no.
       // - En Reebok: se deja vacío aquí para traerlo directamente desde la Compra Inicial E1 cruzada (o si ya viene en columna CANAL)
       const explicitCanalCol = String(getRowVal(o, ['CANAL INICIAL', 'Canal Inicial', 'CANAL']) ?? '').trim();
-      const poOverrideVal = poRaw ? (sessionPoOverrides[poRaw.toUpperCase()] || (S.poCanalOverrides && S.poCanalOverrides[poRaw.toUpperCase()])) : '';
+      const poOverrideVal = poRaw && !isKaoPo(poRaw) ? (sessionPoOverrides[poRaw.toUpperCase()] || savedPoCanal(poRaw)) : '';
       const canalIniRaw = isReebok
         ? explicitCanalCol
-        : (explicitCanalCol || poOverrideVal || resolveCanalInicialFromPO(poRaw));
+        : (isKaoPo(poRaw) ? 'KAO' : (explicitCanalCol || poOverrideVal || resolveCanalInicialFromPO(poRaw)));
       const compraExtraFlag = String(getRowVal(o, ['COMPRA EXTRA', 'DETALLE DE COMPRA']) ?? '').trim();
 
       // Enriquecer desde Plantilla de Presentación (Actividad, Grupo, Categoría, Género, Línea)
@@ -12679,8 +12747,8 @@ async function loadHistoricalBillingExcel(file) {
       });
 
       const explicitCanalCol = String(getRowVal(o, ['CANAL INICIAL', 'Canal Inicial', 'CANAL']) ?? '').trim();
-      const poOverrideVal = poRaw ? (S.poCanalOverrides && S.poCanalOverrides[poRaw.toUpperCase()]) : '';
-      const canalInicial = explicitCanalCol || poOverrideVal || (poRaw ? resolveCanalInicialFromPO(poRaw) : '');
+      const poOverrideVal = savedPoCanal(poRaw);
+      const canalInicial = (!isReebok && isKaoPo(poRaw) ? 'KAO' : '') || explicitCanalCol || poOverrideVal || (poRaw ? resolveCanalInicialFromPO(poRaw) : '');
 
       const embFromCol = String(getRowVal(o, ['EMBARQUE', 'Embarque', 'Nº de embarque']) ?? '').trim();
       const embarque = embFromCol || extractEmbNameFromFileName(file && file.name) || 'HISTORIAL FACTURACIÓN';
