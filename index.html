@@ -299,6 +299,27 @@ function expandSizeEquivSet(vals, fwdLookup, revLookup) {
   return set;
 }
 
+/* ¿La línea facturada y la línea de compra son la MISMA talla? Manda la Talla SAP.
+   Una talla marca que equivale a varias SAP (ej. "0" = 2XS y XS) nunca une esas tallas entre sí. */
+function sameSizeStrict(aSap, aGrid, bSap, bGrid, lookup) {
+  const key = v => {
+    const x = normTalla(sanitizeSapSize(v)).toUpperCase();
+    return /^\d+(\.\d+)?-$/.test(x) ? '-' + x.slice(0, -1) : x; // "5-" y "-5" son la misma talla
+  };
+  const sapOf = v => { // equivalencias directas del maestro para una talla
+    const x = String(v ?? '').trim().toUpperCase();
+    return x ? [...new Set([...(lookup.get(x) || []), ...(lookup.get(normTalla(x)) || [])].map(key))] : [];
+  };
+  const a = key(aSap) || key(aGrid), b = key(bSap) || key(bGrid), ag = key(aGrid), bg = key(bGrid);
+  if (!a || !b) return false;
+  if (a === b || (ag && ag === bg)) return true;
+  // Una de las dos quedó guardada con la talla marca, sin convertir
+  if (sapOf(aSap || aGrid).includes(b) || sapOf(bSap || bGrid).includes(a)) return true;
+  // Por la talla marca, solo si equivale a una única Talla SAP
+  const only = (g, sap) => { const c = sapOf(g); return c.length === 1 && c[0] === sap; };
+  return only(aGrid, b) || only(bGrid, a);
+}
+
 function buildTallaSapLookup() {
   const pairs = Array.isArray(S.sizePairs) ? S.sizePairs : [];
   const map = new Map();
@@ -4217,6 +4238,13 @@ function normalizePtId(val) {
   return s.toUpperCase();
 }
 
+// LPN ID (número de cartón): siempre 20 dígitos, completando con ceros a la izquierda. Vacío queda vacío.
+const LPN_DIGITS = 20;
+function normalizeLpn(val) {
+  const s = normalizePtId(val).replace(/\s+/g, '');
+  return s ? s.replace(/^0+(?=.)/, '').padStart(LPN_DIGITS, '0') : '';
+}
+
 function extractEmbNameFromFileName(fileName) {
   const base = String(fileName || '').replace(/\.[^.]+$/, '').toUpperCase();
   const mPanama = base.match(/PANAMA\s*\d+/i);
@@ -4743,7 +4771,18 @@ const LPN_OC_HEADERS = [
   'Order ID', 'Invoice Date', 'Invoices', 'Item Bar Code', 'CANAL FACTURA', 'EMBARQUE'
 ];
 
-const INGRESOS_TIENDAS_HEADERS = [
+// Columnas de la OC de consumo. INGRESOS TIENDAS CONSOLIDADO sale con estas mismas columnas.
+// SAP y EAN van siempre y se toman del Maestro SAP al descargar (exportOcConsumo).
+const OC_CONSUMO_COLS = [
+  'Temporada', 'Detalle compra', 'Marca', 'Grupo', 'Categoría', 'Actividad', 'Línea',
+  'Purchase order no. (35 char)', 'Referencia compra', 'Canal Inicial', 'Canal Final',
+  'Código', 'Color', 'Talla', 'Talla marca', 'SAP', 'EAN', 'Descripción', 'Género',
+  'Cantidad', 'FOB', 'Valor Neto', 'PVP', 'PVP Final', 'P4', 'P4 Final', 'PMY', 'PMY Final',
+  'Etapa', 'EMBARQUE', 'Factura', 'Delivery', 'Fecha de factura', 'Fecha de ingreso embarque'
+];
+
+// Formato anterior de INGRESOS TIENDAS: solo para leer los consolidados ya guardados en el historial
+const INGRESOS_TIENDAS_OLD_HEADERS = [
   'Seguimiento', 'Temporada', 'Marca', 'Grupo', 'Categoría', 'Actividad', 'Referencia compra', 'CANAL',
   'ID', 'REV', 'Código', 'TALLA SAP', 'ID.1', 'SAP', 'EAN', 'Color', 'Talla', 'Talla marca', 'Eancode',
   'Descripción', 'Género', 'Código JDE', 'Fecha de entrega', 'Fecha de venta', 'Cantidad', 'FOB',
@@ -6240,7 +6279,7 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
         continue; // Solo incluir en este LPN los PTs que entran en el embarque consolidado
       }
 
-      const lpnId = normalizePtId(getRowVal(o, ['Carton Nr.', 'Carton Nr', 'Carton Number', 'LPN ID', 'LPN', 'Carton'])) || '';
+      const lpnId = normalizeLpn(getRowVal(o, ['Carton Nr.', 'Carton Nr', 'Carton Number', 'LPN ID', 'LPN', 'Carton']));
       const invNum = String(getRowVal(o, ['Invoice Number', 'Invoices', 'Factura', 'No FACTURA']) ?? '').trim();
       const invDate = fdate(getRowVal(o, ['Invoice Date', 'FECHA DE FACTURA', 'Fecha de factura', 'Additional Date']));
       const poRaw = String(getRowVal(o, ['Purchase order no. (35 char)', 'Purchase order no.', 'Purchase Order', 'PO']) ?? '').trim();
@@ -6391,110 +6430,133 @@ async function buildDepcoLpnOrder(billFile, ptsFile = null, embOverride = '', sa
 }
 
 /* ============ PASO 2 DEPCO: PROCESAR OC (LPN) - CONSOLIDADO DE PRODUCTO + INGRESOS TIENDAS CONSOLIDADO ============ */
-function buildIngresosTiendasConsolidatedRows(tiendasLpnItems, allAdidasRows, embName, sizeLookup, tplBySeason, globalTplItems, billedIdx = null) {
-  const billedClones = new Map(); // línea ya facturada -> saldo por usar
-  // Pool de líneas E1 de Adidas (priorizando TIENDAS primero, pero permitiendo cruce desde otros canales con OBS = IMPORTADO POR CRUCE)
-  const poolTiendas = [];
-  const poolOtrosCanales = [];
-  for (const r of allAdidasRows) {
-    if (st(r) !== 'o' || Number(r['Cantidad'] || 0) <= 0) continue;
-    const cIni = normalizeStoreChannelForLpn(r['Canal Inicial'] || r['Referencia compra'], 'Adidas');
-    const clone = {
-      src: r,
-      rem: Number(r['Cantidad'] || 0),
-      codNorm: norm(r['Código']),
-      talNorm: normTalla(r['Talla']),
-      talMNorm: normTalla(r['Talla marca']),
-      isTiendaOrig: cIni === 'TIENDAS'
-    };
-    if (clone.isTiendaOrig) poolTiendas.push(clone);
-    else poolOtrosCanales.push(clone);
-  }
-
-  const outRows = [];
-  let cruceUnits = 0;
-
-  for (const item of tiendasLpnItems) {
-    const codNorm = norm(item.codigo);
-    const talNorm = normTalla(item.tallaSap);
-    const gridNorm = normTalla(item.itemSize);
-    let rem = item.qty;
-
-    const matchPred = p => p.rem > 0 && p.codNorm === codNorm && (p.talNorm === talNorm || (gridNorm && p.talMNorm === gridNorm) || p.talNorm === gridNorm);
-    const billedCands = !billedIdx ? [] : billedCandidatesFor(billedIdx, item).filter(r => !isReleasedFromDepco(r)).map(r => {
-      if (!billedClones.has(r)) billedClones.set(r, { src: r, rem: Number(r['Cantidad'] || 0), isTiendaOrig: normalizeStoreChannelForLpn(r['Canal Inicial'] || r['Referencia compra'], 'Adidas') === 'TIENDAS' });
-      return billedClones.get(r);
-    }).filter(c => c.rem > 0).sort((a, b) => b.isTiendaOrig - a.isTiendaOrig);
-    const candidates = [
-      ...billedCands,
-      ...poolTiendas.filter(matchPred),
-      ...poolOtrosCanales.filter(matchPred)
-    ];
-
-    const pushFormattedRow = (baseSrc, takeQty, isCruce) => {
-      const refCompra = baseSrc ? (baseSrc['Referencia compra'] || 'PR02') : 'PR02';
-      const tempRow = baseSrc ? (baseSrc['Temporada'] || baseSrc.season || S.season) : S.season;
-      const segRow = baseSrc ? (baseSrc['Seguimiento'] || '') : '';
-      const seasonTpl = tplBySeason[norm(tempRow)] || globalTplItems;
-      const tplItem = seasonTpl ? seasonTpl[codNorm] : null;
-
-      const grupo = item.grupo || (baseSrc && baseSrc['Grupo']) || (tplItem && tplItem.grupo) || '';
-      const cat = item.categoria || (baseSrc && baseSrc['Categoría']) || (tplItem && tplItem.categoria) || '';
-      const act = item.actividad || (baseSrc && baseSrc['Actividad']) || (tplItem && tplItem.actividad) || '';
-      const color = (baseSrc && baseSrc['Color']) || (tplItem && tplItem.color) || '';
-      const desc = item.descripcion || (baseSrc && baseSrc['Descripción']) || (tplItem && tplItem.descripcion) || '';
-      const gen = item.genero || (baseSrc && baseSrc['Género']) || (tplItem && tplItem.genero) || '';
-      const fEntrega = (baseSrc && baseSrc['Fecha de entrega']) || (tplItem && tplItem.fEntrega) || '';
-      const fEstIni = (baseSrc && baseSrc['Fecha estimada inicio']) || '';
-      const fRealIni = (baseSrc && baseSrc['Fecha real inicio']) || '';
-      const fEstFin = (baseSrc && baseSrc['Fecha estimada fin']) || '';
-      const fobIni = item.fobMarca > 0 ? item.fobMarca : ((baseSrc && Number(baseSrc['FOB'])) || 0); // FOB de la factura, nunca el de compra o plantilla
-      const pvpIni = item.pvp > 0 ? item.pvp : ((baseSrc && Number(baseSrc['PVP'])) || 0);
-      const p4Ini = item.p4 > 0 ? item.p4 : ((baseSrc && Number(baseSrc['P4'])) || 0);
-      const pmyIni = item.pmy > 0 ? item.pmy : ((baseSrc && Number(baseSrc['PMY'])) || 0);
-      const pvpFin = item.pvpFinal > 0 ? item.pvpFinal : pvpIni;
-      const p4Fin = item.p4Final > 0 ? item.p4Final : p4Ini;
-      const pmyFin = item.pmyFinal > 0 ? item.pmyFinal : pmyIni;
-
-      const idCanalTemp = `${item.codigo}TIENDAS${tempRow}`.replace(/\s+/g, '');
-      const idCodTalla = `${item.codigo}${item.tallaSap}`.replace(/\s+/g, '');
-      const { sap: sapCode, ean: eanCode } = masterSapEan('Adidas', item.codigo, item.tallaSap);
-      const obsVal = isCruce ? 'IMPORTADO POR CRUCE' : (item.obs || '');
-      if (isCruce) cruceUnits += takeQty;
-
-      outRows.push([
-        segRow, tempRow, 2, grupo, cat, act, refCompra, 'TIENDAS',
-        idCanalTemp, idCanalTemp, item.codigo, item.tallaSap, idCodTalla, sapCode, eanCode,
-        color, item.tallaSap, item.itemSize, '', desc, gen, '',
-        fEntrega, '', takeQty, fobIni, pvpIni, p4Ini, pmyIni, pvpFin, p4Fin, pmyFin,
-        E10, '-', '', '', '', fEstIni, fRealIni, fEstFin, '',
-        item.invoices, item.invoiceDate, item.fobMarca, embName, obsVal
-      ]);
-    };
-
-    for (let i = 0; i < candidates.length && rem > 0; i++) {
-      const cand = candidates[i];
-      const take = Math.min(cand.rem, rem);
-      cand.rem -= take;
-      rem -= take;
-      pushFormattedRow(cand.src, take, !cand.isTiendaOrig);
+// Descarga una OC con el formato de consumo. SAP y EAN salen del Maestro SAP vigente. Devuelve los código + talla que no los tienen.
+async function exportOcConsumo(rows, fileName, brand) {
+  const missing = new Map();
+  const out = rows.map(r => {
+    const { sap, ean } = masterSapEan(brand, r['Código'], r['Talla']);
+    if (!sap || !ean) {
+      const k = norm(r['Código']) + '|' + normTalla(r['Talla']);
+      const m = missing.get(k) || { codigo: r['Código'], talla: r['Talla'], descripcion: r['Descripción'] || '', sap, ean, qty: 0 };
+      m.qty += Number(r['Cantidad']) || 0;
+      missing.set(k, m);
     }
-    if (rem > 0) {
-      pushFormattedRow(null, rem, true);
-    }
-  }
-
-  return { rows: outRows, cruceUnits };
+    return { ...r, 'SAP': sap, 'EAN': ean };
+  });
+  await exportExcelWithCols(out, OC_CONSUMO_COLS, 'OC_PRODUCTO', fileName, brand);
+  return { brand, fileName, items: [...missing.values()] };
 }
 
-function exportIngresosTiendasExcel(rows, seqNum, monthName) {
-  if (!rows || !rows.length) return modal('Sin datos', 'No hay registros de TIENDAS para exportar.');
+// Alerta: código + talla de la OC sin SAP o EAN en el Maestro SAP
+async function showOcSapAlert(res) {
+  if (!res || !res.items || !res.items.length) return;
+  const { brand, fileName, items } = res;
+  const falta = m => !m.sap && !m.ean ? 'SAP y EAN' : (!m.sap ? 'SAP' : 'EAN');
+  const units = items.reduce((a, m) => a + m.qty, 0);
+  const ch = await modal('Faltan SAP o EAN en el Maestro', `<div class="space-y-3 text-slate-700">
+      <p><b>${fn(items.length)} código(s) + talla</b> (${fn(units)} u.) de <b>${esc(fileName)}</b> no tienen SAP o EAN en el Maestro SAP de ${esc(brand)}: van vacíos en la OC.</p>
+      <div class="max-h-56 overflow-auto border rounded-lg"><table class="w-full text-xs">
+        <thead class="bg-slate-50 sticky top-0"><tr><th class="text-left px-2 py-1">Código</th><th class="text-left px-2 py-1">Talla SAP</th><th class="text-left px-2 py-1">Falta</th><th class="text-right px-2 py-1">Unidades</th></tr></thead>
+        <tbody>${items.slice(0, 200).map(m => `<tr class="border-t"><td class="px-2 py-1 font-mono">${esc(m.codigo)}</td><td class="px-2 py-1">${esc(m.talla)}</td><td class="px-2 py-1">${falta(m)}</td><td class="px-2 py-1 text-right">${fn(m.qty)}</td></tr>`).join('')}</tbody>
+      </table></div>
+      ${items.length > 200 ? `<p class="text-xs text-slate-500">Se muestran 200. La lista completa está en el Excel.</p>` : ''}
+      <p class="text-xs">Actualiza el Maestro SAP y vuelve a descargar la OC para completarlos.</p>
+    </div>`, [['Cerrar', 'x'], ['Descargar faltantes', 'dl', 1]]);
+  if (ch !== 'dl') return;
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([INGRESOS_TIENDAS_HEADERS, ...rows]), 'Hoja1');
-  const fname = `INGRESOS TIENDAS CONSOLIDADO ${seqNum} ${monthName.toUpperCase()}.xlsx`;
-  writeModernExcelFile(wb, fname);
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+    ['Código', 'Talla SAP', 'Descripción', 'SAP', 'EAN', 'Falta', 'Unidades'],
+    ...items.map(m => [m.codigo, m.talla, m.descripcion, m.sap, m.ean, falta(m), m.qty])
+  ]), 'SIN_SAP_EAN');
+  writeModernExcelFile(wb, `SIN_SAP_EAN_${fileName}`);
 }
 
+// Una línea del archivo = una línea de la Matriz ya actualizada (igual que la OC de consumo).
+// taken: [{ row, it, q }] · it = línea del archivo de Producto (completa lo que la Matriz no tenga) · q = unidades si no es la línea entera
+function buildIngresosTiendasRows(taken) {
+  const rows = [];
+  for (const { row, it = {}, q } of taken) {
+    const o = {};
+    for (const c of OC_CONSUMO_COLS) o[c] = row[c] ?? '';
+    if (q != null) o['Cantidad'] = q;
+    const text = (col, v) => { if (!String(o[col] ?? '').trim() && v) o[col] = v; };
+    const num = (col, ...vals) => { if (!(Number(o[col]) > 0)) o[col] = vals.map(Number).find(v => v > 0) || ''; };
+    if (!/[A-Z]/i.test(String(o['Marca']))) o['Marca'] = 'ADIDAS';
+    text('Grupo', it.grupo); text('Categoría', it.categoria); text('Actividad', it.actividad); text('Línea', it.linea);
+    text('Descripción', it.descripcion); text('Género', it.genero); text('Talla marca', it.itemSize);
+    text('Factura', it.invoices); text('Delivery', it.orderId); text('Fecha de factura', it.invoiceDate); text('EMBARQUE', it.embarque);
+    num('PVP', it.pvp); num('P4', it.p4); num('PMY', it.pmy);
+    num('PVP Final', it.pvpFinal, o['PVP']); num('P4 Final', it.p4Final, o['P4']); num('PMY Final', it.pmyFinal, o['PMY']);
+    o['Canal Final'] = 'TIENDAS';
+    o['Valor Neto'] = calcValorNeto(o);
+    rows.push(o);
+  }
+  return rows;
+}
+
+// Guarda el consolidado en el historial. Se llama después de grabar la Matriz, para que la Etapa salga definitiva.
+function registerIngresosTiendas(taken, { seq, month, embarque }) {
+  const rows = buildIngresosTiendasRows(taken);
+  const sum = list => Math.round(list.reduce((a, r) => a + (Number(r['Cantidad']) || 0), 0) * 100) / 100;
+  const entry = {
+    id: 'TCON_' + Date.now(), seq, month, embarque,
+    createdAt: new Date().toLocaleString('es-EC', { dateStyle: 'short', timeStyle: 'short' }),
+    totalUnits: sum(rows),
+    cruceUnits: sum(rows.filter(r => normalizeStoreChannelForLpn(r['Canal Inicial'] || r['Referencia compra'], 'Adidas') !== 'TIENDAS')),
+    rows
+  };
+  S.tiendasConsolHistory = S.tiendasConsolHistory || [];
+  if (rows.length) S.tiendasConsolHistory.unshift(entry);
+  return entry;
+}
+
+// Consolidados guardados con el formato anterior: se rearman con las líneas actuales de la Matriz
+async function upgradeOldIngresosTiendas(rows) {
+  const col = Object.fromEntries(INGRESOS_TIENDAS_OLD_HEADERS.map((h, i) => [h, i]));
+  const byKey = new Map(), left = new Map();
+  const key = (fact, cod, talla) => [norm(fact), norm(cod), normTalla(talla)].join('|');
+  for (const r of await getAllBrandRows('Adidas')) {
+    if (st(r) !== 'p' || normalizarCanal(r['Canal Final']) !== 'TIENDAS' || !(Number(r['Cantidad']) > 0)) continue;
+    const k = key(r['Factura'], r['Código'], r['Talla']);
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(r);
+    left.set(r, Number(r['Cantidad']));
+  }
+  const taken = [];
+  for (const a of rows) {
+    const v = h => a[col[h]] ?? '';
+    const it = {
+      grupo: v('Grupo'), categoria: v('Categoría'), actividad: v('Actividad'), descripcion: v('Descripción'), genero: v('Género'),
+      itemSize: v('Talla marca'), invoices: v('Factura'), invoiceDate: v('Fecha de factura'), embarque: v('EMBARQUE'),
+      pvp: v('PVP'), p4: v('P4'), pmy: v('PMY'), pvpFinal: v('PVP FINAL'), p4Final: v('P4 FINAL'), pmyFinal: v('P6 FINAL')
+    };
+    let rem = Number(v('Cantidad')) || 0;
+    const score = r => (norm(r['Referencia compra']) === norm(v('Referencia compra')) ? 2 : 0) + (norm(r['Temporada']) === norm(v('Temporada')) ? 1 : 0);
+    for (const r of (byKey.get(key(v('Factura'), v('Código'), v('TALLA SAP'))) || []).slice().sort((x, y) => score(y) - score(x))) {
+      const q = Math.min(rem, left.get(r));
+      if (q <= 0) continue;
+      left.set(r, left.get(r) - q);
+      rem = Math.round((rem - q) * 10000) / 10000;
+      taken.push({ row: r, it, q });
+    }
+    // Ya no está en la Matriz: sale con lo que se guardó en su momento
+    if (rem > 0) taken.push({ it, q: rem, row: {
+      'Temporada': v('Temporada'), 'Referencia compra': v('Referencia compra'), 'Código': v('Código'), 'Color': v('Color'),
+      'Talla': v('TALLA SAP'), 'FOB': v('FOB MARCA') || v('FOB')
+    } });
+  }
+  return buildIngresosTiendasRows(taken);
+}
+
+async function exportIngresosTiendasExcel(rows, seqNum, monthName) {
+  if (!rows || !rows.length) return modal('Sin datos', 'No hay registros de TIENDAS para exportar.');
+  if (Array.isArray(rows[0])) {
+    busy('Preparando Ingresos Tiendas…');
+    await tick();
+    rows = await upgradeOldIngresosTiendas(rows);
+  }
+  return exportOcConsumo(rows, `INGRESOS TIENDAS CONSOLIDADO ${seqNum} ${String(monthName || '').toUpperCase()}.xlsx`, 'Adidas');
+}
 async function processDepcoConsolidatedOc(file) {
   try {
     busy('Analizando OC (LPN) - CONSOLIDADO de Producto…');
@@ -6540,7 +6602,7 @@ async function processDepcoConsolidatedOc(file) {
       const qty = parsePrice(getRowVal(o, ['LPN Detail Size Value', 'Cantidad', 'QTY', 'Delivery quantity']));
       if (!codigo || qty <= 0) continue;
 
-      const lpnId = normalizePtId(getRowVal(o, ['LPN ID', 'Carton Nr.', 'LPN']));
+      const lpnId = normalizeLpn(getRowVal(o, ['LPN ID', 'Carton Nr.', 'LPN']));
       const itemSize = String(getRowVal(o, ['Item Size', 'Grid Value', 'Talla marca']) ?? '').trim();
       const explicitSap = String(getRowVal(o, ['TALLA SAP', 'Talla SAP', 'Talla']) ?? '').trim();
       const grupo = String(getRowVal(o, ['GRUPO', 'Grupo']) ?? '').trim();
@@ -6638,10 +6700,8 @@ async function processDepcoConsolidatedOc(file) {
       if (it.canalFinal === 'TIENDAS') tiendasUnits += it.qty;
     }
 
-    // Construir previsualización de INGRESOS TIENDAS CONSOLIDADO
-    const tiendasItems = parsedItems.filter(x => x.instruccion === 'IMPORTAR' && x.canalFinal === 'TIENDAS');
     const billedIdx = buildBilledLpnIndex(allAdidasRows);
-    const tiendasBuild = buildIngresosTiendasConsolidatedRows(tiendasItems, allAdidasRows, detectedEmb, sizeLookup, tplBySeason, globalTplItems, billedIdx);
+    const tiendasTaken = []; // líneas de la Matriz que van a INGRESOS TIENDAS CONSOLIDADO
 
     // Agrupar items por Código + Talla + Instrucción + Canal Final + Factura + PT + Embarque para impacto limpio en base maestra
     const groupedImpact = new Map();
@@ -6693,10 +6753,10 @@ async function processDepcoConsolidatedOc(file) {
            <b>${fn(billedUnitsPlan)} u.</b> ya están facturadas en la Matriz: se actualizan ahí mismo, sin volver a descontar de E1.
            ${notBilledUnits ? `<div class="text-amber-800 font-semibold mt-1">⚠️ ${fn(notBilledUnits)} u. no están facturadas en la Matriz: se tomarán del saldo en E1.</div>` : ''}
          </div>
-         ${tiendasItems.length > 0 ? `
+         ${tiendasUnits > 0 ? `
          <div class="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs space-y-2">
            <div class="font-bold flex items-center gap-1.5"><i data-lucide="store" class="w-4 h-4 text-sky-700"></i> Archivo automático: INGRESOS TIENDAS CONSOLIDADO</div>
-           <div>Se generarán <b>${fn(tiendasBuild.rows.length)} líneas</b> (<b>${fn(tiendasUnits)} unidades</b> de TIENDAS, incluyendo <b>${fn(tiendasBuild.cruceUnits)} unid.</b> marcadas como <code>IMPORTADO POR CRUCE</code>).</div>
+           <div>Saldrá con <b>${fn(tiendasUnits)} unidades</b> de TIENDAS, con las mismas columnas de la OC de consumo.</div>
            <div class="grid grid-cols-2 gap-2 pt-1">
              <div>
                <label class="block text-[11px] font-semibold mb-0.5">Número Consolidado Mensual</label>
@@ -6764,6 +6824,7 @@ async function processDepcoConsolidatedOc(file) {
         return sb - sa;
       });
 
+      const paraTiendas = grp.instruccion === 'IMPORTAR' && grp.canalFinal === 'TIENDAS';
       const applyDecisionToRow = targetRow => {
         targetRow['Régimen'] = targetRegimen;
         if (lpnJoined) targetRow['LPN ID'] = lpnJoined;
@@ -6785,12 +6846,13 @@ async function processDepcoConsolidatedOc(file) {
         if (grp.pmyFinal > 0) targetRow['PMY Final'] = grp.pmyFinal;
         if (grp.obs) targetRow['OBS'] = grp.obs;
         targetRow['Valor Neto'] = calcValorNeto(targetRow);
+        if (paraTiendas) tiendasTaken.push({ row: targetRow, it: grp });
       };
 
       let rem = grp.qty;
       for (const { row, q, released } of (billedPlan.get(grp) || [])) {
         rem = Math.round((rem - q) * 10000) / 10000;
-        if (released) continue; // ya salió de DEPCO a su canal: no se toca
+        if (released) { if (paraTiendas) tiendasTaken.push({ row, it: grp, q }); continue; } // ya salió de DEPCO a su canal: no se toca
         affectedSeasons.add(row.season || S.season);
         const curQ = Number(row['Cantidad'] || 0);
         if (q >= curQ) { applyDecisionToRow(row); changed.add(row); continue; }
@@ -6846,21 +6908,6 @@ async function processDepcoConsolidatedOc(file) {
       });
     }
 
-    // Guardar historial de INGRESOS TIENDAS CONSOLIDADO
-    if (tiendasBuild.rows.length > 0) {
-      S.tiendasConsolHistory = S.tiendasConsolHistory || [];
-      S.tiendasConsolHistory.unshift({
-        id: 'TCON_' + Date.now(),
-        seq: seqNum,
-        month: monthLabel,
-        embarque: detectedEmb,
-        createdAt: new Date().toLocaleString('es-EC', { dateStyle: 'short', timeStyle: 'short' }),
-        totalUnits: tiendasUnits,
-        cruceUnits: tiendasBuild.cruceUnits,
-        rows: tiendasBuild.rows
-      });
-    }
-
     // Guardar el lote completo de la OC (LPN) - CONSOLIDADO (todas las columnas originales) para armar la OC Final DEPCO
     {
       const headerList = [];
@@ -6903,30 +6950,29 @@ async function processDepcoConsolidatedOc(file) {
 
     if (changed.size) await dbPut([...changed]);
     if (added.length) await dbAdd(added);
+    const tiendasOut = registerIngresosTiendas(tiendasTaken, { seq: seqNum, month: monthLabel, embarque: detectedEmb });
     await saveMeta();
     await reload();
     busy();
 
-
     // Descargar automáticamente INGRESOS TIENDAS CONSOLIDADO si existen unidades de TIENDAS
-    if (tiendasBuild.rows.length > 0) {
-      exportIngresosTiendasExcel(tiendasBuild.rows, seqNum, monthLabel);
-    }
+    const sinSap = tiendasOut.rows.length ? await exportIngresosTiendasExcel(tiendasOut.rows, seqNum, monthLabel) : null;
 
-    modal(
+    await modal(
       'OC Consolidada DEPCO Procesada',
       `<div class="space-y-2.5 text-slate-700">
          <div class="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs space-y-1">
            <div>✓ <b>Importado a facturado:</b> ${fn(importUnits)} unidades con sus canales y precios finales.</div>
            <div>✓ <b>Inventario DEPCO:</b> ${fn(depcoUnits)} unidades registradas en régimen <b>DEPCO</b> (disponibles en la pestaña <b>Inventario DEPCO</b>).</div>
          </div>
-         ${tiendasBuild.rows.length > 0 ? `
+         ${tiendasOut.rows.length > 0 ? `
          <div class="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-xs">
-           📥 Se descargó automáticamente <b>INGRESOS TIENDAS CONSOLIDADO ${seqNum} ${esc(monthLabel)}.xlsx</b> con <b>${fn(tiendasUnits)} unidades</b> (${fn(tiendasBuild.rows.length)} filas) listo para distribución de Tiendas.
+           📥 Se descargó automáticamente <b>INGRESOS TIENDAS CONSOLIDADO ${seqNum} ${esc(monthLabel)}.xlsx</b> con <b>${fn(tiendasOut.totalUnits)} unidades</b> (${fn(tiendasOut.rows.length)} filas) listo para distribución de Tiendas.${tiendasOut.cruceUnits ? ` De ellas, <b>${fn(tiendasOut.cruceUnits)} u.</b> son por cruce: su Canal Inicial no era TIENDAS.` : ''}
          </div>` : ''}
          ${consolOut > 0 ? `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs"><b>${fn(consolOut)} u.</b> quedaron fuera porque no están en la compra. Cuando las cargues, usa Reaplicar facturación, genera la OC de nuevo y vuelve a subir el CONSOLIDADO completo.</div>` : ''}
        </div>`
     );
+    await showOcSapAlert(sinSap);
   } catch (e) {
     busy();
     modal('Error al procesar OC Consolidada DEPCO', esc(e.message || e));
@@ -6966,11 +7012,13 @@ async function buildFinalDepcoLpnRows(embarque) {
   const cfIdx = hIdx(['CANAL FINAL', 'Canal Final']);
 
   const codIdx = hIdx(['Item Description', 'Código', 'Codigo', 'Material']), talIdx = hIdx(['TALLA SAP']);
+  const lpnIdx = hIdx(['LPN ID', 'Carton Nr.', 'LPN']);
   const sapIdx = hIdx(['SAP']), eanIdxs = ['EAN', 'Item Bar Code'].map(h => hIdx([h])).filter(i => i !== -1);
   const baseCells = row => {
     const c = row.cells.slice();
     if (insertedRefAt !== -1) c.splice(insertedRefAt, 0, '');
     while (c.length < H.length) c.push('');
+    if (lpnIdx !== -1) c[lpnIdx] = normalizeLpn(c[lpnIdx]);
     if (codIdx !== -1 && talIdx !== -1) {
       const m = masterSapEan('Adidas', c[codIdx], c[talIdx]);
       if (sapIdx !== -1) c[sapIdx] = m.sap;
@@ -7212,7 +7260,7 @@ async function entregarCanalDesdeDepco(selectedIds, embarqueFilter = '') {
   const changed = new Set();
   const added = [];
   const affectedSeasons = new Set();
-  const tiendasItemsForExport = [];
+  const tiendasTaken = []; // líneas de la Matriz que van a INGRESOS TIENDAS CONSOLIDADO
   let embNameForExport = embarqueFilter || (targets[0] && targets[0].it.embarque) || 'DEPCO PARCIAL';
 
   for (const { it } of targets) {
@@ -7220,10 +7268,6 @@ async function entregarCanalDesdeDepco(selectedIds, embarqueFilter = '') {
     it.statusDepco = 'ENTREGADO';
     it.canalFinal = finalDest;
     it.entregadoFecha = fechaEntrega;
-
-    if (finalDest === 'TIENDAS') {
-      tiendasItemsForExport.push({ ...it, canalFinal: 'TIENDAS' });
-    }
 
     const codNorm = norm(it.codigo);
     const talNorm = normTalla(it.tallaSap);
@@ -7248,8 +7292,9 @@ async function entregarCanalDesdeDepco(selectedIds, embarqueFilter = '') {
         baseRow['Régimen'] = 'DEPCO PARCIAL';
         baseRow['Canal Final'] = finalDest;
         if (fechaEntrega) baseRow['Fecha de ingreso embarque'] = fechaEntrega;
-        baseRow['OBS'] = `ENTREGADO AL CANAL DESDE DEPCO (${it.lpnId || ''})`.trim();
+        baseRow['OBS'] = `ENTREGADO AL CANAL DESDE DEPCO (${normalizeLpn(it.lpnId)})`.trim();
         changed.add(baseRow);
+        if (finalDest === 'TIENDAS') tiendasTaken.push({ row: baseRow, it });
       } else {
         const splitRow = { ...baseRow };
         delete splitRow.id;
@@ -7258,7 +7303,7 @@ async function entregarCanalDesdeDepco(selectedIds, embarqueFilter = '') {
         splitRow['Régimen'] = 'DEPCO PARCIAL';
         splitRow['Canal Final'] = finalDest;
         if (fechaEntrega) splitRow['Fecha de ingreso embarque'] = fechaEntrega;
-        splitRow['OBS'] = `ENTREGADO AL CANAL DESDE DEPCO (${it.lpnId || ''})`.trim();
+        splitRow['OBS'] = `ENTREGADO AL CANAL DESDE DEPCO (${normalizeLpn(it.lpnId)})`.trim();
         splitRow['Valor Neto'] = calcValorNeto(splitRow);
 
         baseRow['Cantidad'] = avail - rem;
@@ -7266,46 +7311,31 @@ async function entregarCanalDesdeDepco(selectedIds, embarqueFilter = '') {
         rem = 0;
         changed.add(baseRow);
         added.push(splitRow);
+        if (finalDest === 'TIENDAS') tiendasTaken.push({ row: splitRow, it });
       }
     }
   }
 
   let tiendasExportedCount = 0;
-  if (genTiendas && tiendasItemsForExport.length > 0) {
-    const sizeLookup = buildTallaSapLookup();
-    const { tplBySeason, globalTplItems } = getBrandTplCatalogMap('Adidas');
-    const refreshedAdidas = await getAllBrandRows('Adidas');
-    const buildRes = buildIngresosTiendasConsolidatedRows(tiendasItemsForExport, refreshedAdidas, embNameForExport, sizeLookup, tplBySeason, globalTplItems);
+  let tiendasOut = null;
+  if (changed.size) await dbPut([...changed]);
+  if (added.length) await dbAdd(added);
+  if (genTiendas && tiendasTaken.length) {
     const monthIdx = fechaEntrega ? parseInt(fechaEntrega.split('-')[1], 10) : (new Date().getMonth() + 1);
     const mName = MESES_ES[(monthIdx >= 1 && monthIdx <= 12 ? monthIdx : 1) - 1].toUpperCase();
     const nextSeq = (S.tiendasConsolHistory || []).filter(h => String(h.month || '').toUpperCase() === mName).length + 1;
-    const tUnits = tiendasItemsForExport.reduce((a, x) => a + Number(x.qty || 0), 0);
-    S.tiendasConsolHistory = S.tiendasConsolHistory || [];
-    S.tiendasConsolHistory.unshift({
-      id: 'TCON_' + Date.now(),
-      seq: nextSeq,
-      month: mName,
-      embarque: embNameForExport,
-      createdAt: new Date().toLocaleString('es-EC', { dateStyle: 'short', timeStyle: 'short' }),
-      totalUnits: tUnits,
-      cruceUnits: buildRes.cruceUnits,
-      rows: buildRes.rows
-    });
-    tiendasExportedCount = tUnits;
-    exportIngresosTiendasExcel(buildRes.rows, nextSeq, mName);
+    tiendasOut = registerIngresosTiendas(tiendasTaken, { seq: nextSeq, month: mName, embarque: embNameForExport });
+    tiendasExportedCount = tiendasOut.totalUnits;
   }
-
-  if (changed.size) await dbPut([...changed]);
-  if (added.length) await dbAdd(added);
   await saveMeta();
   await reload();
   busy();
-
-
-  modal(
+  const sinSap = tiendasOut ? await exportIngresosTiendasExcel(tiendasOut.rows, tiendasOut.seq, tiendasOut.month) : null;
+  await modal(
     'Entrega al canal desde DEPCO completada',
     `Se pasaron <b>${fn(totalUnits)} unidades</b> desde <b>DEPCO</b> a <b>facturado (E2–E6)</b>.${tiendasExportedCount > 0 ? `<br><br>📥 Se descargó automáticamente el archivo <b>INGRESOS TIENDAS CONSOLIDADO</b> por <b>${fn(tiendasExportedCount)} unidades</b>.` : ''}`
   );
+  await showOcSapAlert(sinSap);
 }
 
 
@@ -7357,7 +7387,7 @@ async function processDepcoInstruction(file) {
       const isStore = !noImp && canalRaw !== 'TIENDAS' && resolverCanalInicial(canalRaw, 'Adidas') === 'TIENDAS';
       const refExplicit = String(getRowVal(o, ['Referencia compra', 'REFERENCIA COMPRA', 'TIENDA', 'CENTRO']) ?? '').trim().toUpperCase();
       items.push({
-        lpnId: normalizePtId(getRowVal(o, ['LPN ID', 'Carton Nr.', 'LPN'])),
+        lpnId: normalizeLpn(getRowVal(o, ['LPN ID', 'Carton Nr.', 'LPN'])),
         codigo, codNorm: norm(codigo), itemSize, tallaSap, qty,
         instruccion: noImp ? 'NO IMPORTAR' : 'IMPORTAR',
         canalFinal: noImp ? 'DEPCO' : (isStore ? 'TIENDAS' : canalRaw),
@@ -7385,6 +7415,7 @@ async function processDepcoInstruction(file) {
       poolBy.get(k).push(r);
     }
     const avail = new Map(depRows.map(r => [r, Number(r['Cantidad'] || 0)]));
+    const hasLpn = (r, lpn) => lpn && String(r['LPN ID'] || '').split(',').some(x => normalizeLpn(x.replace(/\(.*/, '')) === lpn) ? 1 : 0;
     const plan = []; // { it, take: [{ row, q }] , faltante }
     const toRelease = items.filter(x => x.instruccion === 'IMPORTAR');
     const stayUnits = items.filter(x => x.instruccion !== 'IMPORTAR').reduce((a, x) => a + x.qty, 0);
@@ -7394,7 +7425,7 @@ async function processDepcoInstruction(file) {
         const rt = normTalla(r['Talla']), rg = normTalla(r['Talla marca']);
         if (!(rt === tal || (grid && rg === grid) || rt === grid)) return false;
         return !emb || embKeyLoose(r['EMBARQUE']) === emb;
-      }).sort((a, b) => (String(b['LPN ID'] || '').includes(it.lpnId) ? 1 : 0) - (String(a['LPN ID'] || '').includes(it.lpnId) ? 1 : 0));
+      }).sort((a, b) => hasLpn(b, it.lpnId) - hasLpn(a, it.lpnId));
       let rem = it.qty; const take = [];
       for (const r of cands) {
         if (rem <= 0) break;
@@ -7470,13 +7501,15 @@ async function processDepcoInstruction(file) {
       row['OBS'] = `${ref}${it.obs ? ' · ' + it.obs : ''}`;
       row['Valor Neto'] = calcValorNeto(row);
     };
+    const tiendasTaken = []; // líneas de la Matriz que van a INGRESOS TIENDAS CONSOLIDADO
     for (const p of plan) {
+      const paraTiendas = p.it.canalFinal === 'TIENDAS';
       for (const { row, q } of p.take) {
         const cur = Number(row['Cantidad'] || 0);
-        if (q >= cur) { apply(row, p.it); changed.add(row); }
+        if (q >= cur) { apply(row, p.it); changed.add(row); if (paraTiendas) tiendasTaken.push({ row, it: p.it }); }
         else {
           const split = { ...row }; delete split.id;
-          split['Cantidad'] = q; apply(split, p.it); added.push(split);
+          split['Cantidad'] = q; apply(split, p.it); added.push(split); if (paraTiendas) tiendasTaken.push({ row: split, it: p.it });
           row['Cantidad'] = cur - q; row['Valor Neto'] = calcValorNeto(row); changed.add(row);
         }
       }
@@ -7484,20 +7517,7 @@ async function processDepcoInstruction(file) {
     // Marcar los cartones del inventario DEPCO como liberados
     const relKey = new Set(plan.filter(p => p.take.length).map(p => `${p.it.lpnId}|${p.it.codNorm}|${normTalla(p.it.tallaSap)}`));
     for (const b of (S.depcoLpnHistory || [])) for (const it of (b.items || [])) {
-      if (relKey.has(`${it.lpnId}|${norm(it.codigo)}|${normTalla(it.tallaSap)}`)) { it.statusDepco = 'ENTREGADO'; it.instruccionRef = ref; it.entregadoFecha = fechaIng; }
-    }
-    // Ingresos Tiendas (opcional)
-    let tiendasU = 0;
-    if (genTiendas) {
-      const tItems = plan.filter(p => p.it.canalFinal === 'TIENDAS' && p.take.length).map(p => ({ ...p.it, qty: p.it.qty - p.faltante, canalFinal: 'TIENDAS', refTiendaFinal: p.it.refTienda }));
-      if (tItems.length) {
-        const { tplBySeason, globalTplItems } = getBrandTplCatalogMap('Adidas');
-        const res = buildIngresosTiendasConsolidatedRows(tItems, allRows, embs[0] || ref, sizeLookup, tplBySeason, globalTplItems);
-        tiendasU = tItems.reduce((a, x) => a + x.qty, 0);
-        S.tiendasConsolHistory = S.tiendasConsolHistory || [];
-        S.tiendasConsolHistory.unshift({ id: 'TCON_' + Date.now(), seq: numero, month: mes, embarque: ref, createdAt: new Date().toLocaleString('es-EC', { dateStyle: 'short', timeStyle: 'short' }), totalUnits: tiendasU, cruceUnits: res.cruceUnits, rows: res.rows });
-        exportIngresosTiendasExcel(res.rows, numero, mes);
-      }
+      if (relKey.has(`${normalizeLpn(it.lpnId)}|${norm(it.codigo)}|${normTalla(it.tallaSap)}`)) { it.statusDepco = 'ENTREGADO'; it.instruccionRef = ref; it.entregadoFecha = fechaIng; }
     }
     getDepcoInstructions().unshift({
       id: 'DINS_' + Date.now(), ref, numero, mes, anio, fechaIngreso: fechaIng, fileName: file.name, uploadedAt: new Date().toISOString(),
@@ -7505,10 +7525,15 @@ async function processDepcoInstruction(file) {
     });
     if (changed.size) await dbPut([...changed]);
     if (added.length) await dbAdd(added);
+    // Ingresos Tiendas (opcional)
+    const tiendasOut = genTiendas && tiendasTaken.length ? registerIngresosTiendas(tiendasTaken, { seq: numero, month: mes, embarque: ref }) : null;
+    const tiendasU = tiendasOut ? tiendasOut.totalUnits : 0;
     await saveMeta();
     await reload();
     busy();
-    modal('Instrucción DEPCO aplicada', `<b>${esc(ref)}</b>: ${fn(relUnits)} u. pasaron de E4 (depósito comercial) a Entregado al canal, con ingreso al CD el ${esc(fechaIng)}.${stayUnits ? `<br>${fn(stayUnits)} u. NO IMPORTAR siguen en E4.` : ''}${tiendasU ? `<br>📥 Se descargó INGRESOS TIENDAS CONSOLIDADO (${fn(tiendasU)} u.).` : ''}`);
+    const sinSap = tiendasOut ? await exportIngresosTiendasExcel(tiendasOut.rows, numero, mes) : null;
+    await modal('Instrucción DEPCO aplicada', `<b>${esc(ref)}</b>: ${fn(relUnits)} u. pasaron de E4 (depósito comercial) a Entregado al canal, con ingreso al CD el ${esc(fechaIng)}.${stayUnits ? `<br>${fn(stayUnits)} u. NO IMPORTAR siguen en E4.` : ''}${tiendasU ? `<br>📥 Se descargó INGRESOS TIENDAS CONSOLIDADO (${fn(tiendasU)} u.).` : ''}`);
+    await showOcSapAlert(sinSap);
   } catch (e) {
     busy();
     modal('Error al procesar la Instrucción DEPCO', esc(e.message || e));
@@ -8959,19 +8984,7 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
     const matchSizeInRow = (lw, r) => {
       const rTal = normTalla(r['Talla']);
       const rTalM = normTalla(r['Talla marca']);
-      const rowSizeEquiv = expandSizeEquivSet([r['Talla'], r['Talla marca']], sizeLookup, revSizeLookup);
-      for (const tok of rowSizeEquiv) {
-        if (lw.lineSizeEquiv.has(tok)) return { matched: true, rTal, rTalM };
-      }
-      const rCleanTal = normTalla(sanitizeSapSize(r['Talla']));
-      const rCleanTm = normTalla(sanitizeSapSize(r['Talla marca']));
-      const lCleanTal = normTalla(sanitizeSapSize(lw.line.tallaSap));
-      const lCleanGrid = normTalla(sanitizeSapSize(lw.line.gridValue));
-      if ((lCleanTal && (lCleanTal === rCleanTal || lCleanTal === rCleanTm)) ||
-          (lCleanGrid && (lCleanGrid === rCleanTal || lCleanGrid === rCleanTm))) {
-        return { matched: true, rTal, rTalM };
-      }
-      return { matched: false, rTal, rTalM };
+      return { matched: sameSizeStrict(lw.line.tallaSap, lw.line.gridValue, r['Talla'], r['Talla marca'], sizeLookup), rTal, rTalM };
     };
 
     // --- PASE 1A: Cruce estricto en E1 por Temporada + Código + Talla + Canal / Referencia / PO ---
@@ -8981,7 +8994,8 @@ async function processBrandBilling(file, ptsFile = null, opts = {}) {
         if (norm(r.season || r['Temporada']) === lw.tempNorm) sc += 100;
         const sz = matchSizeInRow(lw, r);
         if (!sz.matched) return -1;
-        if (sz.rTal && lw.lineSizeEquiv.has(sz.rTal)) sc += 50;
+        if (sz.rTal && sz.rTal === normTalla(lw.line.tallaSap)) sc += 60; // primero la misma Talla SAP
+        else if (sz.rTal && lw.lineSizeEquiv.has(sz.rTal)) sc += 50;
         else if (sz.rTalM && lw.lineSizeEquiv.has(sz.rTalM)) sc += 45;
         else sc += 38;
 
@@ -10132,11 +10146,11 @@ const EXCEL_SHEET_MAX_ROWS = 50000;
 // Encabezados visibles en el Excel: "Talla" guarda la talla SAP (convertida con el maestro), se exporta como "Talla SAP".
 // Al volver a cargar el archivo, "Talla SAP" se reconoce como Talla (alias en parseExcelFile).
 const EXPORT_HEADER_LABELS = { 'Talla': 'Talla SAP' };
-async function exportExcelWithCols(rowsToExport, cols, sheetName, fileName) {
+async function exportExcelWithCols(rowsToExport, cols, sheetName, fileName, brand = S.brand) {
   try {
     busy('Generando archivo Excel…');
     await tick();
-    const effectiveCols = S.brand === 'Adidas'
+    const effectiveCols = brand === 'Adidas'
       ? cols
       : cols.filter(c => c !== 'Purchase order no. (35 char)');
     const total = rowsToExport.length;
@@ -10248,20 +10262,8 @@ async function openShipmentOcExportModal(preEmb = '') {
   if (!okPo) return;
   exportRows = rowsWith(okPo);
 
-  const ocCols = [
-    'Temporada', 'Detalle compra', 'Marca', 'Grupo', 'Categoría', 'Actividad', 'Línea',
-    'Purchase order no. (35 char)', 'Referencia compra', 'Canal Inicial', 'Canal Final',
-    'Código', 'Color', 'Talla', 'Talla marca', 'Descripción', 'Género',
-    'Cantidad', 'FOB', 'Valor Neto', 'PVP', 'PVP Final', 'P4', 'P4 Final', 'PMY', 'PMY Final',
-    'Etapa', 'EMBARQUE', 'Factura', 'Delivery', 'Fecha de factura', 'Fecha de ingreso embarque'
-  ];
   const scopeTag = scopeVal === 'current_season' ? S.season : 'CONSOLIDADO_TEMP';
-  exportExcelWithCols(
-    exportRows,
-    ocCols,
-    'OC_PRODUCTO',
-    `OC_${S.brand}_${chosenEmb.replace(/[^A-Z0-9_-]/gi, '_')}_${scopeTag}.xlsx`
-  );
+  await showOcSapAlert(await exportOcConsumo(exportRows, `OC_${S.brand}_${chosenEmb.replace(/[^A-Z0-9_-]/gi, '_')}_${scopeTag}.xlsx`, S.brand));
 }
 
 async function promptExcelExport() {
@@ -10471,7 +10473,7 @@ function renderMain() {
     ['drop', 'E7 Cancelado (Drops)', 'ban', (() => { const p = pendingDropAssignments(); return p.length > 0 ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-rose-100 text-rose-800 border border-rose-300" title="DROPs pendientes de asignar canal">${fn(p.length)}</span>` : ''; })()],
     ['cuadre', 'Cuadre por etapa', 'scale', ''],
     ['sku', 'Trazabilidad SKU', 'route', ''],
-    ['obval', 'Validación OB vs Pedido', 'git-compare', (S.obv && S.obv.result) ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300" title="Unidades del validador con observación en la última validación">${fn(S.obv.result.units.obs)} u</span>` : '']
+    ['obval', 'Validación OB vs Pedido', 'git-compare', obvBadgeUnits() ? `<span class="ml-1.5 px-1.5 py-0.2 text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-300" title="Unidades del validador con observación en la última validación">${fn(obvBadgeUnits())} u</span>` : '']
   ];
   // Validación OB vs Pedido validador: solo Adidas
   if (S.tab === 'obval' && !obvBrandOk()) S.tab = 'mx';
@@ -15386,7 +15388,7 @@ async function vDepco() {
   const pendingItems = flatItems.filter(x => x.statusDepco !== 'ENTREGADO');
   const totalDepcoUnits = pendingItems.reduce((a, x) => a + Number(x.qty || 0), 0);
   const totalDepcoFob = pendingItems.reduce((a, x) => a + (Number(x.fobMarca || 0) * Number(x.qty || 0)), 0);
-  const uniqueLpns = new Set(pendingItems.map(x => x.lpnId).filter(Boolean)).size;
+  const uniqueLpns = new Set(pendingItems.map(x => normalizeLpn(x.lpnId)).filter(Boolean)).size;
   const totalIngresosTiendasUnits = tiendasHist.reduce((a, h) => a + Number(h.totalUnits || 0), 0);
 
   const embarquesList = [...new Set(flatItems.map(x => x.embarque).filter(Boolean))].sort();
@@ -15416,7 +15418,7 @@ async function vDepco() {
     e.level = Math.max(e.level, computeRowPriority(r).level);
     if (r.season) e.seasons.add(r.season);
   }
-  for (const it of pendingItems) { if (it.embarque) ensureEmb(it.embarque).lpns.add(it.lpnId); }
+  for (const it of pendingItems) { if (it.embarque) ensureEmb(it.embarque).lpns.add(normalizeLpn(it.lpnId)); }
   const embList = [...embMap.values()].map(e => {
     const ss = getShipmentStatus(S.brand, e.name) || {};
     const built = builtMap[shipmentKey(S.brand, e.name)];
@@ -15582,10 +15584,10 @@ async function vDepco() {
   if ($('btnDepcoFinalOcTab')) $('btnDepcoFinalOcTab').onclick = () => promptDownloadFinalDepcoOc(dt.embarque || '');
 
   view.querySelectorAll('[data-dl-tconsol]').forEach(btn => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const idx = Number(btn.dataset.dlTconsol);
       const entry = tiendasHist[idx];
-      if (entry) exportIngresosTiendasExcel(entry.rows, entry.seq, entry.month);
+      if (entry) await showOcSapAlert(await exportIngresosTiendasExcel(entry.rows, entry.seq, entry.month));
     };
   });
 
@@ -15610,7 +15612,7 @@ async function vDepco() {
       if (dt.canalFact && it.canalFactura !== dt.canalFact) return false;
       if (dt.estado && (it.statusDepco === 'ENTREGADO' ? 'ENTREGADO' : 'EN DEPCO') !== dt.estado) return false;
       if (q) {
-        const hay = `${it.lpnId} ${it.codigo} ${it.descripcion} ${it.sap} ${it.ean} ${it.invoices} ${it.embarque}`.toLowerCase();
+        const hay = `${normalizeLpn(it.lpnId)} ${it.codigo} ${it.descripcion} ${it.sap} ${it.ean} ${it.invoices} ${it.embarque}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -15656,7 +15658,7 @@ async function vDepco() {
                     ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-[10px]">ENTREGADO AL CANAL</span>`
                     : `<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-300 font-bold text-[10px]">EN DEPCO</span>`}
                 </td>
-                <td class="px-2.5 py-1.5 font-mono font-semibold whitespace-nowrap">${esc(it.lpnId)}</td>
+                <td class="px-2.5 py-1.5 font-mono font-semibold whitespace-nowrap">${esc(normalizeLpn(it.lpnId))}</td>
                 <td class="px-2.5 py-1.5 font-semibold whitespace-nowrap">${esc(it.embarque)}</td>
                 <td class="px-2.5 py-1.5 whitespace-nowrap">${esc(it.invoices)}</td>
                 <td class="px-2.5 py-1.5 font-bold text-slate-900 whitespace-nowrap">${esc(it.codigo)}</td>
@@ -17007,6 +17009,56 @@ function dropsQuarterNoticeHtml(rows) {
    La OB viene por línea de reparto (Order Item / Schedule Line): se suma por llave antes de comparar.
    Todo se procesa en el navegador y en memoria (no se guarda en la base hasta "Cargar compra neta"). */
 const obvBrandOk = () => String(S.brand || '').toUpperCase().includes('ADI');
+// Cada temporada tiene su propia validación: S.obv es siempre la de la temporada abierta
+S.obvAll = {};
+Object.defineProperty(S, 'obv', {
+  configurable: true,
+  get() { return S.obvAll[S.season] || null; },
+  set(v) { if (v) S.obvAll[S.season] = v; else delete S.obvAll[S.season]; }
+});
+const obvNewFilters = () => ({ flag: 'obs', q: '', view: 'line', page: 1, fuera: false });
+// f.fuera = ver lo que trae el archivo pero no es de la temporada abierta (no se valida ni se carga a la compra)
+const obvInScope = temp => (S.obv && S.obv.f.fuera) ? temp !== S.season : temp === S.season;
+const obvScopeLabel = () => (S.obv && S.obv.f.fuera ? 'Fuera de ' : '') + S.season;
+function obvFuera(on) { const f = S.obv.f; f.fuera = on; f.q = ''; f.view = 'line'; obvSet('flag', on ? '' : 'obs'); }
+// Temporada con más unidades en un archivo ya sumado (según el PO)
+function obvMainSeason(...aggs) {
+  const u = {};
+  for (const agg of aggs) for (const a of (agg ? agg.values() : [])) { const k = obvSeasonFromPO(a.po); if (k) u[k] = (u[k] || 0) + (a.order || a.qty || 0); }
+  return Object.keys(u).sort((a, b) => u[b] - u[a])[0] || '';
+}
+const obvFileUnits = d => { let u = d.skipU || 0; for (const a of d.agg.values()) u += (a.order || 0) + (a.qty || 0); return Math.round(u * 100) / 100; };
+function obvBadgeUnits() {
+  const R = S.obv && S.obv.result;
+  if (!R) return 0;
+  if (R.badgeU === undefined) R.badgeU = R.lines.reduce((a, l) => a + (l.temporada === S.season && l.f.obs ? l.valQty : 0), 0);
+  return R.badgeU;
+}
+// Aviso: lo que trae el validador y no es de la temporada abierta, para que el total cuadre con el Excel
+function obvOutsideHtml(R) {
+  const O = S.obv, file = obvFileUnits(O.val), inU = R.lines.reduce((a, l) => a + (l.temporada === S.season ? l.valQty : 0), 0);
+  const out = R.lines.filter(l => l.temporada !== S.season), outU = Math.round((file - inU) * 100) / 100;
+  if (O.f.fuera) return `<div class="panel-card p-3 mb-4 border-l-4 border-l-amber-500 text-xs flex flex-wrap items-center gap-3"><span>Estás viendo lo que trae el archivo pero <b>no es de ${esc(S.season)}</b>. No se carga a la compra.</span><button type="button" class="btn !text-xs" onclick="obvFuera(false)">Volver a ${esc(S.season)}</button></div>`;
+  if (!out.length && !outU) return '';
+  const g = new Map();
+  for (const l of out) {
+    const po = l.poVal || l.po, k = po + '¦' + l.temporada;
+    if (!g.has(k)) g.set(k, { po, temp: l.temporada, u: 0, ob: 0 });
+    g.get(k).u += l.valQty; g.get(k).ob += l.order;
+  }
+  const list = [...g.values()].sort((a, b) => b.u - a.u || b.ob - a.ob), obU = list.reduce((a, x) => a + x.ob, 0);
+  return `<div class="panel-card p-3 mb-4 border-l-4 border-l-amber-500 text-xs text-slate-800">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <span>El validador trae <b>${fn(file)} u</b>: <b>${fn(inU)} u</b> son de ${esc(S.season)} y <b class="text-amber-800">${fn(outU)} u</b> quedan fuera porque su PO no es de ${esc(S.season)}.${obU ? ` La OB trae ${fn(obU)} u fuera.` : ''}</span>
+      ${out.length ? `<button type="button" class="btn !text-xs" onclick="obvFuera(true)">Ver lo que queda fuera</button>` : ''}
+    </div>
+    <div class="mt-1.5 flex flex-wrap gap-x-4 gap-y-1">
+      ${list.slice(0, 8).map(x => `<span><span class="font-mono">${esc(x.po)}</span> <span class="text-slate-500">(${x.temp === 'SIN TEMPORADA' ? 'sin temporada' : esc(x.temp)})</span> <b>${fn(x.u || x.ob)} u</b></span>`).join('')}
+      ${list.length > 8 ? `<span class="text-slate-500">y ${fn(list.length - 8)} PO(s) más</span>` : ''}
+      ${O.val.skipU ? `<span>Filas sin PO o sin código <b>${fn(O.val.skipU)} u</b></span>` : ''}
+    </div>
+  </div>`;
+}
 const OBV_COLS = {
   ob: {
     po: ['customerpurchaseno', 'customerpurchaseorder', 'purchaseorderno35char', 'purchaseorderno'],
@@ -17106,13 +17158,13 @@ async function obvReadFile(file, kind) {
 }
 function obvAggregateOb(rd) {
   const m = rd.map, agg = new Map();
-  let lines = 0;
+  let lines = 0, skipU = 0; // skipU: unidades en filas sin PO o sin código
   const g = (row, k) => m[k] === undefined ? '' : row[m[k]];
   for (let i = rd.row + 1; i < rd.aoa.length; i++) {
     const row = rd.aoa[i];
     if (!row) continue;
     const po = obvUp(g(row, 'po')), cod = obvUp(g(row, 'cod')), tal = obvTal(g(row, 'talla'));
-    if (!po || !cod) continue;
+    if (!po || !cod) { skipU += obvNum(g(row, 'order')); continue; }
     const order = obvNum(g(row, 'order')), cancel = obvNum(g(row, 'cancel')), conf = obvNum(g(row, 'conf'));
     if (!order && !cancel && !conf) continue;
     lines++;
@@ -17135,17 +17187,17 @@ function obvAggregateOb(rd) {
     const pr = obvNum(g(row, 'price')); if (pr > 0) a.price = pr;
     if (!a.name) a.name = String(g(row, 'name') ?? '').trim();
   }
-  return { agg, lines };
+  return { agg, lines, skipU };
 }
 function obvAggregateVal(rd) {
   const m = rd.map, agg = new Map();
-  let lines = 0;
+  let lines = 0, skipU = 0; // skipU: unidades en filas sin PO o sin código
   const g = (row, k) => m[k] === undefined ? '' : row[m[k]];
   for (let i = rd.row + 1; i < rd.aoa.length; i++) {
     const row = rd.aoa[i];
     if (!row) continue;
     const po = obvUp(g(row, 'po')), cod = obvUp(g(row, 'cod')), tal = obvTal(g(row, 'talla'));
-    if (!po || !cod) continue;
+    if (!po || !cod) { skipU += obvNum(g(row, 'qty')); continue; }
     const qty = obvNum(g(row, 'qty'));
     if (!qty) continue;
     lines++;
@@ -17166,7 +17218,7 @@ function obvAggregateVal(rd) {
     }
     a.qty += qty; a.lines++;
   }
-  return { agg, lines };
+  return { agg, lines, skipU };
 }
 // PO escrito distinto en el validador (puntos, espacios, guiones, barras): "…-OUT-1.2" vs "…-OUT-12" en la OB.
 // Si el PO del validador no existe en la OB y, sin esos signos, coincide con UN solo PO de la OB, se usa el PO de la OB.
@@ -17360,7 +17412,7 @@ async function obvPickFile(kind, input) {
   const file = input.files && input.files[0];
   input.value = '';
   if (!file) return;
-  if (!S.obv) S.obv = { f: { flag: 'obs', q: '', season: '', view: 'line', page: 1 } };
+  const season = S.season;
   try {
     busy(`Leyendo ${kind === 'ob' ? 'Order Book (OB)' : 'Pedido validador'} · ${file.name}…`);
     await tick();
@@ -17368,14 +17420,21 @@ async function obvPickFile(kind, input) {
     busy(`Sumando líneas por PO + código + talla…`);
     await tick();
     const ag = kind === 'ob' ? obvAggregateOb(rd) : obvAggregateVal(rd);
-    S.obv[kind] = { name: file.name, sheet: rd.sheet, lines: ag.lines, keys: ag.agg.size, agg: ag.agg, at: new Date() };
+    const main = obvMainSeason(ag.agg);
+    if (main && main !== season) {
+      busy();
+      const c = await modal('El archivo es de otra temporada', `La mayoría de los POs de <b>${esc(file.name)}</b> son de <b>${esc(main)}</b>, pero tienes abierta <b>${esc(season)}</b>. Para validarlo, abre ${esc(main)} en el menú lateral y súbelo ahí.`, [['Cancelar', 'c', 1], [`Subir en ${esc(season)} igual`, 'ok']]);
+      if (c !== 'ok') return;
+    }
+    if (!S.obv) S.obv = { f: obvNewFilters() };
+    S.obv.f.fuera = false;
+    S.obv[kind] = { name: file.name, sheet: rd.sheet, lines: ag.lines, keys: ag.agg.size, agg: ag.agg, skipU: ag.skipU, at: new Date() };
     S.obv.result = null;
     if (S.obv.ob && S.obv.val) {
       busy('Cruzando OB vs Pedido validador…');
       await tick();
       S.obv.result = obvCompare(S.obv.ob.agg, S.obv.val.agg);
       S.obv.f.page = 1;
-      if (!S.obv.f.season && S.obv.result.seasons.includes(S.season)) S.obv.f.season = S.season;
     }
     busy('Guardando en esta computadora…');
     await tick();
@@ -17390,12 +17449,12 @@ async function obvPickFile(kind, input) {
 /* Persistencia local (IndexedDB, store meta): los archivos ya sumados por PO+código+talla quedan guardados
    en esta computadora y sobreviven a recargar la página. El cruce se recalcula al volver a abrir la pestaña. */
 const OBV_STORE_KEY = 'obvState', OBV_FILTER_KEY = 'obvFilters';
-async function obvPersist() {
+async function obvPersist(season = S.season) {
   try {
-    const O = S.obv, t = await dbTx('meta', 'readwrite'), s = t.objectStore('meta');
-    const pack = d => d ? { name: d.name, sheet: d.sheet, lines: d.lines, keys: d.keys, agg: d.agg, at: d.at } : null;
-    if (O && (O.ob || O.val)) { s.put({ v: 1, ob: pack(O.ob), val: pack(O.val) }, OBV_STORE_KEY); s.put({ ...O.f }, OBV_FILTER_KEY); }
-    else { s.delete(OBV_STORE_KEY); s.delete(OBV_FILTER_KEY); }
+    const O = S.obvAll[season], t = await dbTx('meta', 'readwrite'), s = t.objectStore('meta');
+    const pack = d => d ? { name: d.name, sheet: d.sheet, lines: d.lines, keys: d.keys, agg: d.agg, skipU: d.skipU || 0, at: d.at } : null;
+    if (O && (O.ob || O.val)) { s.put({ v: 1, ob: pack(O.ob), val: pack(O.val) }, OBV_STORE_KEY + '|' + season); s.put({ ...O.f }, OBV_FILTER_KEY + '|' + season); }
+    else { s.delete(OBV_STORE_KEY + '|' + season); s.delete(OBV_FILTER_KEY + '|' + season); }
     await txDone(t);
   } catch (e) {
     console.warn('No se pudo guardar la Validación OB en esta computadora', e);
@@ -17405,20 +17464,37 @@ async function obvPersist() {
 let obvFilterSaveT = null;
 function obvPersistFilters() {
   clearTimeout(obvFilterSaveT);
+  const season = S.season;
   obvFilterSaveT = setTimeout(async () => {
-    try { if (!S.obv) return; const t = await dbTx('meta', 'readwrite'); t.objectStore('meta').put({ ...S.obv.f }, OBV_FILTER_KEY); await txDone(t); } catch (e) {}
+    try { const O = S.obvAll[season]; if (!O) return; const t = await dbTx('meta', 'readwrite'); t.objectStore('meta').put({ ...O.f }, OBV_FILTER_KEY + '|' + season); await txDone(t); } catch (e) {}
   }, 400);
 }
 async function obvRestore() {
   try {
     const s = (await dbTx('meta', 'readonly')).objectStore('meta');
-    const [st, f] = await Promise.all([rq(s.get(OBV_STORE_KEY)), rq(s.get(OBV_FILTER_KEY))]);
-    if (!st || !(st.ob || st.val)) return;
-    if (S.obv) return; // ya subieron archivos nuevos mientras se recuperaba
-    S.obv = { f: { flag: 'obs', q: '', season: '', view: 'line', page: 1, ...(f || {}) }, result: null, needsCompare: !!(st.ob && st.val) };
-    if (S.obv.f.flag && (OBV_FLAGS_HIDDEN.has(S.obv.f.flag) || !OBV_FLAGS.some(([k]) => k === S.obv.f.flag))) S.obv.f.flag = 'obs'; // filtro guardado que ya no se muestra
-    if (st.ob) S.obv.ob = st.ob;
-    if (st.val) S.obv.val = st.val;
+    const keys = (await rq(s.getAllKeys())).filter(k => typeof k === 'string' && (k === OBV_STORE_KEY || k.startsWith(OBV_STORE_KEY + '|')));
+    let old = '';
+    for (const k of keys) {
+      const legacy = k === OBV_STORE_KEY; // guardado antes de separar por temporada: va a la temporada de sus POs
+      const s2 = (await dbTx('meta', 'readonly')).objectStore('meta');
+      const [st, f] = await Promise.all([rq(s2.get(k)), rq(s2.get(OBV_FILTER_KEY + k.slice(OBV_STORE_KEY.length)))]);
+      if (!st || !(st.ob || st.val)) continue;
+      const season = legacy ? (obvMainSeason(st.val && st.val.agg, st.ob && st.ob.agg) || S.season) : k.slice(OBV_STORE_KEY.length + 1);
+      if (legacy) old = season;
+      if (S.obvAll[season] || (legacy && keys.includes(OBV_STORE_KEY + '|' + season))) continue; // ya hay una más nueva
+      const O = { f: { ...obvNewFilters(), ...(f || {}), fuera: false }, result: null, needsCompare: !!(st.ob && st.val) };
+      delete O.f.season;
+      if (O.f.flag && (OBV_FLAGS_HIDDEN.has(O.f.flag) || !OBV_FLAGS.some(([x]) => x === O.f.flag))) O.f.flag = 'obs'; // filtro guardado que ya no se muestra
+      if (st.ob) O.ob = st.ob;
+      if (st.val) O.val = st.val;
+      S.obvAll[season] = O;
+    }
+    if (old) {
+      await obvPersist(old);
+      const t = await dbTx('meta', 'readwrite');
+      t.objectStore('meta').delete(OBV_STORE_KEY); t.objectStore('meta').delete(OBV_FILTER_KEY);
+      await txDone(t);
+    }
   } catch (e) { console.warn('No se pudo restaurar la Validación OB', e); }
 }
 // El cruce no se guarda (es pesado); se rehace la primera vez que se abre la pestaña después de recargar
@@ -17444,7 +17520,7 @@ function obvSet(k, v) { S.obv.f[k] = v; if (k !== 'page') S.obv.f.page = 1; obvP
 function obvFilteredLines() {
   const R = S.obv.result, f = S.obv.f;
   const q = String(f.q || '').trim().toUpperCase();
-  return R.lines.filter(l => (!f.season || l.temporada === f.season) && (!f.flag || l.f[f.flag]) &&
+  return R.lines.filter(l => obvInScope(l.temporada) && (!f.flag || l.f[f.flag]) &&
     (!q || `${l.po} ${l.poVal} ${l.cod} ${l.codOb} ${l.talla} ${l.desc} ${l.canalPO} ${l.canalVal}`.toUpperCase().includes(q)));
 }
 function vObVal() {
@@ -17461,14 +17537,14 @@ function vObVal() {
     return `<label class="block p-3.5 rounded-lg border-2 border-dashed ${d ? 'border-emerald-300 bg-emerald-50/50' : 'border-slate-300 bg-white hover:border-slate-500'} cursor-pointer transition">
       <input type="file" accept=".xlsx,.xls,.xlsb,.csv" class="hidden" onchange="obvPickFile('${kind}', this)">
       <div class="flex items-center gap-2 font-semibold text-slate-900"><i data-lucide="${d ? 'file-check-2' : 'file-up'}" class="w-4 h-4 ${d ? 'text-emerald-600' : 'text-slate-500'}"></i>${title}</div>
-      ${d ? `<div class="text-xs text-slate-700 mt-1"><b>${esc(d.name)}</b> · hoja ${esc(d.sheet)} · ${fn(d.lines)} filas → ${fn(d.keys)} líneas PO+código+talla <span class="text-slate-400">(clic para cambiar)</span></div>`
+      ${d ? `<div class="text-xs text-slate-700 mt-1"><b>${esc(d.name)}</b> · hoja ${esc(d.sheet)} · ${fn(d.lines)} filas → ${fn(d.keys)} líneas PO+código+talla · <b>${fn(obvFileUnits(d))} u en el archivo</b> · subido ${new Date(d.at).toLocaleString('es')} <span class="text-slate-400">(clic para cambiar)</span></div>`
           : `<div class="text-xs text-slate-500 mt-1">${hint}</div>`}
     </label>`;
   };
   let html = `<div class="panel-card p-4 mb-4">
     <div class="flex flex-wrap items-start justify-between gap-3 mb-3">
       <div>
-        <h2 class="text-base font-bold text-slate-900 flex items-center gap-2"><i data-lucide="git-compare" class="w-5 h-5 text-slate-700"></i> Validación OB vs Pedido validador · Adidas</h2>
+        <h2 class="text-base font-bold text-slate-900 flex items-center gap-2"><i data-lucide="git-compare" class="w-5 h-5 text-slate-700"></i> Validación OB vs Pedido validador · Adidas ${esc(S.season)}</h2>
         <p class="text-xs text-slate-500 mt-1 max-w-3xl">Cruza por <b>PO + Código + Talla</b>. La temporada sale del PO. <b>Los drops salen solo de la OB</b> (<code>Canceled Quantity</code>); la columna DROP del validador no se usa. El neto es <code>Cumul.confirmed qty</code>. Los archivos se procesan aquí mismo y quedan guardados en esta computadora (no se pierden al recargar); la compra no se toca hasta que la cargues. Usa <b>Limpiar</b> para borrarlos.</p>
       </div>
       ${O ? `<button type="button" class="btn !text-xs" onclick="obvClear()"><i data-lucide="x" class="w-4 h-4"></i> Limpiar</button>` : ''}
@@ -17491,11 +17567,11 @@ function vObVal() {
     icons();
     return;
   }
-  const SX = f.season ? obvStats(R.lines.filter(l => l.temporada === f.season), R.pos.filter(p => p.temporada === f.season)) : R;
+  const SX = obvStats(R.lines.filter(l => obvInScope(l.temporada)), R.pos.filter(p => obvInScope(p.temporada)));
   const T = SX.tot;
   const kpi = (label, val, sub, cls = 'text-slate-900') => `<div class="panel-card p-3"><div class="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">${label}</div><div class="text-xl font-bold ${cls} mt-0.5">${val}</div><div class="text-[11px] text-slate-500 mt-0.5">${sub}</div></div>`;
   html += `<div class="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4">
-    ${kpi('Comprado (validador)', fn(T.valQty) + ' u', `${fn(T.nVal)} líneas${f.season ? ' · ' + esc(f.season) : ''}`)}
+    ${kpi('Comprado (validador)', fn(T.valQty) + ' u', `${fn(T.nVal)} líneas · ${esc(obvScopeLabel())}`)}
     ${kpi('Pedido en OB', fn(T.order) + ' u', `Diferencia vs validador: ${T.order - T.valQty > 0 ? '+' : ''}${fn(T.order - T.valQty)} u`, T.order === T.valQty ? 'text-slate-900' : 'text-orange-700')}
     ${kpi('Drop (OB)', fn(T.cancel) + ' u', `${T.order ? (T.cancel / T.order * 100).toFixed(1) : 0}% de lo pedido · ${fn(SX.counts.drop)} líneas`, 'text-rose-700')}
     ${kpi('Neto confirmado', fn(T.conf) + ' u', 'Cumul.confirmed qty', 'text-emerald-700')}
@@ -17503,9 +17579,9 @@ function vObVal() {
   </div>
   <div class="panel-card p-3 mb-4 text-xs text-slate-700 flex flex-wrap gap-x-6 gap-y-1">
     <span><b>POs:</b> ${fn(SX.nPos)} en total · ${fn(SX.poAmbos)} en ambos · <b class="text-sky-800">${fn(SX.poSoloOb)} solo en OB</b> · <b class="text-indigo-800">${fn(SX.poSoloVal)} solo en validador</b></span>
-    <span><b>Temporadas (del PO):</b> ${R.seasons.map(s => esc(s)).join(', ')}</span>
     <span class="text-slate-400">Validado ${R.at.toLocaleString('es')}</span>
   </div>`;
+  html += obvOutsideHtml(R);
   // Filtros
   const chip = (k, label, cls) => {
     const on = f.flag === k;
@@ -17520,10 +17596,6 @@ function vObVal() {
         <button type="button" class="px-3 py-1.5 ${f.view === 'po' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','po')">Por PO</button>
         <button type="button" class="px-3 py-1.5 ${f.view === 'tpl' ? 'bg-slate-900 text-white font-semibold' : 'bg-white'}" onclick="obvSet('view','tpl')">Vs Plantilla ${(() => { const TT = obvTplCheck(); return TT && TT.nItems ? `<b class="ml-1 px-1.5 rounded-full ${TT.counts.obs ? 'bg-amber-400 text-amber-950' : 'bg-emerald-200 text-emerald-900'}" title="Unidades con diferencia contra la plantilla">${fn(TT.units.obs)} u</b>` : ''; })()}</button>
       </div>
-      <select class="border rounded-lg px-2 py-1.5 text-xs ${f.view === 'tpl' ? 'hidden' : ''}" onchange="obvSet('season', this.value)">
-        <option value="">Todas las temporadas</option>
-        ${R.seasons.map(s => `<option value="${esc(s)}" ${f.season === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
-      </select>
       <input type="search" class="border rounded-lg px-2.5 py-1.5 text-xs w-64" placeholder="Buscar PO, código, talla, descripción…" value="${esc(f.q)}" onchange="obvSet('q', this.value)">
       <div class="flex-1"></div>
       <button type="button" class="btn !text-xs !border-emerald-600 !text-emerald-800" onclick="obvExportFiltered()" title="Descarga en Excel solo lo que estás viendo: vista, filtro, temporada y búsqueda (todas las páginas)"><i data-lucide="download" class="w-4 h-4"></i> Descargar lo filtrado</button>
@@ -17591,9 +17663,9 @@ function vObVal() {
           <td class="p-2 text-right">${fn(sum(arr, 'valQty'))}</td><td class="p-2 text-right">${fn(sum(arr, 'order'))}</td>
           <td class="p-2 text-right text-rose-700">${fn(sum(arr, 'cancel'))}</td><td class="p-2 text-right text-emerald-700">${fn(sum(arr, 'conf'))}</td>
           <td class="p-2" colspan="3"></td></tr>`;
-        const general = R.lines.filter(l => !f.season || l.temporada === f.season);
+        const general = R.lines.filter(l => obvInScope(l.temporada));
         return totRow('TOTAL DEL FILTRO', rows, 'border-t-2 border-slate-400 bg-slate-100 font-bold text-slate-900')
-          + (rows.length !== general.length ? totRow(`TOTAL GENERAL${f.season ? ' ' + esc(f.season) : ''}`, general, 'bg-slate-50 font-bold text-slate-700') : '');
+          + (rows.length !== general.length ? totRow(`TOTAL GENERAL ${esc(obvScopeLabel())}`, general, 'bg-slate-50 font-bold text-slate-700') : '');
       })()}</tfoot></table></div>${obvPager(rows.length, pg, PAGE)}`;
   }
   view.innerHTML = html;
@@ -17627,7 +17699,7 @@ function obvLineRow(l) {
 function obvFilteredPos() {
   const R = S.obv.result, f = S.obv.f;
   const q = String(f.q || '').trim().toUpperCase();
-  return R.pos.filter(p => (!f.season || p.temporada === f.season) && (!q || `${p.po} ${p.canalPO}`.toUpperCase().includes(q)))
+  return R.pos.filter(p => obvInScope(p.temporada) && (!q || `${p.po} ${p.canalPO}`.toUpperCase().includes(q)))
     .sort((a, b) => (a.estado === 'En ambos') - (b.estado === 'En ambos') || b.nObs - a.nObs || a.po.localeCompare(b.po));
 }
 function obvTplFiltered(T, f) {
@@ -17665,7 +17737,7 @@ async function obvExportFiltered() {
       const sum = k => pr.reduce((a, p) => a + (Number(p[k]) || 0), 0);
       aoa.push([], ['TOTAL', `${pr.length} PO(s)`, '', '', sum('valQty'), sum('order'), sum('order') - sum('valQty'), sum('cancel'), sum('conf'), sum('nLines'), sum('nObs')]);
       nRows = pr.length;
-      if (f.season) label += ' ' + f.season;
+      label += ' ' + obvScopeLabel();
     } else {
       const rows = obvFilteredLines();
       label = f.flag ? (OBV_FLAGS.find(x => x[0] === f.flag) || [, f.flag])[1] : 'Todas';
@@ -17676,7 +17748,7 @@ async function obvExportFiltered() {
       tot[8] = sum('valQty'); tot[9] = sum('order'); tot[10] = sum('order') - sum('valQty'); tot[11] = sum('cancel'); tot[12] = sum('vigente'); tot[13] = sum('conf');
       aoa.push([], tot);
       nRows = rows.length;
-      if (f.season) label += ' ' + f.season;
+      label += ' ' + obvScopeLabel();
     }
     if (!nRows) { busy(); modal('Nada que descargar', 'El filtro actual no tiene registros.'); return; }
     // aoa = [encabezado, ...nRows filas, [], total] → se reparte en hojas de hasta EXCEL_SHEET_MAX_ROWS filas
@@ -17726,14 +17798,15 @@ async function obvExport() {
   await tick();
   try {
     const f = S.obv.f;
-    const lines = R.lines.filter(l => !f.season || l.temporada === f.season);
+    const lines = R.lines.filter(l => obvInScope(l.temporada));
     const resumen = [
       ['Validación OB vs Pedido validador · Adidas'],
-      ['Order Book (OB)', S.obv.ob.name], ['Pedido validador', S.obv.val.name], ['Validado', R.at.toLocaleString('es')], ['Temporada', f.season || 'Todas'],
+      ['Order Book (OB)', S.obv.ob.name], ['Pedido validador', S.obv.val.name], ['Validado', R.at.toLocaleString('es')], ['Temporada', obvScopeLabel()],
       ['Regla', 'Los drops salen solo de la OB (Canceled Quantity). La columna DROP del validador no se usa.'],
       [],
       ['Concepto', 'Unidades'],
-      ['Comprado (validador)', lines.reduce((a, l) => a + l.valQty, 0)],
+      ['Total del archivo del validador', obvFileUnits(S.obv.val)],
+      ['Comprado (validador) · ' + obvScopeLabel(), lines.reduce((a, l) => a + l.valQty, 0)],
       ['Pedido en OB (Order Quantity)', lines.reduce((a, l) => a + l.order, 0)],
       ['Drop OB (Canceled Quantity)', lines.reduce((a, l) => a + l.cancel, 0)],
       ['Neto confirmado (Cumul.confirmed qty)', lines.reduce((a, l) => a + l.conf, 0)],
@@ -17745,7 +17818,7 @@ async function obvExport() {
     const aoa = [head];
     for (const l of lines) aoa.push(obvLineRow(l));
     const poHead = ['PO', 'Temporada', 'Canal (PO)', 'Estado', 'Qty validador', 'Order Quantity OB', 'Diferencia', 'Drop OB', 'Confirmado OB', 'Líneas', 'Líneas con observación'];
-    const poAoa = [poHead, ...R.pos.filter(p => !f.season || p.temporada === f.season).map(p => [p.po, p.temporada, p.canalPO, p.estado, p.valQty, p.order, p.order - p.valQty, p.cancel, p.conf, p.nLines, p.nObs])];
+    const poAoa = [poHead, ...R.pos.filter(p => obvInScope(p.temporada)).map(p => [p.po, p.temporada, p.canalPO, p.estado, p.valQty, p.order, p.order - p.valQty, p.cancel, p.conf, p.nLines, p.nObs])];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), 'Resumen');
     // Tablas grandes: se dividen en hojas de hasta EXCEL_SHEET_MAX_ROWS filas (como la compra inicial)
@@ -17757,7 +17830,7 @@ async function obvExport() {
     if (tA) nHojas += await obvAppendSheets(wb, tA[0], tA.slice(1), `Vs plantilla ${S.season}`);
     busy(`Comprimiendo ${nHojas} hojas y descargando…`);
     await tick();
-    writeModernExcelFile(wb, `Validacion_OB_vs_Validador_${f.season || 'TODAS'}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    writeModernExcelFile(wb, `Validacion_OB_vs_Validador_${obvScopeLabel().replace(/ /g, '_')}_${new Date().toISOString().slice(0, 10)}.xlsx`);
     if (lines.length > EXCEL_SHEET_MAX_ROWS) { busy(); modal('Excel descargado', `Como hay <b>${fn(lines.length)} líneas</b>, las tablas grandes se repartieron en varias hojas de hasta ${fn(EXCEL_SHEET_MAX_ROWS)} filas cada una (por ejemplo "Validación por línea (1)", "(2)"…), con las mismas columnas. En total: ${nHojas} hojas.`); }
   } catch (e) {
     console.error(e);
@@ -17858,7 +17931,7 @@ function obvTplCheck() {
   let otherSeason = 0;
   for (const v of O.val.agg.values()) {
     const temp = obvSeasonFromPO(v.po);
-    if (temp && temp !== S.season) { otherSeason++; continue; }
+    if (temp !== S.season) { otherSeason++; continue; }
     let c = byCod.get(v.cod);
     if (!c) { c = { cod: v.cod, alts: new Set(), desc: v.desc, pos: new Set(), qty: 0, tallas: new Map(), grupos: new Set(), fobs: new Set(), pvps: new Set() }; byCod.set(v.cod, c); }
     v.alts.forEach(a => c.alts.add(a));
@@ -17926,7 +17999,7 @@ function obvTplSection(f) {
         <span><b>Plantilla ${esc(S.brand)} ${esc(S.season)}:</b> ${fn(T.nItems)} SKUs</span>
         <span><b>Códigos del validador (${esc(S.season)}):</b> ${fn(T.codes.length)}</span>
         <span><b>Curva de tallas:</b> ${T.sizeCol ? `columna <code>${esc(T.sizeCol)}</code> de la plantilla` : '<span class="text-amber-700 font-semibold">la plantilla no tiene una columna de tallas reconocible (TALLAS, CURVA, SIZES…): no se revisan tallas</span>'}</span>
-        ${T.otherSeason ? `<span class="text-slate-500">${fn(T.otherSeason)} líneas del validador con PO de otra temporada no se revisan aquí</span>` : ''}
+        ${T.otherSeason ? `<span class="text-slate-500">${fn(T.otherSeason)} líneas del validador con PO de otra temporada o sin temporada no se revisan aquí</span>` : ''}
       </div>
       <div class="flex flex-wrap gap-1.5">${chip('', 'Todos', 'bg-white text-slate-800 border-slate-300')}${OBV_TPL_FLAGS.filter(([k]) => k !== 'tallas' && k !== 'sinCurva' || T.sizeCol).map(([k, l, c]) => chip(k, l, c)).join('')}</div>
     </div>
